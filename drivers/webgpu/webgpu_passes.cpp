@@ -32,6 +32,69 @@ WGPULoadOp attachment_load(bool p_started, RDD::AttachmentLoadOp p_load_op) {
 
 } // namespace
 
+CommandRecording &CommandRecording::operator=(CommandRecording &&p_other) noexcept {
+	if (this == &p_other) {
+		return *this;
+	}
+	encoder = std::move(p_other.encoder);
+	finished = std::move(p_other.finished);
+	render = std::move(p_other.render);
+	compute = std::move(p_other.compute);
+	layout = std::move(p_other.layout);
+	framebuffer = std::move(p_other.framebuffer);
+	clear_values = std::move(p_other.clear_values);
+	attachment_started = std::move(p_other.attachment_started);
+	subpass = p_other.subpass;
+	render_samples = p_other.render_samples;
+	area = p_other.area;
+	viewport = p_other.viewport;
+	scissor = p_other.scissor;
+	scope = std::move(p_other.scope);
+	attachments = std::move(p_other.attachments);
+	render_scope_epoch = p_other.render_scope_epoch;
+	pipeline = std::move(p_other.pipeline);
+	sets = std::move(p_other.sets);
+	frames = std::move(p_other.frames);
+	vertex = std::move(p_other.vertex);
+	index = std::move(p_other.index);
+	index_format = p_other.index_format;
+	blend = std::move(p_other.blend);
+	push_data = p_other.push_data;
+	push = p_other.push;
+	push_pages = std::move(p_other.push_pages);
+	downloads = std::move(p_other.downloads);
+	tickets = std::move(p_other.tickets);
+	timestamps = std::move(p_other.timestamps);
+	labels = std::move(p_other.labels);
+	uses = std::move(p_other.uses);
+	referenced = std::move(p_other.referenced);
+	bind_group_scratch = std::move(p_other.bind_group_scratch);
+	draw_groups = std::move(p_other.draw_groups);
+	active_render_pipeline = p_other.active_render_pipeline;
+	active_compute_pipeline = p_other.active_compute_pipeline;
+	bound_render_groups = p_other.bound_render_groups;
+	bound_render_vertices = p_other.bound_render_vertices;
+	active_bind_groups = std::move(p_other.active_bind_groups);
+	active_viewport = std::move(p_other.active_viewport);
+	active_scissor = std::move(p_other.active_scissor);
+	active_blend = std::move(p_other.active_blend);
+	active_stencil_reference = std::move(p_other.active_stencil_reference);
+	active_vertex_buffers = std::move(p_other.active_vertex_buffers);
+	active_index_buffer = p_other.active_index_buffer;
+	// Keep the reusable batch allocation across the reset assignment used by command pools.
+	render_batch.clear();
+	return *this;
+}
+
+void CommandRecording::flush_render_batch() {
+#if defined(WEB_ENABLED) && !defined(__wasm64__)
+	if (render && !render_batch.empty()) {
+		godot_webgpu_replay_render_pass(render.get(), render_batch.data(), static_cast<uint32_t>(render_batch.size()));
+	}
+#endif
+	render_batch.clear();
+}
+
 bool TextureScopeUse::overlaps(const TextureScopeUse &p_other) const {
 	return backing == p_other.backing && (aspect_mask & p_other.aspect_mask) != 0 &&
 			mip_begin < p_other.mip_end && p_other.mip_begin < mip_end &&
@@ -143,11 +206,26 @@ void CommandRecording::trim_render_slots(uint32_t p_groups, uint32_t p_vertices,
 	while (MAX(bound_render_groups, p_groups) + MAX(bound_render_vertices, p_vertices) > p_limit) {
 		if (bound_render_groups > p_groups) {
 			const uint32_t slot = --bound_render_groups;
-			wgpuRenderPassEncoderSetBindGroup(render.get(), slot, nullptr, 0, nullptr);
+			if constexpr (render_batch_enabled) {
+				emit_u32(OP_SET_BIND_GROUP);
+				emit_u32(slot);
+				emit_ptr(nullptr);
+				emit_u32(0);
+			} else {
+				wgpuRenderPassEncoderSetBindGroup(render.get(), slot, nullptr, 0, nullptr);
+			}
 			active_bind_groups[slot].handle = nullptr;
 		} else {
 			const uint32_t slot = --bound_render_vertices;
-			wgpuRenderPassEncoderSetVertexBuffer(render.get(), slot, nullptr, 0, 0);
+			if constexpr (render_batch_enabled) {
+				emit_u32(OP_SET_VERTEX_BUFFER);
+				emit_u32(slot);
+				emit_ptr(nullptr);
+				emit_u64(0);
+				emit_u64(0);
+			} else {
+				wgpuRenderPassEncoderSetVertexBuffer(render.get(), slot, nullptr, 0, 0);
+			}
 			active_vertex_buffers[slot] = {};
 		}
 	}
@@ -157,6 +235,11 @@ void CommandRecording::trim_render_slots(uint32_t p_groups, uint32_t p_vertices,
 
 void CommandRecording::open_render(VectorView<RDD::AttachmentClear> p_clears) {
 	DEV_ASSERT(layout && framebuffer);
+	if constexpr (render_batch_enabled) {
+		if (render_batch.capacity() < RENDER_BATCH_INITIAL_CAPACITY) {
+			render_batch.reserve(RENDER_BATCH_INITIAL_CAPACITY);
+		}
+	}
 	const bool synthetic = layout->requires_synthetic_target(subpass);
 	const uint32_t samples = synthetic && pipeline ? pipeline->sample_count : 1;
 	if (render && render_samples == samples) {
@@ -258,6 +341,7 @@ void CommandRecording::open_render(VectorView<RDD::AttachmentClear> p_clears) {
 	reset_encoder_state();
 	++render_scope_epoch;
 	DEV_ASSERT(render_scope_epoch != 0);
+	flush_render_batch();
 	for (const auto &label : labels) {
 		wgpuRenderPassEncoderPushDebugGroup(render.get(), wg_string(label));
 	}
@@ -266,9 +350,11 @@ void CommandRecording::open_render(VectorView<RDD::AttachmentClear> p_clears) {
 
 void CommandRecording::end_render() {
 	if (render) {
+		flush_render_batch();
 		for (size_t i = 0; i < labels.size(); ++i) {
 			wgpuRenderPassEncoderPopDebugGroup(render.get());
 		}
+		flush_render_batch();
 		wgpuRenderPassEncoderEnd(render.get());
 		render.reset();
 		bound_render_groups = bound_render_vertices = 0;

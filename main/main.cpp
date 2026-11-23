@@ -51,6 +51,7 @@
 #include "core/object/class_db.h"
 #include "core/object/message_queue.h"
 #include "core/object/script_language.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/os/process_id.h"
 #include "core/os/time.h"
@@ -3335,6 +3336,47 @@ Error _parse_resource_dummy(void *p_data, VariantParser::Stream *p_stream, Ref<R
 
 Error Main::setup2(bool p_show_boot_logo) {
 	GodotProfileZone("setup2");
+	Error err = _setup2_display();
+	if (err != OK) {
+		return err;
+	}
+	_setup2_rendering();
+	_setup2_audio_and_window(p_show_boot_logo);
+	err = _setup2_text();
+	if (err != OK) {
+		return err;
+	}
+	_setup2_scene();
+	_setup2_finalize();
+	return OK;
+}
+
+#ifdef WEB_ENABLED
+Error Main::web_setup2_step(WebSetup2Step p_step) {
+	GodotProfileZone("web_setup2_step");
+	switch (p_step) {
+		case WebSetup2Step::DISPLAY:
+			return _setup2_display();
+		case WebSetup2Step::RENDERING:
+			_setup2_rendering();
+			return OK;
+		case WebSetup2Step::AUDIO_AND_WINDOW:
+			_setup2_audio_and_window(true);
+			return OK;
+		case WebSetup2Step::TEXT:
+			return _setup2_text();
+		case WebSetup2Step::SCENE:
+			_setup2_scene();
+			return OK;
+		case WebSetup2Step::FINALIZE:
+			_setup2_finalize();
+			return OK;
+	}
+	ERR_FAIL_V(ERR_INVALID_PARAMETER);
+}
+#endif
+
+Error Main::_setup2_display() {
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Main::Setup2");
 
 	Thread::make_main_thread(); // Make whatever thread call this the main thread.
@@ -3859,7 +3901,10 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 		OS::get_singleton()->benchmark_end_measure("Servers", "Tablet Driver");
 	}
+	return OK;
+}
 
+void Main::_setup2_rendering() {
 	/* Initialize Rendering Server */
 
 	{
@@ -3877,7 +3922,9 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 		OS::get_singleton()->benchmark_end_measure("Servers", "Rendering");
 	}
+}
 
+void Main::_setup2_audio_and_window(bool p_show_boot_logo) {
 #ifdef UNIX_ENABLED
 	// Print warning after initializing the renderer but before initializing audio.
 	if (OS::get_singleton()->get_environment("USER") == "root" && !OS::get_singleton()->has_environment("GODOT_SILENCE_ROOT_WARNING")) {
@@ -3979,7 +4026,9 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 		OS::get_singleton()->benchmark_end_measure("Startup", "Setup Window and Boot");
 	}
+}
 
+Error Main::_setup2_text() {
 	MAIN_PRINT("Main: Load Translations and Remaps");
 
 	/* Setup translations and remaps */
@@ -4064,7 +4113,10 @@ Error Main::setup2(bool p_show_boot_logo) {
 
 		OS::get_singleton()->benchmark_end_measure("Startup", "Text Server");
 	}
+	return OK;
+}
 
+void Main::_setup2_scene() {
 	MAIN_PRINT("Main: Load Scene Types");
 
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Scene");
@@ -4155,7 +4207,9 @@ Error Main::setup2(bool p_show_boot_logo) {
 			Input::get_singleton()->set_custom_mouse_cursor(cursor, Input::CursorShape::CURSOR_ARROW, hotspot);
 		}
 	}
+}
 
+void Main::_setup2_finalize() {
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Finalize Setup");
 
 	camera_server = CameraServer::create();
@@ -4217,8 +4271,6 @@ Error Main::setup2(bool p_show_boot_logo) {
 	MAIN_PRINT("Main: Done");
 
 	OS::get_singleton()->benchmark_end_measure("Startup", "Main::Setup2");
-
-	return OK;
 }
 
 void Main::setup_boot_logo() {
@@ -4313,7 +4365,104 @@ static MainTimerSync main_timer_sync;
 // Return value should be EXIT_SUCCESS if we start successfully
 // and should move on to `OS::run`, and EXIT_FAILURE otherwise for
 // an early exit with that error code.
+#ifdef WEB_ENABLED
+struct WebStartScene {
+	String path;
+	uint64_t minimum_time_msec = 0;
+	Ref<PackedScene> scene;
+#ifdef THREADS_ENABLED
+	bool threaded = false;
+	ResourceLoader::ThreadLoadStatus status = ResourceLoader::THREAD_LOAD_INVALID_RESOURCE;
+#endif
+};
+
+static WebStartScene web_start_scene;
+
+int Main::web_start_prepare(bool &r_load_main_scene) {
+	ERR_FAIL_COND_V(!web_start_scene.path.is_empty(), EXIT_FAILURE);
+	const int result = _start(true);
+	r_load_main_scene = result == EXIT_SUCCESS && !web_start_scene.path.is_empty();
+	return result;
+}
+
+Error Main::web_request_main_scene_load() {
+	const String &path = web_start_scene.path;
+	ERR_FAIL_COND_V(path.is_empty(), ERR_INVALID_PARAMETER);
+#ifdef THREADS_ENABLED
+	// A lone loader worker can stall if polling flushes a render command that
+	// needs the same pool to compile a shader.
+	if (WorkerThreadPool::get_singleton()->get_thread_count() > 1) {
+		const Error err = ResourceLoader::load_threaded_request(path, "", /* p_use_sub_threads = */ true);
+		if (err != OK) {
+			return err;
+		}
+		web_start_scene.threaded = true;
+		web_start_scene.status = ResourceLoader::THREAD_LOAD_IN_PROGRESS;
+		return OK;
+	}
+#endif
+	// With no workers, WorkerThreadPool executes requests inline. Keep this load
+	// on its own startup tick rather than treating it as a background task.
+	web_start_scene.scene = ResourceLoader::load(path);
+	return OK;
+}
+
+bool Main::web_poll_main_scene_load(float &r_progress) {
+#ifdef THREADS_ENABLED
+	if (web_start_scene.threaded) {
+		// The engine frame count stays at zero during startup. Repeated status
+		// calls also let ResourceLoader flush single-threaded rendering commands.
+		web_start_scene.status = ResourceLoader::load_threaded_get_status(web_start_scene.path, &r_progress);
+		return web_start_scene.status != ResourceLoader::THREAD_LOAD_IN_PROGRESS;
+	}
+#endif
+	r_progress = web_start_scene.scene.is_valid() ? 1.0f : 0.0f;
+	return true;
+}
+
+int Main::web_start_finish() {
+	if (web_start_scene.path.is_empty()) {
+		return EXIT_SUCCESS; // No game scene was deferred by _start().
+	}
+
+	bool has_icon = false;
+	const String path = web_start_scene.path;
+	const uint64_t minimum_time_msec = web_start_scene.minimum_time_msec;
+	{
+		Ref<PackedScene> scene = web_start_scene.scene;
+#ifdef THREADS_ENABLED
+		if (web_start_scene.threaded) {
+			// Never wait for a load that can still need a synchronous browser-thread
+			// PCK read. Collect failed requests too, to release their loader token.
+			const ResourceLoader::ThreadLoadStatus status = web_start_scene.status;
+			ERR_FAIL_COND_V(status == ResourceLoader::THREAD_LOAD_IN_PROGRESS, EXIT_FAILURE);
+			if (status == ResourceLoader::THREAD_LOAD_LOADED || status == ResourceLoader::THREAD_LOAD_FAILED) {
+				Ref<Resource> resource = ResourceLoader::load_threaded_get(path);
+				if (status == ResourceLoader::THREAD_LOAD_LOADED) {
+					scene = resource;
+				}
+			}
+		}
+#endif
+		web_start_scene = {};
+		SceneTree *tree = Object::cast_to<SceneTree>(OS::get_singleton()->get_main_loop());
+		ERR_FAIL_NULL_V(tree, EXIT_FAILURE);
+		if (_start_main_scene(tree, path, scene, has_icon) != OK) {
+			return EXIT_FAILURE;
+		}
+	}
+	OS::get_singleton()->benchmark_end_measure("Startup", "Load Game");
+	return _start_finalize(has_icon, minimum_time_msec);
+}
+
 int Main::start() {
+	return _start(false);
+}
+
+int Main::_start(bool p_defer_main_scene) {
+#else
+int Main::start() {
+#endif
 	GodotProfileZone("start");
 	OS::get_singleton()->benchmark_begin_measure("Startup", "Main::Start");
 
@@ -5082,44 +5231,17 @@ int Main::start() {
 			Crypto::load_default_certificates(GLOBAL_GET("network/tls/certificate_bundle_override"));
 
 			if (!game_path.is_empty()) {
-				Node *scene = nullptr;
+#ifdef WEB_ENABLED
+				if (p_defer_main_scene) {
+					ERR_FAIL_COND_V_MSG(local_game_path.is_empty(), EXIT_FAILURE, "Failed loading scene: " + local_game_path + ".");
+					web_start_scene.path = local_game_path;
+					web_start_scene.minimum_time_msec = minimum_time_msec;
+					return EXIT_SUCCESS;
+				}
+#endif
 				Ref<PackedScene> scenedata = ResourceLoader::load(local_game_path);
-				if (scenedata.is_valid()) {
-					scene = scenedata->instantiate();
-				}
-
-				ERR_FAIL_NULL_V_MSG(scene, EXIT_FAILURE, "Failed loading scene: " + local_game_path + ".");
-				sml->add_current_scene(scene);
-
-#ifdef MACOS_ENABLED
-#ifndef TOOLS_ENABLED
-				if ((FileAccess::exists(OS::get_singleton()->get_bundle_resource_dir().path_join("Assets.car")) && !OS::get_singleton()->get_bundle_icon_name().is_empty()) || (!OS::get_singleton()->get_bundle_icon_path().is_empty())) {
-					has_icon = true; // Bundle has embedded icon, do not override with project icon.
-				}
-#endif
-				String mac_icon_path = GLOBAL_GET("application/config/macos_native_icon");
-				if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_NATIVE_ICON) && !mac_icon_path.is_empty() && !has_icon) {
-					DisplayServer::get_singleton()->set_native_icon(mac_icon_path);
-					has_icon = true;
-				}
-#endif
-
-#ifdef WINDOWS_ENABLED
-				String win_icon_path = GLOBAL_GET("application/config/windows_native_icon");
-				if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_NATIVE_ICON) && !win_icon_path.is_empty()) {
-					DisplayServer::get_singleton()->set_native_icon(win_icon_path);
-					has_icon = true;
-				}
-#endif
-
-				String icon_path = GLOBAL_GET("application/config/icon");
-				if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_ICON) && !icon_path.is_empty() && !has_icon) {
-					Ref<Image> icon;
-					icon.instantiate();
-					if (ImageLoader::load_image(icon_path, icon) == OK) {
-						DisplayServer::get_singleton()->set_icon(icon);
-						has_icon = true;
-					}
+				if (_start_main_scene(sml, local_game_path, scenedata, has_icon) != OK) {
+					return EXIT_FAILURE;
 				}
 			}
 
@@ -5156,7 +5278,53 @@ int Main::start() {
 #endif
 	}
 
-	if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_ICON) && !has_icon && OS::get_singleton()->get_bundle_icon_path().is_empty()) {
+	return _start_finalize(has_icon, minimum_time_msec);
+}
+
+Error Main::_start_main_scene(SceneTree *p_tree, const String &p_path, const Ref<PackedScene> &p_scene, bool &r_has_icon) {
+	Node *scene = nullptr;
+	if (p_scene.is_valid()) {
+		scene = p_scene->instantiate();
+	}
+
+	ERR_FAIL_NULL_V_MSG(scene, FAILED, "Failed loading scene: " + p_path + ".");
+	p_tree->add_current_scene(scene);
+
+#ifdef MACOS_ENABLED
+#ifndef TOOLS_ENABLED
+	if ((FileAccess::exists(OS::get_singleton()->get_bundle_resource_dir().path_join("Assets.car")) && !OS::get_singleton()->get_bundle_icon_name().is_empty()) || (!OS::get_singleton()->get_bundle_icon_path().is_empty())) {
+		r_has_icon = true; // Bundle has embedded icon, do not override with project icon.
+	}
+#endif
+	String mac_icon_path = GLOBAL_GET("application/config/macos_native_icon");
+	if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_NATIVE_ICON) && !mac_icon_path.is_empty() && !r_has_icon) {
+		DisplayServer::get_singleton()->set_native_icon(mac_icon_path);
+		r_has_icon = true;
+	}
+#endif
+
+#ifdef WINDOWS_ENABLED
+	String win_icon_path = GLOBAL_GET("application/config/windows_native_icon");
+	if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_NATIVE_ICON) && !win_icon_path.is_empty()) {
+		DisplayServer::get_singleton()->set_native_icon(win_icon_path);
+		r_has_icon = true;
+	}
+#endif
+
+	String icon_path = GLOBAL_GET("application/config/icon");
+	if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_ICON) && !icon_path.is_empty() && !r_has_icon) {
+		Ref<Image> icon;
+		icon.instantiate();
+		if (ImageLoader::load_image(icon_path, icon) == OK) {
+			DisplayServer::get_singleton()->set_icon(icon);
+			r_has_icon = true;
+		}
+	}
+	return OK;
+}
+
+int Main::_start_finalize(bool p_has_icon, uint64_t p_minimum_time_msec) {
+	if (DisplayServer::get_singleton()->has_feature(DisplayServerEnums::FEATURE_ICON) && !p_has_icon && OS::get_singleton()->get_bundle_icon_path().is_empty()) {
 		Ref<Image> icon = memnew(Image(app_icon_png));
 		DisplayServer::get_singleton()->set_icon(icon);
 	}
@@ -5183,8 +5351,8 @@ int Main::start() {
 
 #ifdef MACOS_ENABLED
 	// TODO: Used to fix full-screen splash drawing on macOS, processing events before main loop is fully initialized cause issues on Wayland, and has no effect on other platforms.
-	if (minimum_time_msec) {
-		int64_t minimum_time = 1000 * minimum_time_msec;
+	if (p_minimum_time_msec) {
+		int64_t minimum_time = 1000 * p_minimum_time_msec;
 		uint64_t prev_time = OS::get_singleton()->get_ticks_usec();
 		while (minimum_time > 0) {
 			DisplayServer::get_singleton()->process_events();
@@ -5198,8 +5366,8 @@ int Main::start() {
 		DisplayServer::get_singleton()->process_events();
 	}
 #else
-	if (minimum_time_msec) {
-		uint64_t minimum_time = 1000 * minimum_time_msec;
+	if (p_minimum_time_msec) {
+		uint64_t minimum_time = 1000 * p_minimum_time_msec;
 		uint64_t elapsed_time = OS::get_singleton()->get_ticks_usec();
 		if (elapsed_time < minimum_time) {
 			OS::get_singleton()->delay_usec(minimum_time - elapsed_time);

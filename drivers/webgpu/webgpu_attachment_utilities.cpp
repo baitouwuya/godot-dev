@@ -196,6 +196,7 @@ void RenderingDeviceDriverWebGPU::command_render_clear_attachments(CommandBuffer
 		ERR_FAIL_COND(!group);
 		cmd.keep(buffer);
 	}
+	cmd.flush_render_batch();
 	const auto pass = cmd.render.get();
 	wgpuRenderPassEncoderSetPipeline(pass, pipeline.get());
 	if (group) {
@@ -203,6 +204,7 @@ void RenderingDeviceDriverWebGPU::command_render_clear_attachments(CommandBuffer
 			cmd.active_bind_groups.resize(1);
 		}
 		cmd.trim_render_slots(1, 0, state->limits.maxBindGroupsPlusVertexBuffers);
+		cmd.flush_render_batch();
 		wgpuRenderPassEncoderSetBindGroup(pass, 0, group.get(), 0, nullptr);
 	}
 	wgpuRenderPassEncoderSetViewport(pass, 0, 0, full.size.x, full.size.y, 0.f, 1.f);

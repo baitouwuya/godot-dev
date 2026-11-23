@@ -221,6 +221,9 @@ public:
 	const RenderingShaderContainerFormat &get_shader_container_format() const override;
 	Error set_shader_compile_options(ShaderID p_shader, const godot::webgpu::CompileOptions &p_options);
 	int64_t schedule_shader_prepare(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_constants);
+	int64_t schedule_shader_prepare_options(ShaderID p_shader, const godot::webgpu::CompileOptions &p_options);
+	int64_t schedule_shader_prepare_with_options(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_constants,
+			const godot::webgpu::CompileOptions &p_options);
 	UniformSetID uniform_set_create(VectorView<BoundUniform> p_uniforms, ShaderID p_shader, uint32_t p_set_index, int p_linear_pool_index) override;
 	void uniform_set_free(UniformSetID p_uniform_set) override;
 	uint32_t uniform_sets_get_dynamic_offsets(VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count) const override;

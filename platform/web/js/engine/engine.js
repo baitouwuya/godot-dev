@@ -15,6 +15,95 @@ const Engine = (function () {
 	let loadPath = '';
 	let initPromise = null;
 
+	// Keep these ranges within the phase ceilings used by the default HTML shell.
+	// Native stage keys come from web_main.cpp through godot_js_os_report_progress.
+	const nativeStartupStages = {
+		'setup2_display': ['engine', 0.55, 0.59, 'Initializing servers and display...'],
+		'setup2_rendering': ['engine', 0.59, 0.64, 'Initializing renderer and shaders...'],
+		'setup2_audio_and_window': ['engine', 0.64, 0.67, 'Initializing audio and window settings...'],
+		'setup2_text': ['engine', 0.67, 0.69, 'Initializing text and translations...'],
+		'setup2_scene': ['engine', 0.69, 0.72, 'Registering scene types and modules...'],
+		'setup2_finalize': ['engine', 0.72, 0.74, 'Initializing scripts and server singletons...'],
+		'start_prep': ['scene', 0.74, 0.77, 'Preparing the scene tree and autoloads...'],
+		'scene_load': ['scene', 0.77, 0.89, 'Loading scene and resident textures...'],
+		'start_finish': ['scene', 0.89, 0.89, 'Finishing scene startup...'],
+		'shader_prewarm': ['pipelines', 0.89, 0.95, 'Preparing shader plans...'],
+		'first_frame': ['pipelines', 0.95, 0.985, 'Preparing first frame pipelines...'],
+		'running': ['ready', 1, 1, 'Ready'],
+	};
+	const startupPhaseIndexes = {
+		'wasm': 1,
+		'wasm_init': 1,
+		'pack_stream': 2,
+		'pack': 2,
+		'renderer': 3,
+		'engine': 4,
+		'scene': 5,
+		'pipelines': 6,
+		'ready': 6,
+	};
+	const shaderCacheMaxEntries = 2048;
+	const shaderCacheMaxBytes = 64 * 1024 * 1024;
+
+	function preloadWebGPUShaderCache() {
+		if (typeof indexedDB === 'undefined') {
+			return Promise.resolve([]);
+		}
+		return new Promise(function (resolve) {
+			let request;
+			try {
+				request = indexedDB.open('godot_webgpu_shader_cache_v1', 1);
+			} catch (error) {
+				resolve([]);
+				return;
+			}
+			let settled = false;
+			const entries = [];
+			let totalBytes = 0;
+			let timeoutId = null;
+			const finish = function () {
+				if (!settled) {
+					settled = true;
+					clearTimeout(timeoutId);
+					resolve(entries);
+				}
+			};
+			timeoutId = setTimeout(finish, 1000);
+			request.onupgradeneeded = function (event) {
+				const db = event.target.result;
+				if (!db.objectStoreNames.contains('plans')) {
+					db.createObjectStore('plans');
+				}
+			};
+			request.onerror = finish;
+			request.onblocked = finish;
+			request.onsuccess = function (event) {
+				const db = event.target.result;
+				try {
+					const transaction = db.transaction(['plans'], 'readonly');
+					const cursorRequest = transaction.objectStore('plans').openCursor();
+					cursorRequest.onerror = finish;
+					cursorRequest.onsuccess = function (cursorEvent) {
+						const cursor = cursorEvent.target.result;
+						if (!cursor || entries.length >= shaderCacheMaxEntries || totalBytes >= shaderCacheMaxBytes) {
+							finish();
+							return;
+						}
+						const value = cursor.value;
+						const data = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value || 0);
+						if (typeof cursor.key === 'string' && data.byteLength <= 512 * 1024 && totalBytes + data.byteLength <= shaderCacheMaxBytes) {
+							entries.push({ 'key': cursor.key, 'data': data });
+							totalBytes += data.byteLength;
+						}
+						cursor.continue();
+					};
+				} catch (error) {
+					finish();
+				}
+			};
+		});
+	}
+
 	/**
 	 * @classdesc The ``Engine`` class provides methods for loading and starting exported projects on the Web. For default export
 	 * settings, this is already part of the exported HTML page. To understand practical use of the ``Engine`` class,
@@ -39,6 +128,7 @@ const Engine = (function () {
 		this.wasmFile = '';
 		this.packFile = '';
 		this.rejectStartup = null;
+		this.webgpuShaderCachePromise = null;
 	}
 
 	function inferPhase(ratio, label) {
@@ -67,12 +157,12 @@ const Engine = (function () {
 		return ratio < 0.25 ? 'wasm' : 'engine';
 	}
 
-	function reportProgress(engine, ratio, label, phase, bytesLoaded, bytesTotal) {
+	function reportProgress(engine, ratio, label, phase, bytesLoaded, bytesTotal, nativeStage) {
 		const current = Math.max(engine.progress, Math.min(10000, Math.round(ratio * 10000)));
 		const resolvedPhase = phase || inferPhase(current / 10000, label);
 		const loadedBytes = bytesLoaded || 0;
 		const totalBytes = bytesTotal || 0;
-		if (current === engine.progress && label === engine.progressLabel && resolvedPhase === engine.progressPhase
+		if (!nativeStage && current === engine.progress && label === engine.progressLabel && resolvedPhase === engine.progressPhase
 			&& loadedBytes === engine.progressBytesLoaded && totalBytes === engine.progressBytesTotal) {
 			return;
 		}
@@ -82,9 +172,14 @@ const Engine = (function () {
 		engine.progressBytesLoaded = loadedBytes;
 		engine.progressBytesTotal = totalBytes;
 		window['godotStartupStatus'] = {
+			'stage': nativeStage ? nativeStage.key : resolvedPhase,
 			'ratio': current / 10000,
 			'label': label,
 			'phase': resolvedPhase,
+			'phaseIndex': startupPhaseIndexes[resolvedPhase] || 0,
+			'phaseCount': 6,
+			'detail': nativeStage ? nativeStage.detail : '',
+			'stageRatio': nativeStage ? nativeStage.ratio : null,
 			'bytesLoaded': loadedBytes,
 			'bytesTotal': totalBytes,
 		};
@@ -95,6 +190,19 @@ const Engine = (function () {
 				console.error('Godot startup progress callback failed:', error);
 			}
 		}
+	}
+
+	function reportNativeStartupProgress(engine, ratio, key) {
+		const stage = nativeStartupStages[key];
+		if (!stage) {
+			// Older engine binaries pass an overall ratio and a user-facing label.
+			reportProgress(engine, ratio, key);
+			return;
+		}
+		const [phase, start, end, label] = stage;
+		const fraction = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
+		const detail = key === 'scene_load' ? `${Math.round(fraction * 100)}%` : label;
+		reportProgress(engine, start + (end - start) * fraction, label, phase, 0, 0, { key: key, ratio: fraction, detail: detail });
 	}
 
 	/**
@@ -243,6 +351,10 @@ const Engine = (function () {
 			start: function (override) {
 				this.config.update(override);
 				const me = this;
+				if (!me.webgpuShaderCachePromise) {
+					me.webgpuShaderCachePromise = preloadWebGPUShaderCache();
+				}
+				const shaderCachePromise = me.webgpuShaderCachePromise;
 				return me.init().then(async function () {
 					if (!me.rtenv) {
 						return Promise.reject(new Error('The engine must be initialized before it can be started'));
@@ -293,8 +405,8 @@ const Engine = (function () {
 							const config = me.config.getGodotConfig(function (code) {
 								me.rtenv = null;
 								startupExit(code, `Godot exited before its first frame (status ${code}).`);
-							}, function (ratio, label) {
-								reportProgress(me, ratio, label);
+							}, function (ratio, stage) {
+								reportNativeStartupProgress(me, ratio, stage);
 							}, function () {
 								if (me.rejectStartup) {
 									me.rejectStartup = null;
@@ -312,7 +424,10 @@ const Engine = (function () {
 								me.rtenv['initPackStream'](me.packStream);
 								me.packStream = null;
 							}
-							me.rtenv['callMain'](rendering.args);
+							shaderCachePromise.then(function (entries) {
+								me.rtenv['webgpuShaderCachePreload'] = entries;
+								me.rtenv['callMain'](rendering.args);
+							}, rejectStartup);
 						} catch (error) {
 							rejectStartup(error);
 						}
@@ -345,6 +460,7 @@ const Engine = (function () {
 				this.wasmFile = `${exe}.wasm`;
 				this.packFile = pack;
 				const me = this;
+				me.webgpuShaderCachePromise = preloadWebGPUShaderCache();
 				const initialized = this.init(exe);
 				const loaded = (async function () {
 					if (me.config.streamPack && !me.config.args.includes('--main-pack')) {

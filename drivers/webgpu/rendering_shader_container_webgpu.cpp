@@ -1,6 +1,7 @@
 #include "rendering_shader_container_webgpu.h"
 
 #include "tint_wrapper.h"
+#include "webgpu_shader_plan_cache.h"
 
 #include <algorithm>
 #include <optional>
@@ -62,6 +63,49 @@ bool CompileKey::operator<(const CompileKey &p_other) const {
 
 } // namespace godot::webgpu
 
+std::shared_ptr<const godot::webgpu::PreparedShader> RenderingShaderContainerWebGPU::find_prepared_locked(const godot::webgpu::CompileKey &p_key) const {
+	if (const auto cached = prepared.find(p_key); cached != prepared.end()) {
+		return cached->second;
+	}
+	if (!p_key.options.storage_formats.empty() && !prepared.empty()) {
+		godot::webgpu::CompileKey first = p_key;
+		first.options.storage_formats.clear();
+		for (auto it = prepared.lower_bound(first);
+				it != prepared.end() && exact_fields(it->first.options) == exact_fields(p_key.options); ++it) {
+			if (it->second->plan.ok() && contains_storage_formats(p_key.options, it->first.options)) {
+				return it->second;
+			}
+		}
+	}
+	return {};
+}
+
+std::shared_ptr<const godot::webgpu::ImmutableShaderData> RenderingShaderContainerWebGPU::get_immutable_data() const {
+	std::lock_guard<std::mutex> lock(immutable_data_mutex);
+	if (immutable_data) {
+		return immutable_data;
+	}
+
+	auto data = std::make_shared<godot::webgpu::ImmutableShaderData>();
+	for (const Shader &shader : shaders) {
+		const auto stage = shader_stage(shader.shader_stage);
+		if (!stage || shader.code_decompressed_size % sizeof(uint32_t) || !shader.code_decompressed_size || shader.code_compressed_bytes.is_empty() ||
+				(!shader.code_compression_flags && shader.code_compressed_bytes.size() != shader.code_decompressed_size)) {
+			data->diagnostic = "Invalid SPIR-V stage in WebGPU shader container";
+			break;
+		}
+		StageInput input{ *stage, std::vector<uint32_t>(shader.code_decompressed_size / sizeof(uint32_t)) };
+		if (!decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags,
+				reinterpret_cast<uint8_t *>(input.spirv.data()), input.spirv.size() * sizeof(uint32_t))) {
+			data->diagnostic = "Cannot decode WebGPU shader container bytecode";
+			break;
+		}
+		data->stages.push_back(std::move(input));
+	}
+	immutable_data = data;
+	return immutable_data;
+}
+
 uint32_t RenderingShaderContainerWebGPU::_format() const {
 	return 0x55504757u; // WGPU fourcc.
 }
@@ -77,6 +121,10 @@ bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p
 	{
 		std::lock_guard<std::mutex> lock(prepared_mutex);
 		prepared.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(immutable_data_mutex);
+		immutable_data.reset();
 	}
 	shaders.resize(p_shader.shader_stages.size());
 	for (uint32_t i = 0; i < p_shader.shader_stages.size(); ++i) {
@@ -94,66 +142,119 @@ std::shared_ptr<const PreparedShader> RenderingShaderContainerWebGPU::prepare(co
 	CompileKey key(p_options);
 	{
 		std::lock_guard<std::mutex> lock(prepared_mutex);
-		if (const auto cached = prepared.find(key); cached != prepared.end()) {
-			return cached->second;
-		}
-		if (!key.options.storage_formats.empty() && !prepared.empty()) {
-			CompileKey first = key;
-			first.options.storage_formats.clear();
-			for (auto it = prepared.lower_bound(first);
-					it != prepared.end() && exact_fields(it->first.options) == exact_fields(key.options); ++it) {
-				if (it->second->plan.ok() && contains_storage_formats(key.options, it->first.options)) {
-					return it->second;
-				}
-			}
+		if (const auto cached = find_prepared_locked(key)) {
+			return cached;
 		}
 	}
-	std::vector<StageInput> stages;
+	const auto bytecode = get_immutable_data();
 	ShaderPlan result;
-	for (const Shader &shader : shaders) {
-		const auto stage = shader_stage(shader.shader_stage);
-		if (!stage || shader.code_decompressed_size % sizeof(uint32_t) || !shader.code_decompressed_size || shader.code_compressed_bytes.is_empty() ||
-				(!shader.code_compression_flags && shader.code_compressed_bytes.size() != shader.code_decompressed_size)) {
-			result.diagnostic = "Invalid SPIR-V stage in WebGPU shader container";
-			break;
-		}
-		StageInput input{ *stage, std::vector<uint32_t>(shader.code_decompressed_size / sizeof(uint32_t)) };
-		if (!decompress_code(shader.code_compressed_bytes.ptr(), shader.code_compressed_bytes.size(), shader.code_compression_flags,
-					reinterpret_cast<uint8_t *>(input.spirv.data()), input.spirv.size() * sizeof(uint32_t))) {
-			result.diagnostic = "Cannot decode WebGPU shader container bytecode";
-			break;
-		}
-		stages.push_back(std::move(input));
-	}
+	result.diagnostic = bytecode->diagnostic;
 	if (result.ok()) {
-#ifdef WEBGPU_PRECOMPILED_SHADERS
-		std::array<std::string, SHADER_STAGE_COUNT> hashes;
-		for (const auto &stage : stages) {
-			uint8_t digest[32];
-			const auto *data = reinterpret_cast<const uint8_t *>(stage.spirv.data());
-			const Error err = CryptoCore::sha256(data, stage.spirv.size() * sizeof(uint32_t), digest);
-			DEV_ASSERT(err == OK);
-			(void)err;
-			const CharString hex = String::hex_encode_buffer(digest, sizeof(digest)).ascii();
-			hashes[static_cast<size_t>(stage.stage)] = hex.get_data();
+		if (ensure_embedded_plan(key.options)) {
+			std::lock_guard<std::mutex> lock(prepared_mutex);
+			return find_prepared_locked(key);
 		}
-		for (const auto &entry : embedded::entries) {
-			if (hashes[0] != entry.sha256[0] || hashes[1] != entry.sha256[1] || hashes[2] != entry.sha256[2]) {
-				continue;
-			}
-			const CompileKey compiled(entry.options());
-			if (exact_fields(key.options) == exact_fields(compiled.options) && contains_storage_formats(key.options, compiled.options)) {
-				seed_verified_plan(compiled.options, entry.plan());
-				std::lock_guard<std::mutex> lock(prepared_mutex);
-				return prepared.find(compiled)->second;
+		result = compile_shader(bytecode->stages, key.options);
+		if (result.ok()) {
+			const std::string cache_key = godot::webgpu_shader_plan_cache::make_key(bytecode->stages, key.options);
+			if (!cache_key.empty()) {
+				godot::webgpu_shader_plan_cache::store_plan(cache_key, result);
 			}
 		}
-#endif
-		result = compile_shader(stages, key.options);
 	}
 	auto value = std::make_shared<const PreparedShader>(PreparedShader{ std::move(result), key });
 	std::lock_guard<std::mutex> lock(prepared_mutex);
+	if (const auto cached = find_prepared_locked(key)) {
+		return cached;
+	}
 	return prepared.emplace(std::move(key), std::move(value)).first->second;
+}
+
+bool RenderingShaderContainerWebGPU::ensure_embedded_plan(const CompileOptions &p_options) const {
+	const CompileKey key(p_options);
+	{
+		std::lock_guard<std::mutex> lock(prepared_mutex);
+		if (find_prepared_locked(key)) {
+			return true;
+		}
+	}
+	const auto bytecode = get_immutable_data();
+	if (!bytecode->diagnostic.empty()) {
+		return false;
+	}
+	const std::string cache_key = godot::webgpu_shader_plan_cache::make_key(bytecode->stages, key.options);
+	if (!cache_key.empty()) {
+		ShaderPlan cached;
+		if (godot::webgpu_shader_plan_cache::lookup_plan(cache_key, cached)) {
+			seed_verified_plan(key.options, std::move(cached));
+			return true;
+		}
+	}
+#ifdef WEBGPU_PRECOMPILED_SHADERS
+	std::array<std::string, SHADER_STAGE_COUNT> hashes;
+	for (const auto &stage : bytecode->stages) {
+		uint8_t digest[32];
+		const auto *data = reinterpret_cast<const uint8_t *>(stage.spirv.data());
+		const Error err = CryptoCore::sha256(data, stage.spirv.size() * sizeof(uint32_t), digest);
+		DEV_ASSERT(err == OK);
+		(void)err;
+		const CharString hex = String::hex_encode_buffer(digest, sizeof(digest)).ascii();
+		hashes[static_cast<size_t>(stage.stage)] = hex.get_data();
+	}
+	for (const auto &entry : embedded::entries) {
+		if (hashes[0] != entry.sha256[0] || hashes[1] != entry.sha256[1] || hashes[2] != entry.sha256[2]) {
+			continue;
+		}
+		const CompileKey compiled(entry.options());
+		if (exact_fields(key.options) == exact_fields(compiled.options) && contains_storage_formats(key.options, compiled.options)) {
+			seed_verified_plan(compiled.options, entry.plan());
+			return true;
+		}
+	}
+#endif
+	return false;
+}
+
+godot::webgpu::PrepareRequest RenderingShaderContainerWebGPU::acquire_prepare(const CompileOptions &p_options, bool p_allow_enqueue) const {
+	const CompileKey key(p_options);
+	std::lock_guard<std::mutex> lock(prepared_mutex);
+	if (find_prepared_locked(key)) {
+		return { {}, true, false };
+	}
+	if (const auto in_flight = preparing.find(key); in_flight != preparing.end()) {
+		return { in_flight->second, false };
+	}
+	if (!p_allow_enqueue) {
+		return {};
+	}
+	auto state = std::make_shared<godot::webgpu::PrepareJobState>();
+	preparing.emplace(key, state);
+	return { std::move(state), false, true };
+}
+
+void RenderingShaderContainerWebGPU::complete_prepare(const CompileOptions &p_options, const std::shared_ptr<PrepareJobState> &p_state,
+		std::shared_ptr<const PreparedShader> p_result) const {
+	{
+		std::lock_guard<std::mutex> lock(p_state->mutex);
+		p_state->result = std::move(p_result);
+		p_state->completed = true;
+	}
+	p_state->condition.notify_all();
+
+	const CompileKey key(p_options);
+	std::lock_guard<std::mutex> lock(prepared_mutex);
+	if (const auto in_flight = preparing.find(key); in_flight != preparing.end() && in_flight->second == p_state) {
+		preparing.erase(in_flight);
+	}
+}
+
+std::shared_ptr<const PreparedShader> RenderingShaderContainerWebGPU::wait_prepare(const std::shared_ptr<PrepareJobState> &p_state) const {
+	if (!p_state) {
+		return {};
+	}
+	std::unique_lock<std::mutex> lock(p_state->mutex);
+	p_state->condition.wait(lock, [&p_state]() { return p_state->completed; });
+	return p_state->result;
 }
 
 void RenderingShaderContainerWebGPU::seed_verified_plan(const CompileOptions &p_options, ShaderPlan p_plan) const {

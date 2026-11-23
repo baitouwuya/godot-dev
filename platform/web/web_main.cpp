@@ -32,6 +32,9 @@
 #include "godot_js.h"
 #include "os_web.h"
 #include "web_pack_stream.h"
+#ifdef WEBGPU_ENABLED
+#include "drivers/webgpu/webgpu_shader_plan_cache.h"
+#endif
 
 #include "core/config/engine.h"
 #include "core/io/resource_loader.h"
@@ -58,8 +61,29 @@ static uint64_t target_ticks = 0;
 
 static bool main_started = false;
 static bool shutdown_complete = false;
-enum class StartupPhase { SETUP2, START, FIRST_FRAME };
+enum class StartupPhase { SETUP2, START_PREP, SCENE_REQUEST, SCENE_LOAD, START_FINISH, SHADER_PREWARM, FIRST_FRAME, RUNNING };
 static StartupPhase startup_phase = StartupPhase::SETUP2;
+#ifdef WEBGPU_ENABLED
+static uint32_t shader_prewarm_total_base = 0;
+static uint32_t shader_prewarm_completed_base = 0;
+static uint64_t shader_prewarm_start_usec = 0;
+static constexpr uint64_t SHADER_PREWARM_TIMEOUT_USEC = 30'000'000;
+#endif
+
+// The startup progress bridge carries a stage-local ratio and a stage key
+// understood by engine.js. Keep the keys in sync with nativeStartupStages.
+static constexpr struct {
+	Main::WebSetup2Step step;
+	const char *stage;
+} setup2_steps[] = {
+	{ Main::WebSetup2Step::DISPLAY, "setup2_display" },
+	{ Main::WebSetup2Step::RENDERING, "setup2_rendering" },
+	{ Main::WebSetup2Step::AUDIO_AND_WINDOW, "setup2_audio_and_window" },
+	{ Main::WebSetup2Step::TEXT, "setup2_text" },
+	{ Main::WebSetup2Step::SCENE, "setup2_scene" },
+	{ Main::WebSetup2Step::FINALIZE, "setup2_finalize" },
+};
+static size_t setup2_step = 0;
 
 void exit_callback() {
 	if (!shutdown_complete) {
@@ -94,6 +118,9 @@ static void abort_startup(int p_exit_code, const char *p_message) {
 }
 
 void main_loop_callback() {
+#ifdef WEBGPU_ENABLED
+	godot::webgpu::webgpu_flush_shader_cache_writes();
+#endif
 #ifndef PROXY_TO_PTHREAD_ENABLED
 	uint64_t current_ticks = os->get_ticks_usec();
 #endif
@@ -122,6 +149,9 @@ void main_loop_callback() {
 	if (os->main_loop_iterate()) {
 		begin_shutdown();
 	}
+#ifdef WEBGPU_ENABLED
+	godot::webgpu::webgpu_flush_shader_cache_writes();
+#endif
 }
 
 void print_web_header() {
@@ -146,21 +176,55 @@ void print_web_header() {
 static void startup_loop_callback() {
 	switch (startup_phase) {
 		case StartupPhase::SETUP2: {
-			if (Main::setup2() != OK) {
+			if (Main::web_setup2_step(setup2_steps[setup2_step].step) != OK) {
 				abort_startup(EXIT_FAILURE, "Godot failed to initialize servers.");
+				return;
+			}
+			if (++setup2_step < std_size(setup2_steps)) {
+				godot_js_os_report_progress(0.0f, setup2_steps[setup2_step].stage);
 				return;
 			}
 			main_started = true;
 			print_web_header();
 			ResourceLoader::set_abort_on_missing_resources(false);
-			startup_phase = StartupPhase::START;
-			godot_js_os_report_progress(0.76f, "Loading scene and resident textures...");
+			startup_phase = StartupPhase::START_PREP;
+			godot_js_os_report_progress(0.0f, "start_prep");
 			return;
 		}
-		case StartupPhase::START: {
-			const int result = Main::start();
+		case StartupPhase::START_PREP: {
+			bool load_main_scene = false;
+			const int result = Main::web_start_prepare(load_main_scene);
 			if (result != EXIT_SUCCESS || !os->get_main_loop()) {
 				abort_startup(result, result == EXIT_SUCCESS ? "Godot exited before starting a scene." : "Godot failed to start the scene.");
+				return;
+			}
+			startup_phase = load_main_scene ? StartupPhase::SCENE_REQUEST : StartupPhase::START_FINISH;
+			godot_js_os_report_progress(0.0f, load_main_scene ? "scene_load" : "start_finish");
+			return;
+		}
+		case StartupPhase::SCENE_REQUEST: {
+			if (Main::web_request_main_scene_load() != OK) {
+				abort_startup(EXIT_FAILURE, "Godot failed to request the main scene.");
+				return;
+			}
+			startup_phase = StartupPhase::SCENE_LOAD;
+			godot_js_os_report_progress(0.0f, "scene_load");
+			return;
+		}
+		case StartupPhase::SCENE_LOAD: {
+			float progress = 0.0f;
+			const bool finished = Main::web_poll_main_scene_load(progress);
+			godot_js_os_report_progress(progress, "scene_load");
+			if (finished) {
+				startup_phase = StartupPhase::START_FINISH;
+				godot_js_os_report_progress(0.0f, "start_finish");
+			}
+			return;
+		}
+		case StartupPhase::START_FINISH: {
+			const int result = Main::web_start_finish();
+			if (result != EXIT_SUCCESS) {
+				abort_startup(result, "Godot failed to start the scene.");
 				return;
 			}
 			os->get_main_loop()->initialize();
@@ -171,15 +235,51 @@ static void startup_loop_callback() {
 				SceneTree::get_singleton()->get_root()->emit_signal(SNAME("files_dropped"), ps);
 			}
 #endif
+#ifdef WEBGPU_ENABLED
+			shader_prewarm_total_base = godot::webgpu::webgpu_total_shader_prepares();
+			shader_prewarm_completed_base = godot::webgpu::webgpu_completed_shader_prepares();
+			shader_prewarm_start_usec = os->get_ticks_usec();
+			startup_phase = StartupPhase::SHADER_PREWARM;
+			godot_js_os_report_progress(0.0f, "shader_prewarm");
+#else
 			startup_phase = StartupPhase::FIRST_FRAME;
-			godot_js_os_report_progress(0.93f, "Preparing first frame pipelines...");
+			godot_js_os_report_progress(0.0f, "first_frame");
+#endif
+			return;
+		}
+		case StartupPhase::SHADER_PREWARM: {
+#ifdef WEBGPU_ENABLED
+			godot::webgpu::webgpu_flush_shader_cache_writes();
+			const uint32_t pending = godot::webgpu::webgpu_pending_shader_prepares();
+			const uint32_t total_now = godot::webgpu::webgpu_total_shader_prepares();
+			const uint32_t completed_now = godot::webgpu::webgpu_completed_shader_prepares();
+			const uint32_t total = total_now >= shader_prewarm_total_base ? total_now - shader_prewarm_total_base : 0;
+			const uint32_t completed = completed_now >= shader_prewarm_completed_base ? completed_now - shader_prewarm_completed_base : 0;
+			const float ratio = total > 0 ? MIN(1.0f, float(completed) / float(total)) : (pending == 0 ? 1.0f : 0.0f);
+			godot_js_os_report_progress(ratio, "shader_prewarm");
+			const bool timed_out = os->get_ticks_usec() - shader_prewarm_start_usec >= SHADER_PREWARM_TIMEOUT_USEC;
+			if (pending == 0 || timed_out) {
+				godot::webgpu::webgpu_flush_shader_cache_writes();
+				startup_phase = StartupPhase::FIRST_FRAME;
+				godot_js_os_report_progress(0.0f, "first_frame");
+			}
+#else
+			startup_phase = StartupPhase::FIRST_FRAME;
+			godot_js_os_report_progress(0.0f, "first_frame");
+#endif
 			return;
 		}
 		case StartupPhase::FIRST_FRAME: {
+#ifdef WEBGPU_ENABLED
+			godot::webgpu::webgpu_flush_shader_cache_writes();
+#endif
 			DisplayServerWeb::get_singleton()->check_size_force_redraw();
 			Main::force_redraw();
 			const uint64_t before = Engine::get_singleton()->get_process_frames();
 			const bool quit = os->main_loop_iterate();
+#ifdef WEBGPU_ENABLED
+			godot::webgpu::webgpu_flush_shader_cache_writes();
+#endif
 			if (quit && os->get_exit_code() != EXIT_SUCCESS) {
 				abort_startup(os->get_exit_code(), "Godot failed during its first frame.");
 				return;
@@ -187,17 +287,22 @@ static void startup_loop_callback() {
 			if (Engine::get_singleton()->get_process_frames() == before) {
 				if (quit) {
 					abort_startup(EXIT_FAILURE, "Godot failed before the first frame iteration.");
+				} else {
+					godot_js_os_report_progress(0.0f, "first_frame");
 				}
 				return; // ERR_BUSY does not run Main::iteration().
 			}
-			godot_js_os_report_progress(1.0f, "Ready");
+			godot_js_os_report_progress(1.0f, "running");
 			godot_js_os_first_frame_ready(!quit);
 			if (quit) {
 				begin_shutdown();
 			} else {
-				emscripten_cancel_main_loop();
-				emscripten_set_main_loop(main_loop_callback, -1, false);
+				startup_phase = StartupPhase::RUNNING;
 			}
+			return;
+		}
+		case StartupPhase::RUNNING: {
+			main_loop_callback();
 			return;
 		}
 	}
@@ -223,8 +328,11 @@ extern EMSCRIPTEN_KEEPALIVE int godot_web_main(int argc, char *argv[]) {
 		return result;
 	}
 
+#ifdef WEBGPU_ENABLED
+	godot::webgpu_shader_plan_cache::hydrate_from_js();
+#endif
 	WebPackStream::mount_partial_files();
-	godot_js_os_report_progress(0.56f, "Initializing renderer and shaders...");
+	godot_js_os_report_progress(0.0f, setup2_steps[0].stage);
 	emscripten_set_main_loop(startup_loop_callback, -1, false);
 	return EXIT_SUCCESS;
 }

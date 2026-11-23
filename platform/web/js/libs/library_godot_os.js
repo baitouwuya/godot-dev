@@ -62,6 +62,7 @@ const GodotConfig = {
 		virtual_keyboard: false,
 		persistent_drops: false,
 		godot_pool_size: 4,
+		emscripten_pool_size: 0,
 		on_execute: null,
 		on_exit: null,
 		on_startup_progress: null,
@@ -75,6 +76,7 @@ const GodotConfig = {
 			GodotConfig.virtual_keyboard = p_opts['virtualKeyboard'];
 			GodotConfig.persistent_drops = !!p_opts['persistentDrops'];
 			GodotConfig.godot_pool_size = p_opts['godotPoolSize'];
+			GodotConfig.emscripten_pool_size = p_opts['emscriptenPoolSize'] || (typeof Module !== 'undefined' ? Module['emscriptenPoolSize'] : 0) || 0;
 			GodotConfig.on_execute = p_opts['onExecute'];
 			GodotConfig.on_exit = p_opts['onExit'];
 			GodotConfig.on_startup_progress = p_opts['onStartupProgress'];
@@ -94,6 +96,7 @@ const GodotConfig = {
 			GodotConfig.canvas_resize_policy = 2;
 			GodotConfig.virtual_keyboard = false;
 			GodotConfig.persistent_drops = false;
+			GodotConfig.emscripten_pool_size = 0;
 			GodotConfig.on_execute = null;
 			GodotConfig.on_exit = null;
 			GodotConfig.on_startup_progress = null;
@@ -354,6 +357,9 @@ const GodotPackStream = {
 		},
 
 		request_full: function (index) {
+			if (!GodotPackStream.is_owner_thread()) {
+				return;
+			}
 			const entry = GodotPackStream.entries[index];
 			if (entry.state === 'idle') {
 				entry.state = 'queued';
@@ -366,6 +372,9 @@ const GodotPackStream = {
 		},
 
 		pump: function () {
+			if (!GodotPackStream.is_owner_thread()) {
+				return;
+			}
 			if (!GodotPackStream.started) {
 				return;
 			}
@@ -410,6 +419,9 @@ const GodotPackStream = {
 		},
 
 		evict: function (index) {
+			if (!GodotPackStream.is_owner_thread()) {
+				return;
+			}
 			const entry = GodotPackStream.entries[index];
 			if (entry.middle) {
 				const slabs = GodotPackStream.pack['slabs'];
@@ -422,6 +434,10 @@ const GodotPackStream = {
 			GodotPackStream.slots -= 1;
 			GodotPackStream.slot_bytes -= entry.data['tailStart'] - entry.data['headEnd'];
 			GodotPackStream.pump();
+		},
+
+		is_owner_thread: function () {
+			return typeof ENVIRONMENT_IS_PTHREAD === 'undefined' || !ENVIRONMENT_IS_PTHREAD;
 		},
 	},
 
@@ -478,6 +494,9 @@ const GodotPackStream = {
 	godot_js_pck_poll_ready__proxy: 'sync',
 	godot_js_pck_poll_ready__sig: 'ii',
 	godot_js_pck_poll_ready: function (successPtr) {
+		if (!GodotPackStream.is_owner_thread()) {
+			return -1;
+		}
 		if (!GodotPackStream.ready.length) {
 			return -1;
 		}
@@ -653,7 +672,9 @@ const GodotOS = {
 			return 1;
 		}
 
-		return GodotConfig.godot_pool_size;
+		const configured = Math.max(0, Number(GodotConfig.godot_pool_size) || 0);
+		const emscripten = Math.max(0, Number(GodotConfig.emscripten_pool_size) || (typeof Module !== 'undefined' ? Number(Module['emscriptenPoolSize']) || 0 : 0));
+		return emscripten > 0 ? Math.max(0, Math.min(configured, emscripten - 2)) : configured;
 	},
 
 	godot_js_os_download_buffer__proxy: 'sync',

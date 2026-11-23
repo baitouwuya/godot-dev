@@ -86,6 +86,7 @@ void RenderingDeviceDriverWebGPU::command_begin_label(CommandBufferID p_buffer, 
 	cmd.labels.emplace_back(p_name);
 	const auto label = wg_string(cmd.labels.back());
 	if (cmd.render) {
+		cmd.flush_render_batch();
 		wgpuRenderPassEncoderPushDebugGroup(cmd.render.get(), label);
 	} else if (cmd.compute) {
 		wgpuComputePassEncoderPushDebugGroup(cmd.compute.get(), label);
@@ -101,6 +102,7 @@ void RenderingDeviceDriverWebGPU::command_end_label(CommandBufferID p_buffer) {
 		return;
 	}
 	if (cmd.render) {
+		cmd.flush_render_batch();
 		wgpuRenderPassEncoderPopDebugGroup(cmd.render.get());
 	} else if (cmd.compute) {
 		wgpuComputePassEncoderPopDebugGroup(cmd.compute.get());
@@ -112,6 +114,7 @@ void RenderingDeviceDriverWebGPU::command_insert_breadcrumb(CommandBufferID p_bu
 	auto &cmd = recording(*state, p_buffer);
 	const std::string label = "Breadcrumb " + std::to_string(p_data);
 	if (cmd.render) {
+		cmd.flush_render_batch();
 		wgpuRenderPassEncoderInsertDebugMarker(cmd.render.get(), wg_string(label));
 	} else if (cmd.compute) {
 		wgpuComputePassEncoderInsertDebugMarker(cmd.compute.get(), wg_string(label));

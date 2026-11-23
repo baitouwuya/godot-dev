@@ -1,4 +1,5 @@
 #include "webgpu_perf_stats.h"
+#include "webgpu_shader_plan_cache.h"
 #include "webgpu_shader_resources.h"
 
 #include <algorithm>
@@ -11,7 +12,7 @@ namespace {
 
 template <typename Create>
 auto measure_pipeline_create(Create p_create, uint64_t &r_calls, double &r_ms) {
-	if (webgpu_perf_stats.in_raf && webgpu_perf_is_enabled()) {
+	if (webgpu_perf_stats.in_raf && webgpu_perf_init_owner()) {
 		const double start_ms = emscripten_get_now();
 		auto handle = p_create();
 		r_ms += emscripten_get_now() - start_ms;
@@ -226,6 +227,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		pipeline->constants.push_back(p_constants[i]);
 	}
+	schedule_shader_prepare(p_shader, p_constants);
 	pipeline->create = [this](PipelineResource &r_variant, const ShaderVariant &p_shader) {
 		WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
 		desc.label = wg_string(r_variant.label);
@@ -334,6 +336,11 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		pipeline->constants.push_back(p_constants[i]);
 	}
+	if (auto candidate = scene_override_options(*pipeline, pipeline->source->options)) {
+		schedule_shader_prepare_options(p_shader, *candidate);
+	} else {
+		schedule_shader_prepare(p_shader, p_constants);
+	}
 	const auto vertex_format = p_format ? resource<VertexFormatResource>(p_format) : nullptr;
 	std::vector<WGPUVertexBufferLayout> vertex_layouts;
 	if (vertex_format) {
@@ -434,27 +441,15 @@ std::shared_ptr<PipelineResource> RenderingDeviceDriverWebGPU::materialize_pipel
 	const CompileOptions &options = overrides ? *overrides : r_pipeline.source->options;
 	std::shared_ptr<ShaderVariant> variant;
 	if (auto candidate = scene_override_options(r_pipeline, options)) {
-		const CompileKey key(*candidate);
-		if (const auto cached = r_pipeline.source->variants.find(key); cached != r_pipeline.source->variants.end()) {
-			variant = cached->second;
-		} else {
-			// Probe the CPU plan without reporting a shader error if specialization
-			// still needs to be frozen. Keep that work in the shader timing counter.
-			const bool timed = webgpu_perf_stats.in_raf && webgpu_perf_is_enabled();
-			const double start = timed ? emscripten_get_now() : 0.0;
-			const auto prepared = r_pipeline.source->source->prepare(key.options);
-			if (timed) {
-				webgpu_perf_stats.frame.work.shader_module_ms += emscripten_get_now() - start;
-			}
-			if (prepared->plan.ok()) {
-				variant = realize_shader(r_pipeline.source, {}, key.options);
-			}
-		}
+		// realize_shader() owns CompileKey normalization, including immutable
+		// sampler identities. Avoid probing the raw candidate with a mismatched key.
+		variant = realize_shader(r_pipeline.source, {}, *candidate);
 	}
 	if (!variant) {
 		const VectorView<PipelineSpecializationConstant> constants(r_pipeline.constants.data(), r_pipeline.constants.size());
 		variant = realize_shader(r_pipeline.source, constants, options);
 	}
+	godot::webgpu_shader_plan_cache::flush_pending_writes();
 	if (!variant) {
 		return {};
 	}

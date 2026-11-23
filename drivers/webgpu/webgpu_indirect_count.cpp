@@ -96,6 +96,7 @@ void RenderingDeviceDriverWebGPU::draw_indirect_count(CommandBufferID p_buffer, 
 	if (!prepare_dispatch(cmd, false, p_indexed, masked)) {
 		return;
 	}
+	cmd.flush_render_batch();
 	for (uint32_t i = 0; i < p_max; ++i) {
 		const uint64_t offset = uint64_t(i) * words * sizeof(uint32_t);
 		if (p_indexed) {

@@ -38,6 +38,7 @@
 #include "web_pack_stream.h"
 
 #include "core/io/file_access.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/main_loop.h"
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
@@ -86,6 +87,9 @@ void OS_Web::alert(const String &p_alert, const String &p_title) {
 // Lifecycle
 void OS_Web::initialize() {
 	OS_Unix::initialize_core();
+#ifdef WEBGPU_ENABLED
+	godot::webgpu::webgpu_perf_init_owner();
+#endif
 	WebPackStream::initialize();
 	IPWeb::make_default();
 	NetSocketWeb::make_default();
@@ -110,23 +114,23 @@ void OS_Web::fs_sync_callback() {
 
 template <bool p_measure>
 static bool iterate_and_poll_upgrades() {
-	double start_ms;
+	const double start_ms = emscripten_get_now();
 	if constexpr (p_measure) {
 		webgpu_perf_stats.frame.admitted = true;
-		start_ms = emscripten_get_now();
 	}
 	const bool quit = Main::iteration();
+	const double iter_ms = emscripten_get_now() - start_ms;
 	if constexpr (p_measure) {
-		webgpu_perf_stats.frame.iter_ms = emscripten_get_now() - start_ms;
+		webgpu_perf_stats.frame.iter_ms = iter_ms;
 	}
-	if (!quit) {
+	if (!quit && iter_ms <= 10.0) {
 		// Also service idle iterations: completing an upgrade can request its own redraw.
 		if constexpr (p_measure) {
-			start_ms = emscripten_get_now();
-		}
-		WebPackStream::poll_upgrades(2500);
-		if constexpr (p_measure) {
-			webgpu_perf_stats.frame.pack_upgrade_ms = emscripten_get_now() - start_ms;
+			const double upgrade_start_ms = emscripten_get_now();
+			WebPackStream::poll_upgrades(2500);
+			webgpu_perf_stats.frame.pack_upgrade_ms = emscripten_get_now() - upgrade_start_ms;
+		} else {
+			WebPackStream::poll_upgrades(2500);
 		}
 	}
 	return quit;
@@ -142,6 +146,13 @@ bool OS_Web::main_loop_iterate() {
 	}
 
 	DisplayServer::get_singleton()->process_events();
+
+#ifdef WEBGPU_ENABLED
+	if (godot::webgpu::webgpu_perf_is_enabled() && godot::webgpu::webgpu_perf_worker_count.load(std::memory_order_relaxed) == 0) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		godot::webgpu::webgpu_perf_set_worker_count(pool ? uint32_t(pool->get_thread_count()) : 0);
+	}
+#endif
 
 #ifdef RD_ENABLED
 	if (RenderingDevice *rd = RenderingDevice::get_singleton()) {

@@ -1,14 +1,21 @@
 #include "webgpu_shader_resources.h"
 #include "webgpu_perf_stats.h"
+#include "webgpu_shader_plan_cache.h"
 
 #include "core/object/worker_thread_pool.h"
 
+#include <chrono>
+#include <atomic>
 #include <cstring>
 
 using namespace godot::webgpu;
 
 namespace godot::webgpu {
 namespace {
+
+std::atomic<uint32_t> pending_shader_prepares{ 0 };
+std::atomic<uint32_t> completed_shader_prepares{ 0 };
+std::atomic<uint32_t> total_shader_prepares{ 0 };
 
 CompileOptions variant_options(const ShaderResource &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, CompileOptions options) {
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
@@ -33,13 +40,102 @@ CompileOptions variant_options(const ShaderResource &p_shader, VectorView<RDD::P
 struct PrepareJob {
 	Ref<RenderingShaderContainerWebGPU> source;
 	CompileOptions options;
+	std::shared_ptr<PrepareJobState> state;
 	static void run(void *p_data) {
 		std::unique_ptr<PrepareJob> job(static_cast<PrepareJob *>(p_data));
-		job->source->prepare(job->options);
+		const auto start = std::chrono::steady_clock::now();
+		auto prepared = job->source->prepare(job->options);
+		const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+		webgpu_perf_add_worker_tint_us(static_cast<uint64_t>(elapsed_us));
+		job->source->complete_prepare(job->options, job->state, std::move(prepared));
+		pending_shader_prepares.fetch_sub(1, std::memory_order_acq_rel);
+		completed_shader_prepares.fetch_add(1, std::memory_order_release);
 	}
 };
 
+#ifdef THREADS_ENABLED
+WorkerThreadPool *get_prepare_pool() {
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	return pool && pool->get_thread_count() > 0 ? pool : nullptr;
+}
+
+int64_t enqueue_prepare_job(WorkerThreadPool *p_pool, const Ref<RenderingShaderContainerWebGPU> &p_source, const CompileOptions &p_options,
+		const PrepareRequest &p_request, bool p_high_priority) {
+	if (!p_request.state) {
+		return -1;
+	}
+	webgpu_perf_set_worker_count(p_pool->get_thread_count());
+	if (p_request.enqueue) {
+		pending_shader_prepares.fetch_add(1, std::memory_order_acq_rel);
+		total_shader_prepares.fetch_add(1, std::memory_order_acq_rel);
+		const int64_t task_id = p_pool->add_native_task(PrepareJob::run,
+				new PrepareJob{ p_source, p_options, p_request.state }, p_high_priority, "Prepare WebGPU shader");
+		if (task_id < 0) {
+			pending_shader_prepares.fetch_sub(1, std::memory_order_acq_rel);
+			total_shader_prepares.fetch_sub(1, std::memory_order_acq_rel);
+		}
+		p_request.state->task_id.store(task_id, std::memory_order_release);
+	}
+	return p_request.state->task_id.load(std::memory_order_acquire);
+}
+#endif
+
+int64_t queue_shader_prepare(const Ref<RenderingShaderContainerWebGPU> &p_source, const CompileOptions &p_options) {
+#ifdef THREADS_ENABLED
+	WorkerThreadPool *pool = get_prepare_pool();
+	if (!pool) {
+		return -1;
+	}
+	if (p_source->ensure_embedded_plan(p_options)) {
+		return -1;
+	}
+	const PrepareRequest request = p_source->acquire_prepare(p_options, true);
+	if (request.cached || !request.state) {
+		return -1;
+	}
+	return enqueue_prepare_job(pool, p_source, p_options, request, false);
+#else
+	return -1;
+#endif
+}
+
+std::shared_ptr<const PreparedShader> prepare_shader_plan(const Ref<RenderingShaderContainerWebGPU> &p_source, const CompileOptions &p_options) {
+#ifdef THREADS_ENABLED
+	if (p_source->ensure_embedded_plan(p_options)) {
+		return p_source->prepare(p_options);
+	}
+	// Only join an already in-flight worker preparation; if none was scheduled yet,
+	// compile directly here rather than queueing behind low-priority background work.
+	const PrepareRequest request = p_source->acquire_prepare(p_options, false);
+	if (request.cached) {
+		return p_source->prepare(p_options);
+	}
+	if (request.state) {
+		return p_source->wait_prepare(request.state);
+	}
+#endif
+	const auto start = std::chrono::steady_clock::now();
+	auto prepared = p_source->prepare(p_options);
+	if (webgpu_perf_init_owner() && webgpu_perf_stats.in_raf) {
+		webgpu_perf_stats.frame.work.tint_calls++;
+		webgpu_perf_stats.frame.work.tint_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	}
+	return prepared;
+}
+
 } // namespace
+
+uint32_t webgpu_pending_shader_prepares() {
+	return pending_shader_prepares.load(std::memory_order_acquire);
+}
+
+uint32_t webgpu_completed_shader_prepares() {
+	return completed_shader_prepares.load(std::memory_order_acquire);
+}
+
+uint32_t webgpu_total_shader_prepares() {
+	return total_shader_prepares.load(std::memory_order_acquire);
+}
 
 const StageOutput &ShaderVariant::stage(Stage p_stage) const {
 	for (const StageOutput &stage : prepared->plan.stages) {
@@ -83,15 +179,12 @@ RDD::ShaderID RenderingDeviceDriverWebGPU::shader_create_from_container(const Re
 			shader->immutable[{ *found_set, sampler.binding, i, Role::SAMPLER }] = resource<SamplerResource>(sampler.ids[i]);
 		}
 	}
-	// On the calling thread, wait for first use so the real constants and bound view formats are known.
-#ifdef THREADS_ENABLED
-	if (shader_class.ends_with("ShaderRD")) {
-		// ShaderRD can call here from its GLSL worker group. This separate CPU
-		// job must not access driver state or wait on browser callbacks.
-		shader->prepare_task = WorkerThreadPool::get_singleton()->add_native_task(PrepareJob::run,
-				new PrepareJob{ shader->source, variant_options(*shader, {}, shader->options) }, true, "Prepare WebGPU shader");
+	// Defer CPU shader preparation until a pipeline specifies real specialization
+	// constants or override options; scheduling {} for every created shader floods
+	// the worker pool with unused permutations during startup.
+	if (Thread::get_caller_id() == state->owner_thread) {
+		webgpu_perf_init_owner();
 	}
-#endif // THREADS_ENABLED
 	return resource_id<ShaderID>(std::move(shader));
 }
 
@@ -103,26 +196,38 @@ Error RenderingDeviceDriverWebGPU::set_shader_compile_options(ShaderID p_shader,
 }
 
 int64_t RenderingDeviceDriverWebGPU::schedule_shader_prepare(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_constants) {
-	state->assert_owner();
 	const auto &shader = *resource<ShaderResource>(p_shader);
-	return WorkerThreadPool::get_singleton()->add_native_task(PrepareJob::run, new PrepareJob{ shader.source, variant_options(shader, p_constants, shader.options) }, true, "Prepare WebGPU shader");
+	return schedule_shader_prepare_with_options(p_shader, p_constants, shader.options);
+}
+
+int64_t RenderingDeviceDriverWebGPU::schedule_shader_prepare_options(ShaderID p_shader, const CompileOptions &p_options) {
+	if (Thread::get_caller_id() == state->owner_thread) {
+		webgpu_perf_init_owner();
+	}
+	const auto &shader = *resource<ShaderResource>(p_shader);
+	return queue_shader_prepare(shader.source, variant_options(shader, {}, p_options));
+}
+
+int64_t RenderingDeviceDriverWebGPU::schedule_shader_prepare_with_options(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_constants,
+		const CompileOptions &p_options) {
+	if (Thread::get_caller_id() == state->owner_thread) {
+		webgpu_perf_init_owner();
+	}
+	const auto &shader = *resource<ShaderResource>(p_shader);
+	return queue_shader_prepare(shader.source, variant_options(shader, p_constants, p_options));
 }
 
 std::shared_ptr<ShaderVariant> RenderingDeviceDriverWebGPU::realize_shader(const std::shared_ptr<ShaderResource> &p_shader, VectorView<PipelineSpecializationConstant> p_constants, const CompileOptions &p_options) {
 	state->assert_owner();
-	if (p_shader->prepare_task != -1) {
-		WorkerThreadPool::get_singleton()->wait_for_task_completion(p_shader->prepare_task);
-		p_shader->prepare_task = -1;
-	}
 	const CompileKey key(variant_options(*p_shader, p_constants, p_options));
 	if (auto it = p_shader->variants.find(key); it != p_shader->variants.end()) {
 		return it->second;
 	}
 #ifdef WEB_ENABLED
-	const bool perf_active = webgpu_perf_is_enabled() && webgpu_perf_stats.in_raf;
+	const bool perf_active = webgpu_perf_init_owner() && webgpu_perf_stats.in_raf;
 	const double perf_start_ms = perf_active ? emscripten_get_now() : 0.0;
 #endif
-	auto prepared = p_shader->source->prepare(key.options);
+	auto prepared = prepare_shader_plan(p_shader->source, key.options);
 	const ShaderPlan &plan = prepared->plan;
 	ERR_FAIL_COND_V_MSG(!plan.ok(), {}, String::utf8(plan.diagnostic.c_str()));
 	if (auto it = p_shader->variants.find(prepared->key); it != p_shader->variants.end()) {
@@ -149,7 +254,15 @@ std::shared_ptr<ShaderVariant> RenderingDeviceDriverWebGPU::realize_shader(const
 		desc.label = wg_string(p_shader->label);
 		desc.label = { p_shader->source->shader_name.get_data(), static_cast<size_t>(p_shader->source->shader_name.length()) };
 		auto &module = variant->modules[static_cast<size_t>(stage.stage)];
+	#ifdef WEB_ENABLED
+		const double module_start_ms = perf_active ? emscripten_get_now() : 0.0;
+	#endif
 		module.reset(wgpuDeviceCreateShaderModule(state->device.get(), &desc));
+	#ifdef WEB_ENABLED
+		if (perf_active) {
+			webgpu_perf_stats.frame.work.module_ms += emscripten_get_now() - module_start_ms;
+		}
+	#endif
 		ERR_FAIL_COND_V(!module, {});
 	}
 #ifdef WEB_ENABLED
@@ -170,11 +283,6 @@ void RenderingDeviceDriverWebGPU::shader_destroy_modules(ShaderID p_shader) {
 
 void RenderingDeviceDriverWebGPU::shader_free(ShaderID p_shader) {
 	state->assert_owner();
-	const auto &shader = resource<ShaderResource>(p_shader);
-	if (shader->prepare_task != -1) {
-		WorkerThreadPool::get_singleton()->wait_for_task_completion(shader->prepare_task);
-		shader->prepare_task = -1;
-	}
 	free_id<ShaderResource>(p_shader);
 }
 

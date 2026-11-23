@@ -31,6 +31,10 @@
 #include "render_forward_clustered.h"
 
 #include "core/config/project_settings.h"
+#ifdef WEBGPU_ENABLED
+#include "core/os/os.h"
+#include "drivers/webgpu/webgpu_perf_stats.h"
+#endif
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -1713,6 +1717,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	ERR_FAIL_NULL(p_render_data);
 
+#ifdef WEBGPU_ENABLED
+	const bool webgpu_perf_enabled = godot::webgpu::webgpu_perf_is_enabled();
+#endif
+
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
 	Ref<RenderBufferDataForwardClustered> rb_data;
@@ -1917,10 +1925,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
 
+	#ifdef WEBGPU_ENABLED
+	const uint64_t rlist_start_usec = webgpu_perf_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+	#endif
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
 	render_list[RENDER_LIST_MOTION].sort_by_key();
 	render_list[RENDER_LIST_ALPHA].sort_by_reverse_depth_and_priority();
+	#ifdef WEBGPU_ENABLED
+	if (webgpu_perf_enabled) {
+		godot::webgpu::webgpu_perf_stats.frame.work.rlist_ms += double(OS::get_singleton()->get_ticks_usec() - rlist_start_usec) / 1000.0;
+	}
+	#endif
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
@@ -2186,11 +2202,19 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			normal_roughness_views[v] = rb_data->get_normal_roughness(v);
 		}
 	}
+	#ifdef WEBGPU_ENABLED
+	const uint64_t cluster_start_usec = webgpu_perf_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+	#endif
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
+	#ifdef WEBGPU_ENABLED
+	if (webgpu_perf_enabled) {
+		godot::webgpu::webgpu_perf_stats.frame.work.cluster_ms += double(OS::get_singleton()->get_ticks_usec() - cluster_start_usec) / 1000.0;
+	}
+	#endif
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 

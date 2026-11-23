@@ -379,6 +379,7 @@ body {
 		<script>
 const GODOT_CONFIG = $GODOT_CONFIG;
 const GODOT_THREADS_ENABLED = $GODOT_THREADS_ENABLED;
+window['godotProgressiveTextureMips'] = true;
 const engine = new Engine(GODOT_CONFIG);
 
 (function () {
@@ -744,7 +745,7 @@ const engine = new Engine(GODOT_CONFIG);
 		setStatusMode('progress');
 		ensureProgressLoop();
 		engine.startGame({
-			'progressiveTextureMips': !GODOT_THREADS_ENABLED,
+			'progressiveTextureMips': true,
 			'onProgress': function (current, total) {
 				refreshBackendBadge();
 				const startup = window['godotStartupStatus'];

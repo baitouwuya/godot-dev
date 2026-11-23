@@ -85,26 +85,56 @@ bool can_read_inputs(const CommandRecording &p_cmd, const UsageScope &p_scope, b
 }
 
 void apply_vertex_state(CommandRecording &r_cmd, bool p_indexed) {
-	const auto pass = r_cmd.render.get();
 	const auto &rect = r_cmd.viewport;
 	if (r_cmd.active_viewport != rect) {
-		wgpuRenderPassEncoderSetViewport(pass, rect.position.x, rect.position.y, rect.size.x, rect.size.y, 0.f, 1.f);
+		if constexpr (render_batch_enabled) {
+			r_cmd.emit_u32(OP_SET_VIEWPORT);
+			r_cmd.emit_f32(static_cast<float>(rect.position.x));
+			r_cmd.emit_f32(static_cast<float>(rect.position.y));
+			r_cmd.emit_f32(static_cast<float>(rect.size.x));
+			r_cmd.emit_f32(static_cast<float>(rect.size.y));
+			r_cmd.emit_f32(0.f);
+			r_cmd.emit_f32(1.f);
+		} else {
+			wgpuRenderPassEncoderSetViewport(r_cmd.render.get(), rect.position.x, rect.position.y, rect.size.x, rect.size.y, 0.f, 1.f);
+		}
 		r_cmd.active_viewport = rect;
 	}
 	const Rect2i scissor = r_cmd.scissor.intersection(Rect2i(0, 0, r_cmd.framebuffer->width, r_cmd.framebuffer->height));
 	if (r_cmd.active_scissor != scissor) {
-		wgpuRenderPassEncoderSetScissorRect(pass, scissor.position.x, scissor.position.y, scissor.size.x, scissor.size.y);
+		if constexpr (render_batch_enabled) {
+			r_cmd.emit_u32(OP_SET_SCISSOR);
+			r_cmd.emit_u32(static_cast<uint32_t>(scissor.position.x));
+			r_cmd.emit_u32(static_cast<uint32_t>(scissor.position.y));
+			r_cmd.emit_u32(static_cast<uint32_t>(scissor.size.x));
+			r_cmd.emit_u32(static_cast<uint32_t>(scissor.size.y));
+		} else {
+			wgpuRenderPassEncoderSetScissorRect(r_cmd.render.get(), scissor.position.x, scissor.position.y, scissor.size.x, scissor.size.y);
+		}
 		r_cmd.active_scissor = scissor;
 	}
 	const auto blend = r_cmd.blend.value_or(r_cmd.pipeline->blend_constant);
 	if (r_cmd.active_blend != blend) {
 		const auto color = wg_color(blend);
-		wgpuRenderPassEncoderSetBlendConstant(pass, &color);
+		if constexpr (render_batch_enabled) {
+			r_cmd.emit_u32(OP_SET_BLEND_CONSTANT);
+			r_cmd.emit_f32(color.r);
+			r_cmd.emit_f32(color.g);
+			r_cmd.emit_f32(color.b);
+			r_cmd.emit_f32(color.a);
+		} else {
+			wgpuRenderPassEncoderSetBlendConstant(r_cmd.render.get(), &color);
+		}
 		r_cmd.active_blend = blend;
 	}
 	const uint32_t stencil = r_cmd.pipeline->stencil_reference;
 	if (r_cmd.active_stencil_reference != stencil) {
-		wgpuRenderPassEncoderSetStencilReference(pass, stencil);
+		if constexpr (render_batch_enabled) {
+			r_cmd.emit_u32(OP_SET_STENCIL_REF);
+			r_cmd.emit_u32(stencil);
+		} else {
+			wgpuRenderPassEncoderSetStencilReference(r_cmd.render.get(), stencil);
+		}
 		r_cmd.active_stencil_reference = stencil;
 	}
 	if (r_cmd.active_vertex_buffers.size() < r_cmd.pipeline->vertex_bindings.size()) {
@@ -116,7 +146,15 @@ void apply_vertex_state(CommandRecording &r_cmd, bool p_indexed) {
 		DEV_ASSERT(buffer && v.offset < buffer->size);
 		const ActiveBufferBinding target{ buffer->buffer.get(), buffer->offset(v.frame) + v.offset, buffer->size - v.offset };
 		if (!(r_cmd.active_vertex_buffers[slot] == target)) {
-			wgpuRenderPassEncoderSetVertexBuffer(pass, slot, target.buffer, target.offset, target.size);
+			if constexpr (render_batch_enabled) {
+				r_cmd.emit_u32(OP_SET_VERTEX_BUFFER);
+				r_cmd.emit_u32(slot);
+				r_cmd.emit_ptr(target.buffer);
+				r_cmd.emit_u64(target.offset);
+				r_cmd.emit_u64(target.size);
+			} else {
+				wgpuRenderPassEncoderSetVertexBuffer(r_cmd.render.get(), slot, target.buffer, target.offset, target.size);
+			}
 			r_cmd.active_vertex_buffers[slot] = target;
 			r_cmd.keep_render_read(buffer);
 			if (buffer->access == BufferAccess::DYNAMIC) {
@@ -128,7 +166,15 @@ void apply_vertex_state(CommandRecording &r_cmd, bool p_indexed) {
 		const auto &i = r_cmd.index;
 		const ActiveIndexBinding target{ { i.buffer->buffer.get(), i.offset, i.buffer->size - i.offset }, r_cmd.index_format };
 		if (!(r_cmd.active_index_buffer == target)) {
-			wgpuRenderPassEncoderSetIndexBuffer(pass, target.buffer.buffer, target.format, target.buffer.offset, target.buffer.size);
+			if constexpr (render_batch_enabled) {
+				r_cmd.emit_u32(OP_SET_INDEX_BUFFER);
+				r_cmd.emit_ptr(target.buffer.buffer);
+				r_cmd.emit_u32(target.format == WGPUIndexFormat_Uint16 ? 0 : 1);
+				r_cmd.emit_u64(target.buffer.offset);
+				r_cmd.emit_u64(target.buffer.size);
+			} else {
+				wgpuRenderPassEncoderSetIndexBuffer(r_cmd.render.get(), target.buffer.buffer, target.format, target.buffer.offset, target.buffer.size);
+			}
 			r_cmd.active_index_buffer = target;
 			r_cmd.keep_render_read(i.buffer);
 		}
@@ -139,6 +185,9 @@ void apply_vertex_state(CommandRecording &r_cmd, bool p_indexed) {
 } // namespace godot::webgpu
 
 bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool p_compute, bool p_indexed, const std::shared_ptr<BufferResource> &p_indirect) {
+	// Materialization can create shader modules and pipelines; worker jobs only
+	// prepare CPU plans and never enter this owner-thread path.
+	state->assert_owner();
 	DEV_ASSERT(r_cmd.pipeline && (p_compute == !r_cmd.layout));
 	const auto pipeline = materialize_pipeline(*r_cmd.pipeline, r_cmd.sets);
 	if (!pipeline) {
@@ -238,7 +287,12 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 		r_cmd.trim_render_slots(group_count, recipe.vertex_bindings.size(), state->limits.maxBindGroupsPlusVertexBuffers);
 		const auto handle = pipeline->render_variant(p_indexed ? r_cmd.index_format : WGPUIndexFormat_Undefined);
 		if (r_cmd.active_render_pipeline != handle) {
-			wgpuRenderPassEncoderSetPipeline(r_cmd.render.get(), handle);
+			if constexpr (render_batch_enabled) {
+				r_cmd.emit_u32(OP_SET_PIPELINE);
+				r_cmd.emit_ptr(handle);
+			} else {
+				wgpuRenderPassEncoderSetPipeline(r_cmd.render.get(), handle);
+			}
 			r_cmd.active_render_pipeline = handle;
 			r_cmd.keep(pipeline);
 		}
@@ -256,6 +310,15 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 		if (active.handle != handle || active.offsets != group.dynamic_offsets) {
 			if (p_compute) {
 				wgpuComputePassEncoderSetBindGroup(r_cmd.compute.get(), i, handle, group.dynamic_offsets.size(), group.dynamic_offsets.data());
+			} else if constexpr (render_batch_enabled) {
+				DEV_ASSERT(group.dynamic_offsets.size() <= UINT32_MAX);
+				r_cmd.emit_u32(OP_SET_BIND_GROUP);
+				r_cmd.emit_u32(i);
+				r_cmd.emit_ptr(handle);
+				r_cmd.emit_u32(static_cast<uint32_t>(group.dynamic_offsets.size()));
+				for (const uint32_t offset : group.dynamic_offsets) {
+					r_cmd.emit_u32(offset);
+				}
 			} else {
 				wgpuRenderPassEncoderSetBindGroup(r_cmd.render.get(), i, handle, group.dynamic_offsets.size(), group.dynamic_offsets.data());
 			}
@@ -341,7 +404,15 @@ void RenderingDeviceDriverWebGPU::command_render_set_line_width(CommandBufferID,
 void RenderingDeviceDriverWebGPU::command_render_draw(CommandBufferID p_buffer, uint32_t p_vertices, uint32_t p_instances, uint32_t p_first_vertex, uint32_t p_first_instance) {
 	auto &cmd = recording(*state, p_buffer);
 	if (prepare_dispatch(cmd, false, false)) {
-		wgpuRenderPassEncoderDraw(cmd.render.get(), p_vertices, p_instances, p_first_vertex, p_first_instance);
+		if constexpr (render_batch_enabled) {
+			cmd.emit_u32(OP_DRAW);
+			cmd.emit_u32(p_vertices);
+			cmd.emit_u32(p_instances);
+			cmd.emit_u32(p_first_vertex);
+			cmd.emit_u32(p_first_instance);
+		} else {
+			wgpuRenderPassEncoderDraw(cmd.render.get(), p_vertices, p_instances, p_first_vertex, p_first_instance);
+		}
 		count_draws(1);
 	}
 }
@@ -349,7 +420,16 @@ void RenderingDeviceDriverWebGPU::command_render_draw(CommandBufferID p_buffer, 
 void RenderingDeviceDriverWebGPU::command_render_draw_indexed(CommandBufferID p_buffer, uint32_t p_indices, uint32_t p_instances, uint32_t p_first_index, int32_t p_vertex_offset, uint32_t p_first_instance) {
 	auto &cmd = recording(*state, p_buffer);
 	if (prepare_dispatch(cmd, false, true)) {
-		wgpuRenderPassEncoderDrawIndexed(cmd.render.get(), p_indices, p_instances, p_first_index, p_vertex_offset, p_first_instance);
+		if constexpr (render_batch_enabled) {
+			cmd.emit_u32(OP_DRAW_INDEXED);
+			cmd.emit_u32(p_indices);
+			cmd.emit_u32(p_instances);
+			cmd.emit_u32(p_first_index);
+			cmd.emit_u32(static_cast<uint32_t>(p_vertex_offset));
+			cmd.emit_u32(p_first_instance);
+		} else {
+			wgpuRenderPassEncoderDrawIndexed(cmd.render.get(), p_indices, p_instances, p_first_index, p_vertex_offset, p_first_instance);
+		}
 		count_draws(1);
 	}
 }
@@ -359,7 +439,14 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indexed_indirect(CommandBu
 	const auto &indirect = resource<BufferResource>(p_indirect);
 	if (prepare_dispatch(cmd, false, true, indirect)) {
 		for (uint32_t i = 0; i < p_count; ++i) {
-			wgpuRenderPassEncoderDrawIndexedIndirect(cmd.render.get(), indirect->buffer.get(), p_offset + uint64_t(i) * p_stride);
+			const uint64_t offset = p_offset + uint64_t(i) * p_stride;
+			if constexpr (render_batch_enabled) {
+				cmd.emit_u32(OP_DRAW_INDEXED_INDIRECT);
+				cmd.emit_ptr(indirect->buffer.get());
+				cmd.emit_u64(offset);
+			} else {
+				wgpuRenderPassEncoderDrawIndexedIndirect(cmd.render.get(), indirect->buffer.get(), offset);
+			}
 		}
 		count_draws(p_count);
 	}
@@ -370,7 +457,14 @@ void RenderingDeviceDriverWebGPU::command_render_draw_indirect(CommandBufferID p
 	const auto &indirect = resource<BufferResource>(p_indirect);
 	if (prepare_dispatch(cmd, false, false, indirect)) {
 		for (uint32_t i = 0; i < p_count; ++i) {
-			wgpuRenderPassEncoderDrawIndirect(cmd.render.get(), indirect->buffer.get(), p_offset + uint64_t(i) * p_stride);
+			const uint64_t offset = p_offset + uint64_t(i) * p_stride;
+			if constexpr (render_batch_enabled) {
+				cmd.emit_u32(OP_DRAW_INDIRECT);
+				cmd.emit_ptr(indirect->buffer.get());
+				cmd.emit_u64(offset);
+			} else {
+				wgpuRenderPassEncoderDrawIndirect(cmd.render.get(), indirect->buffer.get(), offset);
+			}
 		}
 		count_draws(p_count);
 	}

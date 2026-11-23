@@ -31,13 +31,72 @@
 #include "compressed_texture.h"
 
 #include "core/io/file_access.h"
+#include "core/io/file_access_memory.h"
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
+#include "core/os/mutex.h"
 #include "scene/resources/bit_map.h"
 #include "servers/rendering/rendering_server.h"
 
 #ifdef WEB_ENABLED
 #include "platform/web/web_pack_stream.h"
+#endif
+
+#ifdef WEB_ENABLED
+namespace {
+
+struct StreamedUpgradeImage {
+	String path;
+	Ref<Image> image;
+};
+
+Mutex streamed_upgrade_mutex;
+HashMap<uint64_t, StreamedUpgradeImage> streamed_upgrade_images;
+
+Ref<Image> take_streamed_upgrade_image(ObjectID p_id, const String &p_path) {
+	MutexLock lock(streamed_upgrade_mutex);
+	HashMap<uint64_t, StreamedUpgradeImage>::Iterator E = streamed_upgrade_images.find(uint64_t(p_id));
+	if (!E || E->value.path != p_path) {
+		return Ref<Image>();
+	}
+	Ref<Image> image = E->value.image;
+	streamed_upgrade_images.erase(uint64_t(p_id));
+	return image;
+}
+
+Ref<Image> decode_streamed_ctex(const Vector<uint8_t> &p_data, const String &) {
+	Ref<FileAccessMemory> file;
+	file.instantiate();
+	ERR_FAIL_COND_V(file->open_custom(p_data.ptr(), p_data.size()) != OK, Ref<Image>());
+
+	uint8_t header[4];
+	ERR_FAIL_COND_V(file->get_buffer(header, sizeof(header)) != sizeof(header), Ref<Image>());
+	ERR_FAIL_COND_V(header[0] != 'G' || header[1] != 'S' || header[2] != 'T' || header[3] != '2', Ref<Image>());
+	ERR_FAIL_COND_V(file->get_32() > CompressedTexture2D::FORMAT_VERSION, Ref<Image>());
+	file->get_32(); // width
+	file->get_32(); // height
+	file->get_32(); // data format
+	file->get_32(); // mipmap limit
+	file->get_32();
+	file->get_32();
+	file->get_32();
+	return CompressedTexture2D::load_image_from_file(file, 0);
+}
+
+void apply_streamed_ctex(const String &p_source, Resource &r_resource, const Ref<Image> &p_image) {
+	CompressedTexture2D &texture = static_cast<CompressedTexture2D &>(r_resource);
+	if (texture.get_load_path() != p_source) {
+		return;
+	}
+	{
+		MutexLock lock(streamed_upgrade_mutex);
+		streamed_upgrade_images[uint64_t(texture.get_instance_id())] = { p_source, p_image };
+	}
+	const Error error = texture.load(p_source);
+	ERR_FAIL_COND_MSG(error != OK, vformat("Failed to upgrade streamed texture '%s'.", p_source));
+}
+
+} // namespace
 #endif
 
 Error CompressedTexture2D::_load_data(const Ref<FileAccess> &f, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit) {
@@ -131,21 +190,48 @@ Image::Format CompressedTexture2D::get_format() const {
 }
 
 Error CompressedTexture2D::load(const String &p_path) {
-	const Ref<FileAccess> f = FileAccess::open(p_path, FileAccess::READ);
-	ERR_FAIL_COND_V_MSG(f.is_null(), ERR_CANT_OPEN, vformat("Unable to open file: %s.", p_path));
+	alpha_cache.unref();
 #ifdef WEB_ENABLED
-	const auto partial = WebPackStream::query_partial(f);
+	const Ref<Image> streamed_image = take_streamed_upgrade_image(get_instance_id(), p_path);
+	WebPackStream::PartialFile partial;
 #endif
+	Ref<FileAccess> f;
+#ifdef WEB_ENABLED
+	if (streamed_image.is_null()) {
+#endif
+		f = FileAccess::open(p_path, FileAccess::READ);
+		ERR_FAIL_COND_V_MSG(f.is_null(), ERR_CANT_OPEN, vformat("Unable to open file: %s.", p_path));
+#ifdef WEB_ENABLED
+		partial = WebPackStream::query_partial(f);
+#endif
+	#ifdef WEB_ENABLED
+	}
+	#endif
 	int lw, lh;
 	Ref<Image> image;
-	image.instantiate();
 
 	bool request_3d;
 	bool request_normal;
 	bool request_roughness;
 	int mipmap_limit;
 
-	Error err = _load_data(f, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit);
+	Error err = OK;
+#ifdef WEB_ENABLED
+	if (streamed_image.is_valid()) {
+		image = streamed_image;
+		lw = w;
+		lh = h;
+		request_3d = false;
+		request_normal = false;
+		request_roughness = false;
+		mipmap_limit = 0;
+	} else {
+#endif
+		image.instantiate();
+		err = _load_data(f, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit);
+#ifdef WEB_ENABLED
+	}
+#endif
 	if (err) {
 		return err;
 	}
@@ -200,14 +286,8 @@ Error CompressedTexture2D::load(const String &p_path) {
 	notify_property_list_changed();
 	emit_changed();
 #ifdef WEB_ENABLED
-	if (partial && path_to_file == p_path) {
-		WebPackStream::register_texture_upgrade(partial, p_path, *this, [](const String &p_source, Resource &r_resource) {
-			CompressedTexture2D &texture = static_cast<CompressedTexture2D &>(r_resource);
-			if (texture.get_load_path() == p_source) {
-				const Error error = texture.load(p_source);
-				ERR_FAIL_COND_MSG(error != OK, vformat("Failed to upgrade streamed texture '%s'.", p_source));
-			}
-		});
+	if (streamed_image.is_null() && partial && path_to_file == p_path) {
+		WebPackStream::register_texture_upgrade(partial, p_path, *this, { &decode_streamed_ctex, &apply_streamed_ctex });
 	}
 #endif
 	return OK;

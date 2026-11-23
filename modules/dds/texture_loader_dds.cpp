@@ -730,6 +730,24 @@ static Vector<Ref<Image>> _dds_load_images_from_buffer(Ref<FileAccess> p_f, DDSF
 	return _dds_load_images(p_f, r_dds_format, r_width, r_height, r_mipmaps, r_pitch, r_flags, r_layer_count);
 }
 
+#ifdef WEB_ENABLED
+static Ref<Image> _dds_decode_streamed(const Vector<uint8_t> &p_data, const String &p_path) {
+	Ref<FileAccessMemory> file;
+	file.instantiate();
+	ERR_FAIL_COND_V(file->open_custom(p_data.ptr(), p_data.size()) != OK, Ref<Image>());
+
+	DDSFormat format;
+	uint32_t width = 0, height = 0, mipmaps = 0, pitch = 0, flags = 0, layers = 0, type = 0;
+	const Vector<Ref<Image>> images = _dds_load_images_from_buffer(file, format, width, height, mipmaps, pitch, flags, layers, type, p_path);
+	ERR_FAIL_COND_V(images.is_empty() || images[0].is_null() || images[0]->is_empty(), Ref<Image>());
+	return images[0];
+}
+
+static void _dds_apply_streamed(const String &, Resource &r_resource, const Ref<Image> &p_image) {
+	static_cast<ImageTexture &>(r_resource).set_image(p_image);
+}
+#endif
+
 static Ref<Resource> _dds_load_from_buffer(Ref<FileAccess> p_f, Error *r_error, const String &p_path = "") {
 	if (r_error) {
 		*r_error = ERR_FILE_CORRUPT;
@@ -745,14 +763,7 @@ static Ref<Resource> _dds_load_from_buffer(Ref<FileAccess> p_f, Error *r_error, 
 		ERR_FAIL_COND_V(images.is_empty() || images[0]->is_empty(), Ref<Resource>());
 		Ref<ImageTexture> texture = ImageTexture::create_from_image(images[0]);
 		texture->set_size_override(Size2i(width, height));
-		WebPackStream::register_texture_upgrade(partial, p_path, **texture, [](const String &p_source, Resource &r_resource) {
-			const Ref<FileAccess> file = FileAccess::open(p_source, FileAccess::READ);
-			DDSFormat format;
-			uint32_t w, h, mips, pitch, flags, layers, type;
-			const Vector<Ref<Image>> full = _dds_load_images_from_buffer(file, format, w, h, mips, pitch, flags, layers, type, p_source);
-			ERR_FAIL_COND_MSG(full.is_empty() || full[0]->is_empty(), vformat("Failed to upgrade streamed DDS '%s'.", p_source));
-			static_cast<ImageTexture &>(r_resource).set_image(full[0]);
-		});
+		WebPackStream::register_texture_upgrade(partial, p_path, **texture, { &_dds_decode_streamed, &_dds_apply_streamed });
 		if (r_error) {
 			*r_error = OK;
 		}

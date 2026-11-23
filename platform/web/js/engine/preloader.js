@@ -437,7 +437,8 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 			slabs.push({ 'start': 0, 'bytes': header });
 			const directory = await fetchRange(fetchStart, dirEnd, progress, controller.signal);
 			slabs.push({ 'start': fetchStart, 'bytes': directory });
-			const candidates = parseDirectory(directory.subarray(dir - fetchStart), base, dir, dirEnd, total, await progressive());
+			const progressive_enabled = await progressive() || (typeof window !== 'undefined' && window['godotProgressiveTextureMips'] === true);
+			const candidates = parseDirectory(directory.subarray(dir - fetchStart), base, dir, dirEnd, total, progressive_enabled);
 			const boot = packChunks(total, slabs, candidates);
 			status.total = status.loaded;
 			async function download(chunks) {

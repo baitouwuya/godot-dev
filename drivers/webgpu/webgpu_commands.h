@@ -2,9 +2,41 @@
 
 #include "webgpu_shader_resources.h"
 
+#include <cstdint>
 #include <cstring>
+#include <utility>
+
+#if defined(WEB_ENABLED) && !defined(__wasm64__)
+static_assert(sizeof(uintptr_t) == 4);
+static_assert(sizeof(WGPURenderPassEncoder) == sizeof(uintptr_t));
+static_assert(sizeof(WGPURenderPipeline) == sizeof(uintptr_t));
+static_assert(sizeof(WGPUBindGroup) == sizeof(uintptr_t));
+static_assert(sizeof(WGPUBuffer) == sizeof(uintptr_t));
+extern "C" void godot_webgpu_replay_render_pass(WGPURenderPassEncoder p_pass, const uint32_t *p_words, uint32_t p_word_count);
+#endif
 
 namespace godot::webgpu {
+
+#if defined(WEB_ENABLED) && !defined(__wasm64__)
+inline constexpr bool render_batch_enabled = true;
+#else
+inline constexpr bool render_batch_enabled = false;
+#endif
+
+enum RenderBatchOp : uint32_t {
+	OP_SET_PIPELINE = 1,
+	OP_SET_BIND_GROUP,
+	OP_SET_VERTEX_BUFFER,
+	OP_SET_INDEX_BUFFER,
+	OP_SET_VIEWPORT,
+	OP_SET_SCISSOR,
+	OP_SET_BLEND_CONSTANT,
+	OP_SET_STENCIL_REF,
+	OP_DRAW,
+	OP_DRAW_INDEXED,
+	OP_DRAW_INDIRECT,
+	OP_DRAW_INDEXED_INDIRECT,
+};
 
 struct PushPage : GpuUse {
 	std::shared_ptr<BufferResource> gpu;
@@ -57,6 +89,8 @@ struct ActiveBindGroup {
 };
 
 struct CommandRecording {
+	static constexpr size_t RENDER_BATCH_INITIAL_CAPACITY = 4096;
+
 	CommandEncoderHandle encoder;
 	CommandBufferHandle finished;
 	RenderPassEncoderHandle render;
@@ -98,6 +132,27 @@ struct CommandRecording {
 	std::optional<uint32_t> active_stencil_reference;
 	std::vector<ActiveBufferBinding> active_vertex_buffers;
 	ActiveIndexBinding active_index_buffer;
+	std::vector<uint32_t> render_batch;
+
+	CommandRecording() = default;
+	CommandRecording &operator=(CommandRecording &&p_other) noexcept;
+
+	inline void emit_u32(uint32_t p_value) {
+		render_batch.push_back(p_value);
+	}
+	inline void emit_f32(float p_value) {
+		uint32_t bits;
+		std::memcpy(&bits, &p_value, sizeof(bits));
+		emit_u32(bits);
+	}
+	inline void emit_u64(uint64_t p_value) {
+		emit_u32(static_cast<uint32_t>(p_value));
+		emit_u32(static_cast<uint32_t>(p_value >> 32));
+	}
+	inline void emit_ptr(const void *p_value) {
+		emit_u32(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p_value)));
+	}
+	void flush_render_batch();
 
 	void open_render(VectorView<RDD::AttachmentClear> p_clears = {});
 	void end_render();

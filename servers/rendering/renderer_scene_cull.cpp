@@ -35,6 +35,10 @@
 #include "core/math/geometry_3d.h"
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
+#ifdef WEBGPU_ENABLED
+#include "core/os/os.h"
+#include "drivers/webgpu/webgpu_perf_stats.h"
+#endif
 #include "servers/rendering/rendering_light_culler.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_default.h"
@@ -3316,6 +3320,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 	RENDER_TIMESTAMP("Update Visibility Dependencies");
 
+#ifdef WEBGPU_ENABLED
+	const bool webgpu_perf_enabled = godot::webgpu::webgpu_perf_is_enabled();
+	const uint64_t cull_start_usec = webgpu_perf_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
+
 	if (scenario->instance_visibility.get_bin_count() > 0) {
 		if (!scenario->viewport_visibility_masks.has(p_viewport)) {
 			scenario_add_viewport_visibility_mask(scenario->self, p_viewport);
@@ -3469,9 +3478,19 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 	}
 
+#ifdef WEBGPU_ENABLED
+	if (webgpu_perf_enabled) {
+		godot::webgpu::webgpu_perf_stats.frame.work.cull_ms += double(OS::get_singleton()->get_ticks_usec() - cull_start_usec) / 1000.0;
+	}
+#endif
+
 	//render shadows
 
 	max_shadows_used = 0;
+
+#ifdef WEBGPU_ENABLED
+	const uint64_t shadow_start_usec = webgpu_perf_enabled ? OS::get_singleton()->get_ticks_usec() : 0;
+#endif
 
 	if (p_using_shadows) { //setup shadow maps
 
@@ -3643,6 +3662,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 		}
 	}
+
+#ifdef WEBGPU_ENABLED
+	if (webgpu_perf_enabled) {
+		godot::webgpu::webgpu_perf_stats.frame.work.shadow_ms += double(OS::get_singleton()->get_ticks_usec() - shadow_start_usec) / 1000.0;
+	}
+#endif
 
 	//render SDFGI
 

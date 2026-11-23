@@ -35,6 +35,11 @@
 
 template <typename T>
 class Vector;
+template <typename T>
+class Ref;
+
+class PackedScene;
+class SceneTree;
 
 class Main {
 	enum CLIOptionAvailability {
@@ -58,6 +63,20 @@ class Main {
 	static bool force_redraw_requested;
 	static int iterating;
 
+	static Error _setup2_display();
+	static void _setup2_rendering();
+	static void _setup2_audio_and_window(bool p_show_boot_logo);
+	static Error _setup2_text();
+	static void _setup2_scene();
+	static void _setup2_finalize();
+
+	static Error _start_main_scene(SceneTree *p_tree, const String &p_path, const Ref<PackedScene> &p_scene, bool &r_has_icon);
+	static int _start_finalize(bool p_has_icon, uint64_t p_minimum_time_msec);
+
+#ifdef WEB_ENABLED
+	static int _start(bool p_defer_main_scene);
+#endif
+
 public:
 	static bool is_cmdline_tool();
 #ifdef TOOLS_ENABLED
@@ -76,6 +95,15 @@ public:
 	static Error test_setup();
 	static void test_cleanup();
 	static int start();
+
+#ifdef WEB_ENABLED
+	enum class WebSetup2Step { DISPLAY, RENDERING, AUDIO_AND_WINDOW, TEXT, SCENE, FINALIZE };
+	static Error web_setup2_step(WebSetup2Step p_step);
+	static int web_start_prepare(bool &r_load_main_scene);
+	static Error web_request_main_scene_load();
+	static bool web_poll_main_scene_load(float &r_progress); // True once the load is terminal.
+	static int web_start_finish();
+#endif
 
 	static bool iteration();
 	static void force_redraw();

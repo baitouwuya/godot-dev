@@ -62,6 +62,18 @@ def get_opts():
             False,
         ),
         BoolVariable("wasm_simd", "Use WebAssembly SIMD to improve CPU performance", True),
+        BoolVariable(
+            "web_memory_growth",
+            "Allow WASM memory to grow dynamically (disable with a larger initial_memory to avoid threaded growableHeap overhead)",
+            True,
+        ),
+        EnumVariable(
+            "web_allocator",
+            "Emscripten memory allocator (auto uses mimalloc for threads=yes, dlmalloc for threads=no)",
+            "auto",
+            ["auto", "dlmalloc", "mimalloc"],
+            ignorecase=2,
+        ),
     ]
 
 
@@ -340,7 +352,8 @@ def configure(env: "SConsEnvironment"):
         env.Append(LINKFLAGS=["-sUSE_PTHREADS=1"])
         env.Append(LINKFLAGS=["-sDEFAULT_PTHREAD_STACK_SIZE=%sKB" % env["default_pthread_stack_size"]])
         env.Append(LINKFLAGS=["-sPTHREAD_POOL_SIZE=\"Module['emscriptenPoolSize']||8\""])
-        env.Append(LINKFLAGS=["-sWASM_MEM_MAX=2048MB"])
+        if env["web_memory_growth"]:
+            env.Append(LINKFLAGS=["-sWASM_MEM_MAX=2048MB"])
         if not env["dlink_enabled"]:
             # Workaround https://github.com/emscripten-core/emscripten/issues/21844#issuecomment-2116936414.
             # Not needed (and potentially dangerous) when dlink_enabled=yes, since we set EXPORT_ALL=1 in that case.
@@ -389,10 +402,22 @@ def configure(env: "SConsEnvironment"):
     env.Append(CCFLAGS=["-sSUPPORT_LONGJMP='wasm'"])
     env.Append(LINKFLAGS=["-sSUPPORT_LONGJMP='wasm'"])
 
-    # Allow increasing memory buffer size during runtime. This is efficient
-    # when using WebAssembly (in comparison to asm.js) and works well for
-    # us since we don't know requirements at compile-time.
-    env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=1"])
+    # Allow increasing memory buffer size during runtime unless explicitly disabled
+    # for fixed-heap threaded builds (which avoids Emscripten's growableHeap wrapper).
+    if env["web_memory_growth"]:
+        env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=1"])
+    else:
+        if env["initial_memory"] < 128:
+            print_warning(
+                "Building with web_memory_growth=no and initial_memory=%sMB; ensure initial_memory covers peak WASM heap + thread stacks."
+                % env["initial_memory"]
+            )
+        env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=0"])
+
+    allocator = env["web_allocator"]
+    if allocator == "auto":
+        allocator = "mimalloc" if env["threads"] else "dlmalloc"
+    env.Append(LINKFLAGS=["-sMALLOC=%s" % allocator])
 
     # Do not call main immediately when the support code is ready.
     env.Append(LINKFLAGS=["-sINVOKE_RUN=0"])

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <cstdint>
 #include <cstdio>
 #include <type_traits>
 
@@ -11,13 +13,51 @@
 
 namespace godot::webgpu {
 
-inline bool webgpu_perf_is_enabled() {
+// Cached flag: initialize on the browser owner thread (e.g. via webgpu_perf_init_owner()).
+// Worker pthreads only read the atomic flag and never invoke EM_ASM.
+inline std::atomic<int8_t> webgpu_perf_enabled_cache{-1};
+inline std::atomic<uint64_t> webgpu_perf_worker_tint_us{0};
+inline std::atomic<uint64_t> webgpu_perf_worker_tint_calls{0};
+inline std::atomic<uint32_t> webgpu_perf_worker_count{0};
+
+inline bool webgpu_perf_init_owner() {
+	int8_t v = webgpu_perf_enabled_cache.load(std::memory_order_acquire);
+	if (v >= 0) {
+		return v != 0;
+	}
 #ifdef WEB_ENABLED
-	static const bool enabled = EM_ASM_INT({ return new URLSearchParams(location.search).get('webgpu_perf') === '1'; });
-	return enabled;
+	const int8_t enabled = EM_ASM_INT({
+		return (typeof location !== 'undefined' && new URLSearchParams(location.search).get('webgpu_perf') === '1') ? 1 : 0;
+	}) ? 1 : 0;
 #else
-	return false;
+	const int8_t enabled = 0;
 #endif
+	webgpu_perf_enabled_cache.store(enabled, std::memory_order_release);
+	return enabled != 0;
+}
+
+inline bool webgpu_perf_is_enabled() {
+	int8_t v = webgpu_perf_enabled_cache.load(std::memory_order_acquire);
+	if (v >= 0) {
+		return v != 0;
+	}
+#ifdef THREADS_ENABLED
+	// Avoid invoking EM_ASM from a worker thread before owner initialization.
+	return false;
+#else
+	return webgpu_perf_init_owner();
+#endif
+}
+
+inline void webgpu_perf_add_worker_tint_us(uint64_t p_us) {
+	if (webgpu_perf_enabled_cache.load(std::memory_order_relaxed) == 1) {
+		webgpu_perf_worker_tint_us.fetch_add(p_us, std::memory_order_relaxed);
+		webgpu_perf_worker_tint_calls.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+inline void webgpu_perf_set_worker_count(uint32_t p_workers) {
+	webgpu_perf_worker_count.store(p_workers, std::memory_order_relaxed);
 }
 
 // One inventory for per-tick work, its sum, and its per-tick maximum.
@@ -32,12 +72,23 @@ inline bool webgpu_perf_is_enabled() {
 	m_field(uint64_t, write_buffer_bytes) \
 	m_field(uint64_t, push_write_calls) \
 	m_field(uint64_t, push_write_bytes) \
+	m_field(uint64_t, tint_calls) \
+	m_field(double, tint_ms) \
+	m_field(uint64_t, worker_tint_calls) \
+	m_field(double, worker_tint_ms) \
 	m_field(uint64_t, shader_module_calls) \
 	m_field(double, shader_module_ms) \
+	m_field(double, module_ms) \
 	m_field(uint64_t, render_pso_calls) \
 	m_field(double, render_pso_ms) \
 	m_field(uint64_t, compute_pso_calls) \
 	m_field(double, compute_pso_ms) \
+	m_field(double, cull_ms) \
+	m_field(double, shadow_ms) \
+	m_field(double, rlist_ms) \
+	m_field(double, cluster_ms) \
+	m_field(uint64_t, upgrade_count) \
+	m_field(uint64_t, upgrade_bytes) \
 	m_field(uint64_t, buffer_creates) \
 	m_field(uint64_t, texture_creates) \
 	m_field(uint64_t, bind_group_creates)
@@ -112,21 +163,29 @@ inline void webgpu_perf_accumulate(WebGPUPerfWindow &w, const WebGPUPerfFrame &f
 
 inline void webgpu_perf_on_raf_end(double p_now_ms) {
 	auto &s = webgpu_perf_stats;
-	const auto &f = s.frame;
-	const auto &c = f.work;
+	auto &f = s.frame;
+	auto &c = f.work;
 	auto &w = s.window;
+	c.worker_tint_ms += webgpu_perf_worker_tint_us.exchange(0, std::memory_order_relaxed) / 1000.0;
+	c.worker_tint_calls += webgpu_perf_worker_tint_calls.exchange(0, std::memory_order_relaxed);
 	s.in_raf = false;
 	webgpu_perf_accumulate(w, f);
 
+	const uint32_t workers = webgpu_perf_worker_count.load(std::memory_order_relaxed);
 	const double raf_ms = p_now_ms - f.raf_start_ms;
 	if (raf_ms >= 40.0) {
-		std::printf("[WebGPU-Hitch] {\"raf_ms\":%.2f,\"iter_ms\":%.2f,\"upgrade_ms\":%.2f,"
+		std::printf("[WebGPU-Hitch] {\"raf_ms\":%.2f,\"iter_ms\":%.2f,\"upgrade_ms\":%.2f,\"upg_n\":%" PRIu64 ",\"upg_kb\":%.2f,"
+				"\"cull_ms\":%.2f,\"shadow_ms\":%.2f,\"rlist_ms\":%.2f,\"cluster_ms\":%.2f,"
+				"\"tint_n\":%" PRIu64 ",\"tint_ms\":%.2f,\"wtint_n\":%" PRIu64 ",\"wtint_ms\":%.2f,\"module_ms\":%.2f,\"pipe_ms\":%.2f,"
 				"\"draws\":%" PRIu64 ",\"rpass\":%" PRIu64 ",\"cpass\":%" PRIu64 ",\"wbuf_n\":%" PRIu64 ",\"wbuf_kb\":%.2f,"
 				"\"shdr_n\":%" PRIu64 ",\"shdr_ms\":%.2f,\"rpso_n\":%" PRIu64 ",\"rpso_ms\":%.2f,\"cpso_n\":%" PRIu64 ",\"cpso_ms\":%.2f,"
-				"\"buf_c\":%" PRIu64 ",\"tex_c\":%" PRIu64 ",\"bg_c\":%" PRIu64 ",\"admitted\":%s}\n",
-				raf_ms, f.iter_ms, f.pack_upgrade_ms, c.draws, c.render_passes, c.compute_passes, c.write_buffer_calls, c.write_buffer_bytes / 1024.0,
+				"\"buf_c\":%" PRIu64 ",\"tex_c\":%" PRIu64 ",\"bg_c\":%" PRIu64 ",\"workers\":%" PRIu32 ",\"admitted\":%s}\n",
+				raf_ms, f.iter_ms, f.pack_upgrade_ms, c.upgrade_count, c.upgrade_bytes / 1024.0,
+				c.cull_ms, c.shadow_ms, c.rlist_ms, c.cluster_ms,
+				c.tint_calls, c.tint_ms, c.worker_tint_calls, c.worker_tint_ms, c.module_ms, c.render_pso_ms + c.compute_pso_ms,
+				c.draws, c.render_passes, c.compute_passes, c.write_buffer_calls, c.write_buffer_bytes / 1024.0,
 				c.shader_module_calls, c.shader_module_ms, c.render_pso_calls, c.render_pso_ms, c.compute_pso_calls, c.compute_pso_ms,
-				c.buffer_creates, c.texture_creates, c.bind_group_creates, f.admitted ? "true" : "false");
+				c.buffer_creates, c.texture_creates, c.bind_group_creates, workers, f.admitted ? "true" : "false");
 	}
 
 	const double elapsed_ms = p_now_ms - s.window_start_ms;
@@ -136,14 +195,18 @@ inline void webgpu_perf_on_raf_end(double p_now_ms) {
 	const double hz = 1000.0 / elapsed_ms;
 	const double pf = w.admitted_iters ? 1.0 / w.admitted_iters : 0.0;
 	const auto &sum = w.sum;
-	std::printf("[WebGPU-Perf] {\"raf_hz\":%.2f,\"fps_admitted\":%.2f,\"skip_serial\":%" PRIu64 ",\"skip_map\":%" PRIu64 ","
-			"\"iter_avg_ms\":%.2f,\"iter_max_ms\":%.2f,\"upg_max_ms\":%.2f,\"done_avg_ms\":%.2f,\"done_max_ms\":%.2f,\"done_n\":%" PRIu64 ","
+	std::printf("[WebGPU-Perf] {\"raf_hz\":%.2f,\"fps_admitted\":%.2f,\"workers\":%" PRIu32 ",\"skip_serial\":%" PRIu64 ",\"skip_map\":%" PRIu64 ","
+			"\"iter_avg_ms\":%.2f,\"iter_max_ms\":%.2f,\"upgrade_ms\":%.2f,\"upg_max_ms\":%.2f,\"done_avg_ms\":%.2f,\"done_max_ms\":%.2f,\"done_n\":%" PRIu64 ","
+			"\"cull_ms\":%.2f,\"shadow_ms\":%.2f,\"rlist_ms\":%.2f,\"cluster_ms\":%.2f,"
+			"\"tint_ms\":%.2f,\"wtint_ms\":%.2f,\"module_ms\":%.2f,\"pipe_ms\":%.2f,"
 			"\"draws_pf\":%.2f,\"disp_pf\":%.2f,\"rpass_pf\":%.2f,\"rpass_split_alias_pf\":%.2f,\"rpass_split_other_pf\":%.2f,\"cpass_pf\":%.2f,"
 			"\"wbuf_pf\":%.2f,\"wbuf_kb_pf\":%.2f,\"push_pf\":%.2f,\"push_kb_pf\":%.2f,"
 			"\"rpso_n\":%" PRIu64 ",\"rpso_ms\":%.2f,\"cpso_n\":%" PRIu64 ",\"cpso_ms\":%.2f,\"shdr_n\":%" PRIu64 ",\"shdr_ms\":%.2f,"
 			"\"buf_c\":%" PRIu64 ",\"tex_c\":%" PRIu64 ",\"bg_c\":%" PRIu64 "}\n",
-			w.raf_ticks * hz, w.admitted_iters * hz, w.skipped_serial_busy, w.skipped_map_busy,
-			w.sum_iter_ms * pf, w.max_iter_ms, w.max_upgrade_ms, w.work_done_callbacks ? w.sum_submit_done_ms / w.work_done_callbacks : 0.0, w.max_submit_done_ms, w.work_done_callbacks,
+			w.raf_ticks * hz, w.admitted_iters * hz, workers, w.skipped_serial_busy, w.skipped_map_busy,
+			w.sum_iter_ms * pf, w.max_iter_ms, w.sum_upgrade_ms * pf, w.max_upgrade_ms, w.work_done_callbacks ? w.sum_submit_done_ms / w.work_done_callbacks : 0.0, w.max_submit_done_ms, w.work_done_callbacks,
+			sum.cull_ms * pf, sum.shadow_ms * pf, sum.rlist_ms * pf, sum.cluster_ms * pf,
+			sum.tint_ms, sum.worker_tint_ms, sum.module_ms, sum.render_pso_ms + sum.compute_pso_ms,
 			sum.draws * pf, sum.dispatches * pf, sum.render_passes * pf, sum.render_pass_splits_alias * pf, sum.render_pass_splits_other * pf, sum.compute_passes * pf,
 			sum.write_buffer_calls * pf, sum.write_buffer_bytes * pf / 1024.0, sum.push_write_calls * pf, sum.push_write_bytes * pf / 1024.0,
 			sum.render_pso_calls, sum.render_pso_ms, sum.compute_pso_calls, sum.compute_pso_ms, sum.shader_module_calls, sum.shader_module_ms, sum.buffer_creates, sum.texture_creates, sum.bind_group_creates);
