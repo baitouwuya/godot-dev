@@ -5,7 +5,7 @@
 const GodotWebGPUShaderCacheLib = {
 	$GodotWebGPUShaderCache__deps: ['$stringToUTF8', '$lengthBytesUTF8', '$UTF8ToString'],
 	$GodotWebGPUShaderCache: {
-		MAX_PENDING_ENTRIES: 2048,
+		MAX_PENDING_ENTRIES: 4096,
 		MAX_PENDING_BYTES: 64 * 1024 * 1024,
 		db: null,
 		dbPromise: null,
@@ -97,7 +97,7 @@ const GodotWebGPUShaderCacheLib = {
 
 		takeCount: function () {
 			var entries = Module['webgpuShaderCachePreload'];
-			return Array.isArray(entries) ? Math.min(entries.length, 2048) : 0;
+			return Array.isArray(entries) ? Math.min(entries.length, 4096) : 0;
 		},
 
 		takeEntry: function (index, keyPtr, keyCapacity, dataPtr, dataCapacity, sizesPtr) {
@@ -118,7 +118,7 @@ const GodotWebGPUShaderCacheLib = {
 			HEAPU8.set(data, dataPtr >>> 0);
 			HEAPU32[sizesPtr >>> 2] = keyBytes;
 			HEAPU32[(sizesPtr >>> 2) + 1] = data.byteLength;
-			if (index + 1 >= Math.min(entries.length, 2048)) {
+			if (index + 1 >= Math.min(entries.length, 4096)) {
 				Module['webgpuShaderCachePreload'] = [];
 			}
 			return 1;

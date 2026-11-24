@@ -33,6 +33,9 @@ uint32_t webgpu_pending_shader_prepares();
 uint32_t webgpu_completed_shader_prepares();
 uint32_t webgpu_total_shader_prepares();
 void webgpu_flush_shader_cache_writes();
+void webgpu_pump_prewarm(uint32_t p_max_kicks = 12);
+uint32_t webgpu_pending_async_pipelines();
+uint32_t webgpu_prewarm_queue_size();
 
 } // namespace godot::webgpu
 

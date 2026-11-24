@@ -42,10 +42,117 @@ const Engine = (function () {
 		'pipelines': 6,
 		'ready': 6,
 	};
-	const shaderCacheMaxEntries = 2048;
+	const shaderCacheMaxEntries = 4096;
 	const shaderCacheMaxBytes = 64 * 1024 * 1024;
+	const wgslBundleMagic = [0x47, 0x44, 0x57, 0x47, 0x43, 0x41, 0x43, 0x48]; // "GDWGCACH"
+	const wgslBundleVersion = 1;
+	let lastPreloadedBundleEntries = [];
 
-	function preloadWebGPUShaderCache() {
+	function resolveWGSLCacheUrl(config, exe) {
+		if (!config || config.wgslCache === false) {
+			return null;
+		}
+		if (typeof config.wgslCache === 'string' && config.wgslCache.length > 0) {
+			return config.wgslCache;
+		}
+		const base = exe || config.executable || '';
+		if (!base) {
+			return null;
+		}
+		const defaultName = `${base}.wgslcache`;
+		if (config.wgslCache === true) {
+			return defaultName;
+		}
+		if (config.fileSizes && config.fileSizes[defaultName] > 0) {
+			return defaultName;
+		}
+		return null;
+	}
+
+	function parseWGSLCacheBundle(buffer) {
+		if (!buffer || buffer.byteLength < 16) {
+			return [];
+		}
+		const bytes = new Uint8Array(buffer);
+		for (let i = 0; i < wgslBundleMagic.length; i++) {
+			if (bytes[i] !== wgslBundleMagic[i]) {
+				return [];
+			}
+		}
+		const view = new DataView(buffer);
+		const version = view.getUint32(8, true);
+		const count = view.getUint32(12, true);
+		if (version !== wgslBundleVersion || count === 0 || count > shaderCacheMaxEntries) {
+			return [];
+		}
+		const decoder = new TextDecoder('utf-8');
+		const entries = [];
+		let offset = 16;
+		let totalBytes = 0;
+		for (let i = 0; i < count; i++) {
+			if (offset + 8 > bytes.byteLength) {
+				break;
+			}
+			const keyLen = view.getUint32(offset, true);
+			const dataLen = view.getUint32(offset + 4, true);
+			offset += 8;
+			if (keyLen === 0 || keyLen > 8192 || dataLen === 0 || dataLen > 512 * 1024 || offset + keyLen + dataLen > bytes.byteLength) {
+				break;
+			}
+			const key = decoder.decode(bytes.subarray(offset, offset + keyLen));
+			offset += keyLen;
+			const data = bytes.slice(offset, offset + dataLen);
+			offset += dataLen;
+			if (totalBytes + data.byteLength <= shaderCacheMaxBytes) {
+				entries.push({ 'key': key, 'data': data });
+				totalBytes += data.byteLength;
+			}
+		}
+		return entries;
+	}
+
+	function encodeWGSLCacheBundle(entries) {
+		const encoder = new TextEncoder();
+		const encoded = [];
+		let bodyBytes = 0;
+		for (let i = 0; i < entries.length && encoded.length < shaderCacheMaxEntries; i++) {
+			const entry = entries[i];
+			if (!entry || typeof entry['key'] !== 'string' || !entry['data']) {
+				continue;
+			}
+			const keyBytes = encoder.encode(entry['key']);
+			const dataBytes = entry['data'] instanceof Uint8Array ? entry['data'] : new Uint8Array(entry['data']);
+			if (keyBytes.byteLength === 0 || keyBytes.byteLength > 8192 || dataBytes.byteLength === 0 || dataBytes.byteLength > 512 * 1024) {
+				continue;
+			}
+			if (bodyBytes + 8 + keyBytes.byteLength + dataBytes.byteLength > shaderCacheMaxBytes) {
+				break;
+			}
+			encoded.push({ keyBytes: keyBytes, dataBytes: dataBytes });
+			bodyBytes += 8 + keyBytes.byteLength + dataBytes.byteLength;
+		}
+		const out = new Uint8Array(16 + bodyBytes);
+		const view = new DataView(out.buffer);
+		for (let i = 0; i < wgslBundleMagic.length; i++) {
+			out[i] = wgslBundleMagic[i];
+		}
+		view.setUint32(8, wgslBundleVersion, true);
+		view.setUint32(12, encoded.length, true);
+		let offset = 16;
+		for (let i = 0; i < encoded.length; i++) {
+			const item = encoded[i];
+			view.setUint32(offset, item.keyBytes.byteLength, true);
+			view.setUint32(offset + 4, item.dataBytes.byteLength, true);
+			offset += 8;
+			out.set(item.keyBytes, offset);
+			offset += item.keyBytes.byteLength;
+			out.set(item.dataBytes, offset);
+			offset += item.dataBytes.byteLength;
+		}
+		return { 'count': encoded.length, 'bytes': out };
+	}
+
+	function preloadWebGPUShaderCacheIDB() {
 		if (typeof indexedDB === 'undefined') {
 			return Promise.resolve([]);
 		}
@@ -101,6 +208,87 @@ const Engine = (function () {
 					finish();
 				}
 			};
+		});
+	}
+
+	function preloadWebGPUShaderCacheBundle(url) {
+		if (!url || typeof fetch !== 'function') {
+			return Promise.resolve([]);
+		}
+		return fetch(url).then(function (response) {
+			if (!response || !response.ok) {
+				return [];
+			}
+			return response.arrayBuffer().then(function (buf) {
+				const entries = parseWGSLCacheBundle(buf);
+				if (entries.length > 0 && typeof console !== 'undefined' && console.info) {
+					console.info(`[Godot WebGPU] Preloaded ${entries.length} project WGSL shader plan(s) from ${url} (${(buf.byteLength / 1024).toFixed(1)} KiB).`);
+				}
+				return entries;
+			});
+		}).catch(function () {
+			return [];
+		});
+	}
+
+	function preloadWebGPUShaderCache(wgslCacheUrl) {
+		return Promise.all([
+			preloadWebGPUShaderCacheBundle(wgslCacheUrl),
+			preloadWebGPUShaderCacheIDB(),
+		]).then(function (results) {
+			const bundleEntries = results[0] || [];
+			const idbEntries = results[1] || [];
+			lastPreloadedBundleEntries = bundleEntries;
+			if (typeof window !== 'undefined') {
+				window['godotWGSLCachePreloadCount'] = bundleEntries.length;
+			}
+			const mergedMap = new Map();
+			for (let i = 0; i < bundleEntries.length; i++) {
+				mergedMap.set(bundleEntries[i]['key'], bundleEntries[i]['data']);
+			}
+			for (let i = 0; i < idbEntries.length; i++) {
+				mergedMap.set(idbEntries[i]['key'], idbEntries[i]['data']);
+			}
+			const merged = [];
+			let totalBytes = 0;
+			mergedMap.forEach(function (data, key) {
+				if (merged.length < shaderCacheMaxEntries && totalBytes + data.byteLength <= shaderCacheMaxBytes) {
+					merged.push({ 'key': key, 'data': data });
+					totalBytes += data.byteLength;
+				}
+			});
+			return merged;
+		});
+	}
+
+	function exportWebGPUShaderCacheBundle(filename) {
+		return preloadWebGPUShaderCacheIDB().then(function (idbEntries) {
+			const mergedMap = new Map();
+			for (let i = 0; i < lastPreloadedBundleEntries.length; i++) {
+				mergedMap.set(lastPreloadedBundleEntries[i]['key'], lastPreloadedBundleEntries[i]['data']);
+			}
+			for (let i = 0; i < idbEntries.length; i++) {
+				mergedMap.set(idbEntries[i]['key'], idbEntries[i]['data']);
+			}
+			const entries = [];
+			mergedMap.forEach(function (data, key) {
+				entries.push({ 'key': key, 'data': data });
+			});
+			const result = encodeWGSLCacheBundle(entries);
+			if (typeof filename === 'string' && filename.length > 0 && typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+				const blob = new Blob([result['bytes']], { 'type': 'application/octet-stream' });
+				const url = URL.createObjectURL(blob);
+				const a = document.createElement('a');
+				a.href = url;
+				a.download = filename;
+				document.body.appendChild(a);
+				a.click();
+				document.body.removeChild(a);
+				setTimeout(function () {
+					URL.revokeObjectURL(url);
+				}, 2000);
+			}
+			return result;
 		});
 	}
 
@@ -352,7 +540,7 @@ const Engine = (function () {
 				this.config.update(override);
 				const me = this;
 				if (!me.webgpuShaderCachePromise) {
-					me.webgpuShaderCachePromise = preloadWebGPUShaderCache();
+					me.webgpuShaderCachePromise = preloadWebGPUShaderCache(resolveWGSLCacheUrl(me.config, me.config.executable));
 				}
 				const shaderCachePromise = me.webgpuShaderCachePromise;
 				return me.init().then(async function () {
@@ -460,7 +648,7 @@ const Engine = (function () {
 				this.wasmFile = `${exe}.wasm`;
 				this.packFile = pack;
 				const me = this;
-				me.webgpuShaderCachePromise = preloadWebGPUShaderCache();
+				me.webgpuShaderCachePromise = preloadWebGPUShaderCache(resolveWGSLCacheUrl(me.config, exe));
 				const initialized = this.init(exe);
 				const loaded = (async function () {
 					if (me.config.streamPack && !me.config.args.includes('--main-pack')) {
@@ -543,6 +731,7 @@ const Engine = (function () {
 	// Closure compiler exported static methods.
 	SafeEngine['load'] = Engine.load;
 	SafeEngine['unload'] = Engine.unload;
+	SafeEngine['exportWebGPUShaderCache'] = exportWebGPUShaderCacheBundle;
 
 	// Feature-detection utilities.
 	SafeEngine['isWebGLAvailable'] = Features.isWebGLAvailable;
@@ -557,4 +746,5 @@ const Engine = (function () {
 }());
 if (typeof window !== 'undefined') {
 	window['Engine'] = Engine;
+	window['godotExportWGSLCache'] = Engine['exportWebGPUShaderCache'];
 }

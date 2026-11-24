@@ -75,7 +75,10 @@ CacheState &cache_state() {
 
 const std::string &compiler_fingerprint() {
 #ifdef WEBGPU_PRECOMPILED_SHADERS
-	static const std::string fingerprint = std::string(godot::webgpu::embedded::compiler) + ":build-" + GODOT_VERSION_HASH + ":plan-" + std::to_string(SHADER_PLAN_VERSION);
+	// embedded::compiler hashes all WebGPU/Tint/SPIRV-Tools/glslang sources, so omitting the
+	// volatile git commit hash lets precompiled project .wgslcache bundles stay valid across
+	// unrelated engine commits while still invalidating on any compiler or plan-format change.
+	static const std::string fingerprint = std::string(godot::webgpu::embedded::compiler) + ":plan-" + std::to_string(SHADER_PLAN_VERSION);
 #else
 	// The generated precompiled header supplies the source-level Tint hash when
 	// enabled. The ordinary build still gets a distinct, versioned namespace.

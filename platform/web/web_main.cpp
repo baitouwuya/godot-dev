@@ -67,7 +67,10 @@ static StartupPhase startup_phase = StartupPhase::SETUP2;
 static uint32_t shader_prewarm_total_base = 0;
 static uint32_t shader_prewarm_completed_base = 0;
 static uint64_t shader_prewarm_start_usec = 0;
+static uint64_t shader_prewarm_pso_start_usec = 0;
+static uint32_t shader_prewarm_pso_peak = 0;
 static constexpr uint64_t SHADER_PREWARM_TIMEOUT_USEC = 30'000'000;
+static constexpr uint64_t SHADER_PREWARM_PSO_CAP_USEC = 4'500'000;
 #endif
 
 // The startup progress bridge carries a stage-local ratio and a stage key
@@ -239,6 +242,8 @@ static void startup_loop_callback() {
 			shader_prewarm_total_base = godot::webgpu::webgpu_total_shader_prepares();
 			shader_prewarm_completed_base = godot::webgpu::webgpu_completed_shader_prepares();
 			shader_prewarm_start_usec = os->get_ticks_usec();
+			shader_prewarm_pso_start_usec = 0;
+			shader_prewarm_pso_peak = 0;
 			startup_phase = StartupPhase::SHADER_PREWARM;
 			godot_js_os_report_progress(0.0f, "shader_prewarm");
 #else
@@ -250,15 +255,36 @@ static void startup_loop_callback() {
 		case StartupPhase::SHADER_PREWARM: {
 #ifdef WEBGPU_ENABLED
 			godot::webgpu::webgpu_flush_shader_cache_writes();
+			// Actively dispatch ready WGSL plans to Dawn's parallel async pipeline compiler
+			// during the loading screen so GPU PSOs compile off the critical Frame-1 path.
+			godot::webgpu::webgpu_pump_prewarm(12);
 			const uint32_t pending = godot::webgpu::webgpu_pending_shader_prepares();
+			const uint32_t pending_pso = godot::webgpu::webgpu_pending_async_pipelines();
 			const uint32_t total_now = godot::webgpu::webgpu_total_shader_prepares();
 			const uint32_t completed_now = godot::webgpu::webgpu_completed_shader_prepares();
 			const uint32_t total = total_now >= shader_prewarm_total_base ? total_now - shader_prewarm_total_base : 0;
 			const uint32_t completed = completed_now >= shader_prewarm_completed_base ? completed_now - shader_prewarm_completed_base : 0;
-			const float ratio = total > 0 ? MIN(1.0f, float(completed) / float(total)) : (pending == 0 ? 1.0f : 0.0f);
+			const uint64_t now_usec = os->get_ticks_usec();
+			if (pending == 0 && shader_prewarm_pso_start_usec == 0) {
+				shader_prewarm_pso_start_usec = now_usec;
+			}
+			if (pending_pso > shader_prewarm_pso_peak) {
+				shader_prewarm_pso_peak = pending_pso;
+			}
+			float ratio = 0.0f;
+			if (pending > 0 && total > 0) {
+				ratio = MIN(0.75f, 0.75f * float(completed) / float(total));
+			} else if (pending_pso > 0 && shader_prewarm_pso_peak > 0) {
+				const float pso_done_ratio = 1.0f - float(pending_pso) / float(shader_prewarm_pso_peak);
+				const float base = total > 0 ? 0.75f : 0.15f;
+				ratio = MIN(0.98f, base + (1.0f - base) * pso_done_ratio);
+			} else if (pending == 0 && pending_pso == 0) {
+				ratio = 1.0f;
+			}
 			godot_js_os_report_progress(ratio, "shader_prewarm");
-			const bool timed_out = os->get_ticks_usec() - shader_prewarm_start_usec >= SHADER_PREWARM_TIMEOUT_USEC;
-			if (pending == 0 || timed_out) {
+			const bool timed_out = now_usec - shader_prewarm_start_usec >= SHADER_PREWARM_TIMEOUT_USEC;
+			const bool pso_capped = shader_prewarm_pso_start_usec != 0 && (now_usec - shader_prewarm_pso_start_usec >= SHADER_PREWARM_PSO_CAP_USEC);
+			if (timed_out || (pending == 0 && (pending_pso == 0 || pso_capped))) {
 				godot::webgpu::webgpu_flush_shader_cache_writes();
 				startup_phase = StartupPhase::FIRST_FRAME;
 				godot_js_os_report_progress(0.0f, "first_frame");

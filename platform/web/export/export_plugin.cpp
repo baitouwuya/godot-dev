@@ -155,6 +155,10 @@ void EditorExportPlatformWeb::_fix_html(Vector<uint8_t> &p_html, const Ref<Edito
 	config["renderingMethod"] = rendering_method;
 	config["renderingDriver"] = rendering_method == "gl_compatibility" ? "opengl3" : "webgpu";
 	config["fileSizes"] = p_file_sizes;
+	const String wgsl_cache_file = p_name + ".wgslcache";
+	if (p_file_sizes.has(wgsl_cache_file)) {
+		config["wgslCache"] = wgsl_cache_file;
+	}
 	config["ensureCrossOriginIsolationHeaders"] = (bool)p_preset->get("progressive_web_app/ensure_cross_origin_isolation_headers");
 
 	config["godotPoolSize"] = p_preset->get("threads/godot_pool_size");
@@ -267,6 +271,9 @@ Error EditorExportPlatformWeb::_build_pwa(const Ref<EditorExportPreset> &p_prese
 		name + ".wasm",
 		name + ".pck"
 	};
+	if (!String(p_preset->get("webgpu/wgsl_cache_path")).is_empty()) {
+		opt_cache_files.push_back(name + ".wgslcache");
+	}
 	if (extensions) {
 		opt_cache_files.push_back(name + ".side.wasm");
 		for (int i = 0; i < p_shared_objects.size(); i++) {
@@ -398,6 +405,7 @@ void EditorExportPlatformWeb::get_export_options(List<ExportOption> *r_options) 
 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "threads/emscripten_pool_size"), 8));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "threads/godot_pool_size"), 4));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "webgpu/wgsl_cache_path", PROPERTY_HINT_FILE, "*.wgslcache"), ""));
 }
 
 bool EditorExportPlatformWeb::get_export_option_visibility(const EditorExportPreset *p_preset, const String &p_option) const {
@@ -560,6 +568,22 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 	f = FileAccess::open(base_path + ".wasm", FileAccess::READ);
 	if (f.is_valid()) {
 		file_sizes[base_name + ".wasm"] = (uint64_t)f->get_length();
+	}
+
+	const String wgsl_cache_src = p_preset->get("webgpu/wgsl_cache_path");
+	if (!wgsl_cache_src.is_empty()) {
+		const String wgsl_cache_abs = ProjectSettings::get_singleton()->globalize_path(wgsl_cache_src);
+		const String wgsl_cache_dest = base_path + ".wgslcache";
+		Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+		Error copy_err = da.is_valid() ? da->copy(wgsl_cache_abs, wgsl_cache_dest) : ERR_CANT_CREATE;
+		if (copy_err != OK) {
+			add_message(EXPORT_MESSAGE_ERROR, TTR("WebGPU"), vformat(TTR("Could not copy precompiled WGSL shader cache \"%s\" to \"%s\"."), wgsl_cache_src, wgsl_cache_dest));
+			return copy_err;
+		}
+		f = FileAccess::open(wgsl_cache_dest, FileAccess::READ);
+		if (f.is_valid()) {
+			file_sizes[base_name + ".wgslcache"] = (uint64_t)f->get_length();
+		}
 	}
 
 	// Read the HTML shell file (custom or from template).

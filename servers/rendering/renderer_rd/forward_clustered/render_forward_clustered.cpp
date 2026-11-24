@@ -1987,7 +1987,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		using_sss = false;
 	}
 
-	if ((using_sss || ce_needs_separate_specular) && !using_separate_specular) {
+	bool sticky_separate_specular = false;
+#ifdef WEBGPU_ENABLED
+	// On WebGPU, toggling COLOR_PASS_FLAG_SEPARATE_SPECULAR whenever an SSS mesh leaves
+	// the frustum or switches to SHADOWS_ONLY (e.g. first-person toggle) forces every visible
+	// material to switch framebuffer formats and compile a second native GPU pipeline family.
+	// Keep separate-specular active whenever SSS exists in the scene and is enabled.
+	sticky_separate_specular = rb_data.is_valid() && !is_reflection_probe && !p_render_data->transparent_bg && global_surface_data.sss_used && ss_effects->sss_get_quality() != RSE::SUB_SURFACE_SCATTERING_QUALITY_DISABLED;
+#endif
+
+	if ((using_sss || ce_needs_separate_specular || sticky_separate_specular) && !using_separate_specular) {
 		using_separate_specular = true;
 		color_pass_flags |= COLOR_PASS_FLAG_SEPARATE_SPECULAR;
 		color_framebuffer = rb_data->get_color_pass_fb(color_pass_flags);

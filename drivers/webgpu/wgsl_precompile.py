@@ -214,8 +214,7 @@ def run_shards(executable, jobs, directory, workers, shard_size=8):
     return [r for results, _ in shards for r in results], sum(count for _, count in shards)
 
 
-def cache_payload(jobs, records):
-    """Persist complete plans: SPIR-V alone does not key specialization or remapping."""
+def compiler_fingerprint():
     h = hashlib.sha256()
     for folder in (DRIVER, ROOT / "thirdparty/tint", ROOT / "thirdparty/spirv-tools", ROOT / "thirdparty/glslang"):
         # Compiler build fingerprint; include source contents (not binary timestamps or host paths).
@@ -226,7 +225,12 @@ def cache_payload(jobs, records):
                 if path.suffix not in {".cpp", ".cc", ".h", ".hpp", ".inc", ".json"} or name.endswith(".gen.h"):
                     continue
                 h.update(path.relative_to(ROOT).as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
-    fingerprint = h.hexdigest()
+    return h.hexdigest()
+
+
+def cache_payload(jobs, records):
+    """Persist complete plans: SPIR-V alone does not key specialization or remapping."""
+    fingerprint = compiler_fingerprint()
     entries = {}
     for job, result in zip(jobs, records, strict=True):
         inputs = {"compiler": fingerprint, "options": job.get("options", {}),
@@ -269,11 +273,25 @@ def main():
     parser.add_argument("--cxx")
     parser.add_argument("--match", default="")
     parser.add_argument("--capture", nargs=2, metavar=("LABEL", "CACHE"), action="append",
-                        help="test assembled GLSL from a fresh Vulkan ShaderRD cache (report only; repeatable)")
+                        help="compile assembled GLSL from a fresh Vulkan ShaderRD cache (repeatable)")
     parser.add_argument("--probe-script", type=Path, help="also test the raw RD compute source in main.gd")
+    parser.add_argument("--bundle", type=Path, help="emit a project GDWGCACH .wgslcache bundle for Web preload")
+    parser.add_argument("--merge", type=Path, action="append", default=[],
+                        help="merge existing .wgslcache bundle(s) into --bundle (repeatable; skips CLI if no --capture/--embed)")
     args = parser.parse_args()
     if args.embed and (args.capture or args.probe_script):
         parser.error("--embed requires the built-in inputs, not captures")
+    if args.merge and not args.bundle:
+        parser.error("--merge requires --bundle")
+    if args.merge and not args.capture and not args.probe_script and not args.embed:
+        from wgsl_bundle import read_bundle, write_bundle
+
+        merged = {}
+        for bundle_path in args.merge:
+            merged.update(read_bundle(bundle_path))
+        total_bytes = write_bundle(args.bundle, merged)
+        print(f"Merged {len(merged)} shader plan(s) into {args.bundle} ({total_bytes / 1024:.1f} KiB)")
+        return 0
     cli = args.cli.resolve() if args.cli else build_host(cxx=args.cxx, jobs=args.jobs)
     jobs = ([job for label, cache in args.capture for job in captured_jobs(label, Path(cache))]
             if args.capture else builtin_jobs())
@@ -292,8 +310,21 @@ def main():
     print_peaks(records)
     if failures or crashes:
         return 1
+    if args.bundle:
+        from wgsl_bundle import read_bundle, serialize_plan_record, write_bundle
+
+        entries = {}
+        for bundle_path in args.merge:
+            entries.update(read_bundle(bundle_path))
+        fingerprint = compiler_fingerprint()
+        for job, record in zip(jobs, records, strict=True):
+            if record.get("ok"):
+                rec_key, rec_bytes = serialize_plan_record(fingerprint, job, record)
+                entries[rec_key] = rec_bytes
+        total_bytes = write_bundle(args.bundle, entries)
+        print(f"Wrote {len(entries)} precompiled shader plan(s) to {args.bundle} ({total_bytes / 1024:.1f} KiB)")
     if args.capture or args.probe_script:
-        return 0  # A capture is evidence, not a portable precompile cache input.
+        return 0  # Captures feed --report / --bundle, not the engine built-in cache table.
     payload = cache_payload(jobs, records)
     atomic_write(args.output, dumps(payload) + "\n")
     if args.embed:

@@ -13,6 +13,9 @@ class RenderingShaderContainerWebGPU;
 
 namespace godot::webgpu {
 
+void webgpu_pump_prewarm(uint32_t p_max_kicks);
+uint32_t webgpu_prewarm_queue_size();
+
 template <class T>
 const std::shared_ptr<T> &resource(RDD::ID p_id) {
 	DEV_ASSERT(p_id.id);
@@ -376,13 +379,17 @@ protected:
 	godot::webgpu::SubmitSerial async_kick_serial = 0;
 	uint32_t async_kicks_this_frame = 0;
 	std::mutex prewarm_mutex;
+	std::deque<std::weak_ptr<godot::webgpu::PipelineResource>> priority_prewarm_queue;
 	std::deque<std::weak_ptr<godot::webgpu::PipelineResource>> prewarm_queue;
 	mutable std::mutex clustered_spec_mutex;
 	std::vector<godot::webgpu::BindingSpecialization> clustered_scene_specialization;
 	std::vector<godot::webgpu::BindingSpecialization> effective_specialization(const godot::webgpu::ShaderResource &p_shader) const;
 	void record_clustered_scene_specialization(const godot::webgpu::ShaderResource &p_shader, const std::vector<godot::webgpu::BindingSpecialization> &p_spec);
 	void enqueue_pipeline_prewarm(const std::shared_ptr<godot::webgpu::PipelineResource> &p_pipeline);
-	void drain_async_prewarm();
+	void drain_async_prewarm(uint32_t p_max_kicks = 4, uint32_t p_max_inspect = 32, uint32_t p_max_bg_tint = 3, bool p_for_startup = false);
+	uint32_t prewarm_queue_size();
+	friend void godot::webgpu::webgpu_pump_prewarm(uint32_t p_max_kicks);
+	friend uint32_t godot::webgpu::webgpu_prewarm_queue_size();
 	std::shared_ptr<godot::webgpu::ShaderVariant> realize_shader(const std::shared_ptr<godot::webgpu::ShaderResource> &p_shader, VectorView<PipelineSpecializationConstant> p_constants, const godot::webgpu::CompileOptions &p_options);
 
 private:

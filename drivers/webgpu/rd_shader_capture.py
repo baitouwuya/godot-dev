@@ -119,7 +119,7 @@ def captured_jobs(label, cache):
         options = {"non_uniform_derivatives": True}
         if shader == "SceneForwardClusteredShaderRD":
             options["subgroup_lowering"] = "clustered_scene"
-            options["raw_depth"] = [key(5, 1), key(6, 1)]
+            options["raw_depth"] = [key(5, 1), key(6, 1), key(24, 1)]
         elif shader == "SceneForwardMobileShaderRD":
             options["raw_depth"] = [key(4, 1), key(5, 1)]
         elif shader == "ClusterRenderShaderRD":

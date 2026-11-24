@@ -46,12 +46,19 @@ WGPUBufferUsage resolve_usage(BitField<RDD::BufferUsageBits> p_usage) {
 } // namespace
 } // namespace godot::webgpu
 
+namespace godot::webgpu {
+void webgpu_register_active_driver(RenderingDeviceDriverWebGPU *p_driver);
+void webgpu_unregister_active_driver(RenderingDeviceDriverWebGPU *p_driver);
+} // namespace godot::webgpu
+
 RenderingDeviceDriverWebGPU::RenderingDeviceDriverWebGPU(DeviceLease p_state) : state(std::move(p_state)) {
 	DEV_ASSERT(state);
+	godot::webgpu::webgpu_register_active_driver(this);
 }
 
 RenderingDeviceDriverWebGPU::~RenderingDeviceDriverWebGPU() {
 	state->assert_owner();
+	godot::webgpu::webgpu_unregister_active_driver(this);
 }
 
 Error RenderingDeviceDriverWebGPU::initialize(uint32_t p_device_index, uint32_t p_frame_count) {

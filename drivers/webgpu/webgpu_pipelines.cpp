@@ -3,12 +3,17 @@
 #include "webgpu_shader_resources.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 using namespace godot::webgpu;
 
 namespace godot::webgpu {
 namespace {
+
+std::atomic<uint32_t> pending_async_pipelines{ 0 };
+std::mutex active_driver_mutex;
+RenderingDeviceDriverWebGPU *active_driver = nullptr;
 
 template <typename Create>
 auto measure_pipeline_create(Create p_create, uint64_t &r_calls, double &r_ms) {
@@ -275,6 +280,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 		auto on_done = [](WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_pipeline, WGPUStringView, void *p_userdata1, void *) {
 			std::unique_ptr<AsyncComputeTicket> t(static_cast<AsyncComputeTicket *>(p_userdata1));
 			t->state->assert_owner();
+			pending_async_pipelines.fetch_sub(1, std::memory_order_acq_rel);
 			if (webgpu_perf_is_enabled()) {
 				webgpu_perf_stats.window.sum.async_pso_done++;
 			}
@@ -308,6 +314,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 		cb.mode = WGPUCallbackMode_AllowSpontaneous;
 		cb.callback = on_done;
 		cb.userdata1 = new AsyncComputeTicket{ state, p_recipe, p_gpu, p_shader->prepared->key, p_spec };
+		pending_async_pipelines.fetch_add(1, std::memory_order_acq_rel);
 		wgpuDeviceCreateComputePipelineAsync(state->device.get(), &desc, cb);
 		if (webgpu_perf_stats.in_raf && webgpu_perf_is_enabled()) {
 			webgpu_perf_stats.frame.work.async_pso_kicks++;
@@ -564,6 +571,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 				t.failed = true;
 			}
 			if (--t.remaining == 0) {
+				pending_async_pipelines.fetch_sub(1, std::memory_order_acq_rel);
 				if (webgpu_perf_is_enabled()) {
 					webgpu_perf_stats.window.sum.async_pso_done++;
 				}
@@ -586,6 +594,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 				}
 			}
 		};
+		pending_async_pipelines.fetch_add(1, std::memory_order_acq_rel);
 		for (uint32_t i = 0; i < variant_count; ++i) {
 			info.primitive.stripIndexFormat = index_formats[i];
 			WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
@@ -726,31 +735,50 @@ void RenderingDeviceDriverWebGPU::record_clustered_scene_specialization(const Sh
 }
 
 void RenderingDeviceDriverWebGPU::enqueue_pipeline_prewarm(const std::shared_ptr<PipelineResource> &p_pipeline) {
+	// Prioritize ubershaders and base render/compute pipelines (no per-material specialization constants)
+	// ahead of specialized scene variants so fallback rendering and post-process paths are GPU-warm first.
+	const bool high_priority = p_pipeline && p_pipeline->constants.empty();
 	std::lock_guard<std::mutex> lock(prewarm_mutex);
-	prewarm_queue.push_back(p_pipeline);
+	if (high_priority) {
+		priority_prewarm_queue.push_back(p_pipeline);
+	} else {
+		prewarm_queue.push_back(p_pipeline);
+	}
 }
 
-void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
+uint32_t RenderingDeviceDriverWebGPU::prewarm_queue_size() {
+	std::lock_guard<std::mutex> lock(prewarm_mutex);
+	return static_cast<uint32_t>(priority_prewarm_queue.size() + prewarm_queue.size());
+}
+
+void RenderingDeviceDriverWebGPU::drain_async_prewarm(uint32_t p_max_kicks, uint32_t p_max_inspect, uint32_t p_max_bg_tint, bool p_for_startup) {
 	state->assert_owner();
 	const SubmitSerial cur_serial = state->submitted();
 	if (async_kick_serial != cur_serial) {
 		async_kick_serial = cur_serial;
 		async_kicks_this_frame = 0;
 	}
-	constexpr uint32_t MAX_PREWARM_KICKS_PER_FRAME = 2;
-	constexpr uint32_t MAX_BG_TINT_IN_FLIGHT = 3;
+	const uint32_t max_in_flight_pso = p_for_startup ? 32 : 12;
 	uint32_t prewarm_kicks = 0;
-	std::vector<std::weak_ptr<PipelineResource>> deferred;
-	constexpr uint32_t MAX_INSPECT_PER_FRAME = 24;
-	for (uint32_t inspected = 0; inspected < MAX_INSPECT_PER_FRAME && prewarm_kicks < MAX_PREWARM_KICKS_PER_FRAME; ++inspected) {
+	std::vector<std::pair<std::weak_ptr<PipelineResource>, bool>> deferred;
+	for (uint32_t inspected = 0; inspected < p_max_inspect && prewarm_kicks < p_max_kicks; ++inspected) {
+		if (pending_async_pipelines.load(std::memory_order_acquire) >= max_in_flight_pso) {
+			break;
+		}
 		std::weak_ptr<PipelineResource> weak;
+		bool from_priority = false;
 		{
 			std::lock_guard<std::mutex> lock(prewarm_mutex);
-			if (prewarm_queue.empty()) {
+			if (!priority_prewarm_queue.empty()) {
+				weak = std::move(priority_prewarm_queue.front());
+				priority_prewarm_queue.pop_front();
+				from_priority = true;
+			} else if (!prewarm_queue.empty()) {
+				weak = std::move(prewarm_queue.front());
+				prewarm_queue.pop_front();
+			} else {
 				break;
 			}
-			weak = std::move(prewarm_queue.front());
-			prewarm_queue.pop_front();
 		}
 		auto pipeline = weak.lock();
 		if (!pipeline || !pipeline->create_async) {
@@ -771,7 +799,7 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
 				}
 			}
 			if (needs_runtime_spec) {
-				deferred.push_back(std::move(weak));
+				deferred.emplace_back(std::move(weak), from_priority);
 				continue;
 			}
 		}
@@ -796,10 +824,10 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
 		const PrepareRequest req = pipeline->source->source->acquire_prepare(target_options, false);
 		if (!req.cached && !pipeline->source->source->ensure_embedded_plan(target_options)) {
 			if (req.state) {
-				deferred.push_back(std::move(weak));
+				deferred.emplace_back(std::move(weak), from_priority);
 			}
 #ifdef THREADS_ENABLED
-			else if (webgpu_pending_shader_prepares() < MAX_BG_TINT_IN_FLIGHT) {
+			else if (webgpu_pending_shader_prepares() < p_max_bg_tint) {
 				// Keep background CPU workers gently warming behind-the-camera & Night material Ubershaders
 				// so first-time camera turns and mode switches hit already-compiled WGSL + Dawn PSOs.
 				if (candidate) {
@@ -807,9 +835,9 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
 				} else {
 					schedule_shader_prepare_resource(pipeline->source, constants, base_options);
 				}
-				deferred.push_back(std::move(weak));
+				deferred.emplace_back(std::move(weak), from_priority);
 			} else {
-				deferred.push_back(std::move(weak));
+				deferred.emplace_back(std::move(weak), from_priority);
 			}
 #endif
 			continue;
@@ -847,7 +875,9 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
 		}
 		pipeline->async_spec = spec;
 		pipeline->async_state = PipelineAsyncState::PENDING;
-		async_kicks_this_frame++;
+		if (!p_for_startup) {
+			async_kicks_this_frame++;
+		}
 		prewarm_kicks++;
 		if (!pipeline->create_async(pipeline, gpu, variant, spec)) {
 			pipeline->async_state = PipelineAsyncState::FAILED;
@@ -855,11 +885,55 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
 	}
 	if (!deferred.empty()) {
 		std::lock_guard<std::mutex> lock(prewarm_mutex);
-		for (auto &w : deferred) {
-			prewarm_queue.push_back(std::move(w));
+		for (auto &[w, is_priority] : deferred) {
+			if (is_priority) {
+				priority_prewarm_queue.push_back(std::move(w));
+			} else {
+				prewarm_queue.push_back(std::move(w));
+			}
 		}
 	}
 }
+
+namespace godot::webgpu {
+
+void webgpu_register_active_driver(RenderingDeviceDriverWebGPU *p_driver) {
+	std::lock_guard<std::mutex> lock(active_driver_mutex);
+	active_driver = p_driver;
+}
+
+void webgpu_unregister_active_driver(RenderingDeviceDriverWebGPU *p_driver) {
+	std::lock_guard<std::mutex> lock(active_driver_mutex);
+	if (active_driver == p_driver) {
+		active_driver = nullptr;
+	}
+}
+
+void webgpu_pump_prewarm(uint32_t p_max_kicks) {
+	RenderingDeviceDriverWebGPU *driver = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(active_driver_mutex);
+		driver = active_driver;
+	}
+	if (driver) {
+		driver->drain_async_prewarm(p_max_kicks, 64, 4, true);
+	}
+}
+
+uint32_t webgpu_pending_async_pipelines() {
+	return pending_async_pipelines.load(std::memory_order_acquire);
+}
+
+uint32_t webgpu_prewarm_queue_size() {
+	RenderingDeviceDriverWebGPU *driver = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(active_driver_mutex);
+		driver = active_driver;
+	}
+	return driver ? driver->prewarm_queue_size() : 0;
+}
+
+} // namespace godot::webgpu
 
 bool RenderingDeviceDriverWebGPU::pipeline_is_ready(PipelineID p_pipeline) {
 	state->assert_owner();

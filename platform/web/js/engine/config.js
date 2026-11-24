@@ -59,6 +59,11 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		/** @type {boolean} Use Range requests for a compatible main pack. */
 		streamPack: true,
 		/**
+		 * Optional URL (or ``true`` for ``<executable>.wgslcache``) of a precompiled WebGPU WGSL ShaderPlan bundle.
+		 * @type {?(string|boolean)}
+		 */
+		wgslCache: null,
+		/**
 		 * Opt in to partial texture residency on single-threaded exports.
 		 * Leave this off if the application reads original texture bytes synchronously or applies texture delta packs at runtime.
 		 * @type {boolean}
@@ -270,6 +275,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		this.executable = parse('executable', this.executable);
 		this.mainPack = parse('mainPack', this.mainPack);
 		this.streamPack = parse('streamPack', this.streamPack);
+		this.wgslCache = parse('wgslCache', this.wgslCache);
 		this.progressiveTextureMips = parse('progressiveTextureMips', this.progressiveTextureMips);
 		this.locale = parse('locale', this.locale);
 		this.canvasResizePolicy = parse('canvasResizePolicy', this.canvasResizePolicy);
