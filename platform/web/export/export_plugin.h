@@ -36,6 +36,7 @@
 #include "editor/editor_string_names.h"
 #include "editor/export/editor_export_platform.h"
 #include "main/splash.gen.h"
+#include "platform/web/export/web_asset_compressor.h"
 
 class ImageTexture;
 
@@ -55,6 +56,7 @@ class EditorExportPlatformWeb : public EditorExportPlatform {
 	RemoteDebugState remote_debug_state = REMOTE_DEBUG_STATE_UNAVAILABLE;
 
 	Ref<EditorHTTPServer> server;
+	WebAssetCompressor *active_asset_compressor = nullptr;
 
 	String _get_template_name(bool p_extension, bool p_thread_support, bool p_debug) const {
 		String name = "web";
@@ -108,6 +110,7 @@ class EditorExportPlatformWeb : public EditorExportPlatform {
 	Error _write_or_error(const uint8_t *p_content, int p_len, String p_path);
 
 	Error _export_project(const Ref<EditorExportPreset> &p_preset, int p_debug_flags);
+	WebAssetCompressor::Config _get_asset_compression_config(const Ref<EditorExportPreset> &p_preset) const;
 	Error _launch_browser(const String &p_bind_host, uint16_t p_bind_port, bool p_use_tls);
 	Error _start_server(const String &p_bind_host, uint16_t p_bind_port, bool p_use_tls);
 	Error _stop_server();
@@ -126,6 +129,7 @@ public:
 	virtual bool has_valid_project_configuration(const Ref<EditorExportPreset> &p_preset, String &r_error) const override;
 	virtual List<String> get_binary_extensions(const Ref<EditorExportPreset> &p_preset) const override;
 	virtual Error export_project(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, BitField<EditorExportPlatform::DebugFlags> p_flags = 0, bool p_notify = true) override;
+	virtual Error transform_export_file(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, const String &p_type, const HashSet<String> &p_features, Vector<uint8_t> &r_data) override;
 
 	virtual bool poll_export() override;
 	virtual int get_options_count() const override;

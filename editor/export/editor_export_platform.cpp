@@ -66,8 +66,20 @@
 
 class EditorExportSaveProxy {
 	HashSet<String> saved_paths;
+	EditorExportPlatform *platform = nullptr;
+	Ref<EditorExportPreset> preset;
+	bool debug = false;
+	HashSet<String> features;
 	EditorExportPlatform::EditorExportSaveFunction save_func;
 	bool tracking_saves = false;
+
+	static bool is_internal_metadata(const String &p_path) {
+		const String path = p_path.simplify_path();
+		return path.ends_with(".import") || path.ends_with(".remap") ||
+				path.ends_with("/project.binary") || path == "project.binary" ||
+				path.ends_with("/uid_cache.bin") || path == "uid_cache.bin" ||
+				path.ends_with("/global_script_class_cache.cfg") || path == "global_script_class_cache.cfg";
+	}
 
 public:
 	bool has_saved(const String &p_path) const { return saved_paths.has(p_path); }
@@ -77,11 +89,20 @@ public:
 			saved_paths.insert(p_path.simplify_path().trim_prefix("res://"));
 		}
 
-		return save_func(p_preset, p_userdata, p_path, p_data, p_file, p_total, p_enc_in_filters, p_enc_ex_filters, p_key, p_seed, p_delta);
+		Vector<uint8_t> transformed_data = p_data;
+		if (platform && !is_internal_metadata(p_path)) {
+			const String type = ResourceLoader::get_resource_type(p_path);
+			Error err = platform->transform_export_file(preset, debug, p_path, type, features, transformed_data);
+			if (err != OK) {
+				return err;
+			}
+		}
+
+		return save_func(p_preset, p_userdata, p_path, transformed_data, p_file, p_total, p_enc_in_filters, p_enc_ex_filters, p_key, p_seed, p_delta);
 	}
 
-	EditorExportSaveProxy(EditorExportPlatform::EditorExportSaveFunction p_save_func, bool p_track_saves) :
-			save_func(p_save_func), tracking_saves(p_track_saves) {}
+	EditorExportSaveProxy(EditorExportPlatform *p_platform, const Ref<EditorExportPreset> &p_preset, bool p_debug, const HashSet<String> &p_features, EditorExportPlatform::EditorExportSaveFunction p_save_func, bool p_track_saves) :
+			platform(p_platform), preset(p_preset), debug(p_debug), features(p_features), save_func(p_save_func), tracking_saves(p_track_saves) {}
 };
 
 static int _get_pad(int p_alignment, int p_n) {
@@ -1404,10 +1425,14 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 		key = _get_script_encryption_key_bytes(p_preset);
 	}
 
-	EditorExportSaveProxy save_proxy(p_save_func, p_remove_func != nullptr);
-
 	Error err = OK;
 	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
+	HashSet<String> features = get_features(p_preset, p_debug);
+	PackedStringArray features_psa;
+	for (const String &feature : features) {
+		features_psa.push_back(feature);
+	}
+	EditorExportSaveProxy save_proxy(this, p_preset, p_debug, features, p_save_func, p_remove_func != nullptr);
 
 	struct SortByName {
 		bool operator()(const Ref<EditorExportPlugin> &left, const Ref<EditorExportPlugin> &right) const {
@@ -1440,12 +1465,6 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 
 	// Always sort by name, to so if for some reason they are re-arranged, it still works.
 	export_plugins.sort_custom<SortByName>();
-
-	HashSet<String> features = get_features(p_preset, p_debug);
-	PackedStringArray features_psa;
-	for (const String &feature : features) {
-		features_psa.push_back(feature);
-	}
 
 	// Check if custom processing is needed
 	uint32_t custom_resources_hash = HASH_MURMUR3_SEED;

@@ -406,6 +406,24 @@ void EditorExportPlatformWeb::get_export_options(List<ExportOption> *r_options) 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "threads/emscripten_pool_size"), 8));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "threads/godot_pool_size"), 4));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "webgpu/wgsl_cache_path", PROPERTY_HINT_FILE, "*.wgslcache"), ""));
+
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/preset", PROPERTY_HINT_ENUM, "Disabled,Lossless,Near-Lossless,Custom", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED), 0, true));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/cache_enabled"), true));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/images/mode", PROPERTY_HINT_ENUM, "Keep Original,WebP (Lossless),WebP (Near-Lossless),Basis Universal (UASTC),Basis Universal (ETC1S),Auto (WebP + Basis UASTC)"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::FLOAT, "asset_compression/images/quality", PROPERTY_HINT_RANGE, "0.1,1.0,0.01"), 0.88));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/images/max_size", PROPERTY_HINT_RANGE, "0,8192,64"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/images/preserve_progressive_mips"), true));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/images/skip_normal_maps"), true));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/models/compress_binary_resources"), true));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/models/optimize_meshes", PROPERTY_HINT_ENUM, "Disabled,Lossless (Vertex Cache),Near-Lossless (Quantize + Vertex Cache)"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::FLOAT, "asset_compression/models/mesh_simplify_ratio", PROPERTY_HINT_RANGE, "0.0,0.9,0.05"), 0.0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/video/mode", PROPERTY_HINT_ENUM, "Disabled,Theora (Near-Lossless via FFmpeg)"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/video/quality", PROPERTY_HINT_RANGE, "1,10,1"), 7));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/video/max_height", PROPERTY_HINT_RANGE, "0,2160,16"), 1080));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::STRING, "asset_compression/video/ffmpeg_path", PROPERTY_HINT_GLOBAL_FILE, ""), ""));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/audio/wav_compression", PROPERTY_HINT_ENUM, "Keep Original,Lossless (RSCC ZSTD),Near-Lossless (QOA),Compact (IMA-ADPCM)"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/audio/min_size_kb", PROPERTY_HINT_RANGE, "0,4096,1"), 16));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/web_bundle/precompress_gzip"), true));
 }
 
 bool EditorExportPlatformWeb::get_export_option_visibility(const EditorExportPreset *p_preset, const String &p_option) const {
@@ -417,8 +435,68 @@ bool EditorExportPlatformWeb::get_export_option_visibility(const EditorExportPre
 	if (p_option == "threads/godot_pool_size" || p_option == "threads/emscripten_pool_size") {
 		return p_preset->get("variant/thread_support").operator bool();
 	}
+	if (p_option.begins_with("asset_compression/") && p_option != "asset_compression/preset") {
+		const int preset = int(p_preset->get("asset_compression/preset"));
+		if (preset == WebAssetCompressor::PRESET_DISABLED) {
+			return false;
+		}
+		if (preset == WebAssetCompressor::PRESET_CUSTOM) {
+			return true;
+		}
+		if (p_option == "asset_compression/images/mode" ||
+				p_option == "asset_compression/models/optimize_meshes" ||
+				p_option == "asset_compression/video/mode" ||
+				p_option == "asset_compression/audio/wav_compression") {
+			return false;
+		}
+		if (preset == WebAssetCompressor::PRESET_LOSSLESS) {
+			return p_option == "asset_compression/cache_enabled" ||
+					p_option == "asset_compression/images/preserve_progressive_mips" ||
+					p_option == "asset_compression/images/skip_normal_maps" ||
+					p_option == "asset_compression/models/compress_binary_resources" ||
+					p_option == "asset_compression/web_bundle/precompress_gzip";
+		}
+		return true;
+	}
 
 	return true;
+}
+
+WebAssetCompressor::Config EditorExportPlatformWeb::_get_asset_compression_config(const Ref<EditorExportPreset> &p_preset) const {
+	const WebAssetCompressor::Preset preset = WebAssetCompressor::Preset(CLAMP(int(p_preset->get("asset_compression/preset")), 0, 3));
+	WebAssetCompressor::Config config = WebAssetCompressor::Config::for_preset(preset);
+	config.cache_enabled = p_preset->get("asset_compression/cache_enabled");
+	if (preset == WebAssetCompressor::PRESET_DISABLED) {
+		return config;
+	}
+	if (preset == WebAssetCompressor::PRESET_CUSTOM) {
+		config.image_mode = WebAssetCompressor::ImageMode(int(p_preset->get("asset_compression/images/mode")));
+		config.compress_binary_resources = p_preset->get("asset_compression/models/compress_binary_resources");
+		config.optimize_meshes = WebAssetCompressor::MeshOptimizeMode(int(p_preset->get("asset_compression/models/optimize_meshes")));
+		config.video_mode = WebAssetCompressor::VideoMode(int(p_preset->get("asset_compression/video/mode")));
+		config.wav_mode = WebAssetCompressor::WavMode(int(p_preset->get("asset_compression/audio/wav_compression")));
+	}
+	config.preserve_progressive_mips = p_preset->get("asset_compression/images/preserve_progressive_mips");
+	config.skip_normal_maps = p_preset->get("asset_compression/images/skip_normal_maps");
+	config.compress_binary_resources = p_preset->get("asset_compression/models/compress_binary_resources");
+	config.precompress_gzip = p_preset->get("asset_compression/web_bundle/precompress_gzip");
+	if (preset != WebAssetCompressor::PRESET_LOSSLESS) {
+		config.image_quality = CLAMP(float(p_preset->get("asset_compression/images/quality")), 0.1f, 1.0f);
+		config.image_max_size = CLAMP(int(p_preset->get("asset_compression/images/max_size")), 0, 8192);
+		config.mesh_simplify_ratio = CLAMP(float(p_preset->get("asset_compression/models/mesh_simplify_ratio")), 0.0f, 0.9f);
+		config.video_quality = CLAMP(int(p_preset->get("asset_compression/video/quality")), 1, 10);
+		config.video_max_height = CLAMP(int(p_preset->get("asset_compression/video/max_height")), 0, 2160);
+		config.ffmpeg_path = p_preset->get("asset_compression/video/ffmpeg_path");
+		config.wav_min_size_kb = CLAMP(int(p_preset->get("asset_compression/audio/min_size_kb")), 0, 4096);
+	}
+	return config;
+}
+
+Error EditorExportPlatformWeb::transform_export_file(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, const String &p_type, const HashSet<String> &p_features, Vector<uint8_t> &r_data) {
+	if (active_asset_compressor == nullptr) {
+		return OK;
+	}
+	return active_asset_compressor->transform_export_file(p_path, p_type, p_features, r_data);
 }
 
 String EditorExportPlatformWeb::get_name() const {
@@ -534,7 +612,12 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 	// Export pck and shared objects
 	Vector<SharedObject> shared_objects;
 	String pck_path = base_path + ".pck";
+	WebAssetCompressor asset_compressor(_get_asset_compression_config(p_preset));
+	asset_compressor.set_cache_directory(ProjectSettings::get_singleton()->get_project_data_path().path_join("exported").path_join("web_asset_compress"));
+	asset_compressor.reset_stats();
+	active_asset_compressor = &asset_compressor;
 	Error error = save_pack(p_preset, p_debug, pck_path, &shared_objects);
+	active_asset_compressor = nullptr;
 	if (error != OK) {
 		add_message(EXPORT_MESSAGE_ERROR, TTR("Export"), vformat(TTR("Could not write file: \"%s\"."), pck_path));
 		return error;
@@ -607,6 +690,24 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 	}
 	html.resize(0);
 
+	if (asset_compressor.get_config().precompress_gzip) {
+		const bool extensions = p_preset->get("variant/extensions_support");
+		Vector<String> sidecar_sources;
+		sidecar_sources.push_back(base_path + ".wasm");
+		sidecar_sources.push_back(base_path + ".js");
+		sidecar_sources.push_back(base_path + ".audio.worklet.js");
+		sidecar_sources.push_back(base_path + ".audio.position.worklet.js");
+		sidecar_sources.push_back(p_path);
+		if (extensions) {
+			sidecar_sources.push_back(base_path + ".side.wasm");
+		}
+		for (const String &sidecar_source : sidecar_sources) {
+			uint64_t original_size = 0;
+			uint64_t gzip_size = 0;
+			asset_compressor.precompress_file_gzip(sidecar_source, original_size, gzip_size);
+		}
+	}
+
 	// Export splash (why?)
 	Ref<Image> splash = _get_project_splash(p_preset);
 	const String splash_png_path = base_path + ".png";
@@ -639,6 +740,14 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 			// Message is supplied by the subroutine method.
 			return err;
 		}
+	}
+	if (asset_compressor.get_config().preset != WebAssetCompressor::PRESET_DISABLED) {
+		for (const String &warning : asset_compressor.get_warnings()) {
+			add_message(EXPORT_MESSAGE_WARNING, TTR("Asset Compression"), warning);
+		}
+		const String compression_summary = asset_compressor.get_summary();
+		add_message(EXPORT_MESSAGE_INFO, TTR("Asset Compression"), compression_summary);
+		print_line(compression_summary);
 	}
 
 	return OK;
