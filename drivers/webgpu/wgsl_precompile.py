@@ -276,6 +276,8 @@ def main():
                         help="compile assembled GLSL from a fresh Vulkan ShaderRD cache (repeatable)")
     parser.add_argument("--probe-script", type=Path, help="also test the raw RD compute source in main.gd")
     parser.add_argument("--bundle", type=Path, help="emit a project GDWGCACH .wgslcache bundle for Web preload")
+    parser.add_argument("--uncompressed", action="store_true",
+                        help="write raw uncompressed GDWGCACH bytes instead of gzip-compressed .wgslcache")
     parser.add_argument("--merge", type=Path, action="append", default=[],
                         help="merge existing .wgslcache bundle(s) into --bundle (repeatable; skips CLI if no --capture/--embed)")
     args = parser.parse_args()
@@ -289,8 +291,9 @@ def main():
         merged = {}
         for bundle_path in args.merge:
             merged.update(read_bundle(bundle_path))
-        total_bytes = write_bundle(args.bundle, merged)
-        print(f"Merged {len(merged)} shader plan(s) into {args.bundle} ({total_bytes / 1024:.1f} KiB)")
+        wire_bytes, raw_bytes = write_bundle(args.bundle, merged, compress=not args.uncompressed)
+        mode = "raw" if args.uncompressed else f"gzip ({raw_bytes / 1024:.1f} KiB raw)"
+        print(f"Merged {len(merged)} shader plan(s) into {args.bundle} ({wire_bytes / 1024:.1f} KiB {mode})")
         return 0
     cli = args.cli.resolve() if args.cli else build_host(cxx=args.cxx, jobs=args.jobs)
     jobs = ([job for label, cache in args.capture for job in captured_jobs(label, Path(cache))]
@@ -321,8 +324,9 @@ def main():
             if record.get("ok"):
                 rec_key, rec_bytes = serialize_plan_record(fingerprint, job, record)
                 entries[rec_key] = rec_bytes
-        total_bytes = write_bundle(args.bundle, entries)
-        print(f"Wrote {len(entries)} precompiled shader plan(s) to {args.bundle} ({total_bytes / 1024:.1f} KiB)")
+        wire_bytes, raw_bytes = write_bundle(args.bundle, entries, compress=not args.uncompressed)
+        mode = "raw" if args.uncompressed else f"gzip ({raw_bytes / 1024:.1f} KiB raw)"
+        print(f"Wrote {len(entries)} precompiled shader plan(s) to {args.bundle} ({wire_bytes / 1024:.1f} KiB {mode})")
     if args.capture or args.probe_script:
         return 0  # Captures feed --report / --bundle, not the engine built-in cache table.
     payload = cache_payload(jobs, records)

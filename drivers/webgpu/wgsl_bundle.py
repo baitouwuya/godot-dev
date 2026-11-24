@@ -1,9 +1,11 @@
 """Serialize and merge precompiled WebGPU ShaderPlan records into GDWGCACH bundles."""
 
+import gzip
 from pathlib import Path
 import struct
 
 BUNDLE_MAGIC = b"GDWGCACH"
+GZIP_MAGIC = b"\x1f\x8b"
 BUNDLE_VERSION = 1
 RECORD_MAGIC = b"GDSHPLAN"
 RECORD_VERSION = 1
@@ -180,6 +182,8 @@ def serialize_plan_record(compiler_hash: str, job: dict, result: dict) -> tuple[
 
 def read_bundle(path: Path) -> dict[str, bytes]:
     data = path.read_bytes()
+    if data[:2] == GZIP_MAGIC:
+        data = gzip.decompress(data)
     if len(data) < 16 or data[:8] != BUNDLE_MAGIC:
         raise ValueError(f"{path}: invalid GDWGCACH bundle magic")
     version, count = struct.unpack_from("<II", data, 8)
@@ -202,7 +206,7 @@ def read_bundle(path: Path) -> dict[str, bytes]:
     return entries
 
 
-def write_bundle(path: Path, entries: dict[str, bytes]) -> int:
+def write_bundle(path: Path, entries: dict[str, bytes], compress: bool = True) -> tuple[int, int]:
     buf = bytearray()
     buf += BUNDLE_MAGIC
     buf += struct.pack("<II", BUNDLE_VERSION, len(entries))
@@ -212,6 +216,8 @@ def write_bundle(path: Path, entries: dict[str, bytes]) -> int:
         buf += struct.pack("<II", len(key_bytes), len(rec))
         buf += key_bytes
         buf += rec
+    raw = bytes(buf)
+    payload = gzip.compress(raw, compresslevel=6, mtime=0) if compress else raw
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(buf))
-    return len(buf)
+    path.write_bytes(payload)
+    return len(payload), len(raw)

@@ -211,6 +211,43 @@ const Engine = (function () {
 		});
 	}
 
+	function decompressWGSLCacheBuffer(buffer) {
+		if (!buffer || buffer.byteLength < 2) {
+			return Promise.resolve(buffer);
+		}
+		const bytes = new Uint8Array(buffer);
+		if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+			return Promise.resolve(buffer);
+		}
+		if (typeof DecompressionStream === 'undefined' || typeof Response === 'undefined' || typeof Blob === 'undefined') {
+			return Promise.resolve(null);
+		}
+		try {
+			const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+			return new Response(stream).arrayBuffer().catch(function () {
+				return null;
+			});
+		} catch (error) {
+			return Promise.resolve(null);
+		}
+	}
+
+	function compressWGSLCacheBytes(bytes) {
+		if (!bytes || typeof CompressionStream === 'undefined' || typeof Response === 'undefined' || typeof Blob === 'undefined') {
+			return Promise.resolve({ 'bytes': bytes, 'compressed': false });
+		}
+		try {
+			const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
+			return new Response(stream).arrayBuffer().then(function (buf) {
+				return { 'bytes': new Uint8Array(buf), 'compressed': true };
+			}).catch(function () {
+				return { 'bytes': bytes, 'compressed': false };
+			});
+		} catch (error) {
+			return Promise.resolve({ 'bytes': bytes, 'compressed': false });
+		}
+	}
+
 	function preloadWebGPUShaderCacheBundle(url) {
 		if (!url || typeof fetch !== 'function') {
 			return Promise.resolve([]);
@@ -219,12 +256,18 @@ const Engine = (function () {
 			if (!response || !response.ok) {
 				return [];
 			}
-			return response.arrayBuffer().then(function (buf) {
-				const entries = parseWGSLCacheBundle(buf);
-				if (entries.length > 0 && typeof console !== 'undefined' && console.info) {
-					console.info(`[Godot WebGPU] Preloaded ${entries.length} project WGSL shader plan(s) from ${url} (${(buf.byteLength / 1024).toFixed(1)} KiB).`);
-				}
-				return entries;
+			return response.arrayBuffer().then(function (wireBuf) {
+				const wireBytes = wireBuf ? wireBuf.byteLength : 0;
+				return decompressWGSLCacheBuffer(wireBuf).then(function (buf) {
+					const entries = parseWGSLCacheBundle(buf);
+					if (entries.length > 0 && typeof console !== 'undefined' && console.info) {
+						const sizeNote = (buf && buf.byteLength !== wireBytes)
+							? `${(wireBytes / 1024).toFixed(1)} KiB gzip -> ${(buf.byteLength / 1024).toFixed(1)} KiB`
+							: `${(wireBytes / 1024).toFixed(1)} KiB`;
+						console.info(`[Godot WebGPU] Preloaded ${entries.length} project WGSL shader plan(s) from ${url} (${sizeNote}).`);
+					}
+					return entries;
+				});
 			});
 		}).catch(function () {
 			return [];
@@ -261,7 +304,7 @@ const Engine = (function () {
 		});
 	}
 
-	function exportWebGPUShaderCacheBundle(filename) {
+	function exportWebGPUShaderCacheBundle(filename, options) {
 		return preloadWebGPUShaderCacheIDB().then(function (idbEntries) {
 			const mergedMap = new Map();
 			for (let i = 0; i < lastPreloadedBundleEntries.length; i++) {
@@ -274,21 +317,33 @@ const Engine = (function () {
 			mergedMap.forEach(function (data, key) {
 				entries.push({ 'key': key, 'data': data });
 			});
-			const result = encodeWGSLCacheBundle(entries);
-			if (typeof filename === 'string' && filename.length > 0 && typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
-				const blob = new Blob([result['bytes']], { 'type': 'application/octet-stream' });
-				const url = URL.createObjectURL(blob);
-				const a = document.createElement('a');
-				a.href = url;
-				a.download = filename;
-				document.body.appendChild(a);
-				a.click();
-				document.body.removeChild(a);
-				setTimeout(function () {
-					URL.revokeObjectURL(url);
-				}, 2000);
-			}
-			return result;
+			const encoded = encodeWGSLCacheBundle(entries);
+			const shouldCompress = !options || options['compress'] !== false;
+			const compressPromise = shouldCompress
+				? compressWGSLCacheBytes(encoded['bytes'])
+				: Promise.resolve({ 'bytes': encoded['bytes'], 'compressed': false });
+			return compressPromise.then(function (packed) {
+				const result = {
+					'count': encoded['count'],
+					'bytes': packed['bytes'],
+					'rawBytes': encoded['bytes'].byteLength,
+					'compressed': packed['compressed'],
+				};
+				if (typeof filename === 'string' && filename.length > 0 && typeof document !== 'undefined' && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+					const blob = new Blob([result['bytes']], { 'type': 'application/octet-stream' });
+					const url = URL.createObjectURL(blob);
+					const a = document.createElement('a');
+					a.href = url;
+					a.download = filename;
+					document.body.appendChild(a);
+					a.click();
+					document.body.removeChild(a);
+					setTimeout(function () {
+						URL.revokeObjectURL(url);
+					}, 2000);
+				}
+				return result;
+			});
 		});
 	}
 
