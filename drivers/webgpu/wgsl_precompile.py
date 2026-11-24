@@ -97,15 +97,19 @@ def builtin_jobs():
     mobile = {"color": (), "lightmaps": ("USE_LIGHTMAP",), "shadow": ("MODE_RENDER_DEPTH", "SHADOW_PASS"),
               "shadow_dp": ("MODE_RENDER_DEPTH", "MODE_DUAL_PARABOLOID", "SHADOW_PASS"),
               "depth_material": ("MODE_RENDER_DEPTH", "MODE_RENDER_MATERIAL")}
-    clustered = {"color": (), "lightmaps": ("USE_LIGHTMAP",), "separate_specular": ("MODE_SEPARATE_SPECULAR",),
-                 "velocity": ("MOTION_VECTORS",), "depth": ("MODE_RENDER_DEPTH",),
-                 "depth_dp": ("MODE_RENDER_DEPTH", "MODE_DUAL_PARABOLOID"),
-                 "depth_normal": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS"),
-                 "depth_voxel_gi": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS", "MODE_RENDER_VOXEL_GI")}
+    clustered_color = {"color": (), "lightmaps": ("USE_LIGHTMAP",), "separate_specular": ("MODE_SEPARATE_SPECULAR",),
+                       "velocity": ("MOTION_VECTORS",)}
+    clustered_depth = {"depth": ("MODE_RENDER_DEPTH",),
+                       "depth_dp": ("MODE_RENDER_DEPTH", "MODE_DUAL_PARABOLOID"),
+                       "depth_normal": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS"),
+                       "depth_voxel_gi": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS", "MODE_RENDER_VOXEL_GI")}
+    clustered_raw_depth = [key(5, 1), key(6, 1), key(24, 1)]
     with_uber = lambda variants: {**variants, **{f"uber_{name}": ("UBERSHADER", *flags) for name, flags in variants.items()}}
     add("forward_mobile/scene_forward_mobile", with_uber(mobile), scene)
-    add("forward_clustered/scene_forward_clustered", with_uber(clustered),
+    add("forward_clustered/scene_forward_clustered", with_uber(clustered_depth),
         ("SDFGI_OCT_SIZE 5", *scene), options={"subgroup_lowering": "clustered_scene"})
+    add("forward_clustered/scene_forward_clustered", {f"{k}_raw_depth": v for k, v in with_uber(clustered_color).items()},
+        ("SDFGI_OCT_SIZE 5", *scene), options={"subgroup_lowering": "clustered_scene", "raw_depth": clustered_raw_depth})
     add("canvas", {"quad": (), "ninepatch": ("USE_NINEPATCH",), "primitive": ("USE_PRIMITIVE",),
                    "primitive_points": ("USE_PRIMITIVE", "USE_POINT_SIZE"), "attributes": ("USE_ATTRIBUTES",),
                    "attributes_points": ("USE_ATTRIBUTES", "USE_POINT_SIZE")},
@@ -147,6 +151,12 @@ def builtin_jobs():
     })
     add("effects/ssil_blur", {"non_smart": ("MODE_NON_SMART",), "smart": ("MODE_SMART",), "wide": ("MODE_WIDE",)})
     add("effects/ssil_interleave", {"non_smart": ("MODE_NON_SMART",), "smart": ("MODE_SMART",), "half": ("MODE_HALF",)})
+    add("effects/ssao", {"normal": (), "base": ("SSAO_BASE",), "adaptive": ("ADAPTIVE",)})
+    add("effects/ssao_importance_map", {
+        "generate": ("GENERATE_MAP",), "process_a": ("PROCESS_MAPA",), "process_b": ("PROCESS_MAPB",),
+    })
+    add("effects/ssao_blur", {"non_smart": ("MODE_NON_SMART",), "smart": ("MODE_SMART",), "wide": ("MODE_WIDE",)})
+    add("effects/ssao_interleave", {"non_smart": ("MODE_NON_SMART",), "smart": ("MODE_SMART",), "half": ("MODE_HALF",)})
 
     # The downsample and Hi-Z passes select a GLSL variant for each combination of odd input dimensions.
     odd_sizes = {"default": (), "odd_width": ("MODE_ODD_WIDTH",), "odd_height": ("MODE_ODD_HEIGHT",),

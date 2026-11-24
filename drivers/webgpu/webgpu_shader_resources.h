@@ -10,19 +10,6 @@
 
 namespace godot::webgpu {
 
-struct BindingSpecialization {
-	enum Kind : uint8_t { RAW_DEPTH, UNFILTERABLE_FLOAT, STORAGE_FORMAT, ATOMIC_IMAGE };
-	BindingKey key;
-	Kind kind;
-	uint32_t format = 0;
-	bool operator<(const BindingSpecialization &p_other) const {
-		return std::tie(key, kind, format) < std::tie(p_other.key, p_other.kind, p_other.format);
-	}
-	bool operator==(const BindingSpecialization &p_other) const {
-		return std::tie(key, kind, format) == std::tie(p_other.key, p_other.kind, p_other.format);
-	}
-};
-
 struct ShaderResource {
 	Ref<RenderingShaderContainerWebGPU> source;
 	Rdc::ShaderReflection reflection;

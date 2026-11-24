@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <tuple>
 
 class RenderingShaderContainerWebGPU;
 
@@ -168,6 +169,19 @@ struct VertexBinding {
 
 struct VertexFormatResource {
 	std::vector<VertexBinding> bindings;
+};
+
+struct BindingSpecialization {
+	enum Kind : uint8_t { RAW_DEPTH, UNFILTERABLE_FLOAT, STORAGE_FORMAT, ATOMIC_IMAGE };
+	BindingKey key;
+	Kind kind;
+	uint32_t format = 0;
+	bool operator<(const BindingSpecialization &p_other) const {
+		return std::tie(key, kind, format) < std::tie(p_other.key, p_other.kind, p_other.format);
+	}
+	bool operator==(const BindingSpecialization &p_other) const {
+		return std::tie(key, kind, format) == std::tie(p_other.key, p_other.kind, p_other.format);
+	}
 };
 
 } // namespace godot::webgpu
@@ -363,6 +377,10 @@ protected:
 	uint32_t async_kicks_this_frame = 0;
 	std::mutex prewarm_mutex;
 	std::deque<std::weak_ptr<godot::webgpu::PipelineResource>> prewarm_queue;
+	mutable std::mutex clustered_spec_mutex;
+	std::vector<godot::webgpu::BindingSpecialization> clustered_scene_specialization;
+	std::vector<godot::webgpu::BindingSpecialization> effective_specialization(const godot::webgpu::ShaderResource &p_shader) const;
+	void record_clustered_scene_specialization(const godot::webgpu::ShaderResource &p_shader, const std::vector<godot::webgpu::BindingSpecialization> &p_spec);
 	void enqueue_pipeline_prewarm(const std::shared_ptr<godot::webgpu::PipelineResource> &p_pipeline);
 	void drain_async_prewarm();
 	std::shared_ptr<godot::webgpu::ShaderVariant> realize_shader(const std::shared_ptr<godot::webgpu::ShaderResource> &p_shader, VectorView<PipelineSpecializationConstant> p_constants, const godot::webgpu::CompileOptions &p_options);
