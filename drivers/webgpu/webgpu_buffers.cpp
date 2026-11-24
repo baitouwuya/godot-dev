@@ -119,6 +119,7 @@ RDD::BufferID RenderingDeviceDriverWebGPU::create_buffer(uint64_t p_size, BitFie
 	desc.mappedAtCreation = !p_initial_data.is_empty();
 	buf->buffer.reset(wgpuDeviceCreateBuffer(state->device.get(), &desc));
 	ERR_FAIL_COND_V(!buf->buffer, {});
+	buf->memory_account = MemoryAccount(state, buf->allocation_size, false);
 	if (webgpu_perf_stats.in_raf && webgpu_perf_is_enabled()) {
 		webgpu_perf_stats.frame.work.buffer_creates++;
 	}

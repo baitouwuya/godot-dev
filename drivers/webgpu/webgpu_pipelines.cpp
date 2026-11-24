@@ -22,6 +22,17 @@ auto measure_pipeline_create(Create p_create, uint64_t &r_calls, double &r_ms) {
 	return p_create();
 }
 
+void apply_binding_specialization(CompileOptions &r_options, const std::vector<BindingSpecialization> &p_spec) {
+	for (const auto &[key, kind, format] : p_spec) {
+		switch (kind) {
+			case BindingSpecialization::RAW_DEPTH: r_options.raw_depth.push_back(key); break;
+			case BindingSpecialization::UNFILTERABLE_FLOAT: r_options.unfilterable_float.push_back(key); break;
+			case BindingSpecialization::STORAGE_FORMAT: r_options.storage_formats[key] = format; break;
+			case BindingSpecialization::ATOMIC_IMAGE: r_options.atomic_images[key] = format; break;
+		}
+	}
+}
+
 // Forward+ packs its runtime features into u32 IDs 0 and 1. ID 2 stays
 // baked because its dead branches can reference Vulkan point builtins.
 std::optional<CompileOptions> scene_override_options(const PipelineResource &p_pipeline,
@@ -221,13 +232,20 @@ void RenderingDeviceDriverWebGPU::vertex_format_free(VertexFormatID p_format) {
 }
 
 RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_constants) {
-	// Store only a CPU recipe; the device object is realized at the first dispatch.
+	// Store only a CPU recipe; the device object is realized asynchronously in prewarm or at first dispatch.
 	auto pipeline = std::make_shared<PipelineResource>();
 	pipeline->source = resource<ShaderResource>(p_shader);
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		pipeline->constants.push_back(p_constants[i]);
 	}
-	schedule_shader_prepare(p_shader, p_constants);
+	const auto known_spec = pipeline->source->get_last_specialization();
+	if (!known_spec.empty()) {
+		CompileOptions opts = pipeline->source->options;
+		apply_binding_specialization(opts, known_spec);
+		schedule_shader_prepare_with_options(p_shader, p_constants, opts);
+	} else {
+		schedule_shader_prepare(p_shader, p_constants);
+	}
 	pipeline->create = [this](PipelineResource &r_variant, const ShaderVariant &p_shader) {
 		WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
 		desc.label = wg_string(r_variant.label);
@@ -238,6 +256,65 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 		r_variant.compute.reset(measure_pipeline_create([&]() { return wgpuDeviceCreateComputePipeline(state->device.get(), &desc); }, work.compute_pso_calls, work.compute_pso_ms));
 		return bool(r_variant.compute);
 	};
+	struct AsyncComputeTicket {
+		DeviceLease state;
+		std::weak_ptr<PipelineResource> recipe;
+		std::shared_ptr<PipelineResource> gpu;
+		CompileKey key;
+		std::vector<BindingSpecialization> spec;
+	};
+	pipeline->create_async = [this](const std::shared_ptr<PipelineResource> &p_recipe,
+									 const std::shared_ptr<PipelineResource> &p_gpu,
+									 const std::shared_ptr<ShaderVariant> &p_shader,
+									 const std::vector<BindingSpecialization> &p_spec) {
+		WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+		desc.label = wg_string(p_gpu->label);
+		desc.layout = p_shader->layout.get();
+		desc.compute.module = p_shader->modules[static_cast<size_t>(Stage::COMPUTE)].get();
+		desc.compute.entryPoint = wg_string(p_shader->stage(Stage::COMPUTE).entry_point);
+		auto on_done = [](WGPUCreatePipelineAsyncStatus p_status, WGPUComputePipeline p_pipeline, WGPUStringView, void *p_userdata1, void *) {
+			std::unique_ptr<AsyncComputeTicket> t(static_cast<AsyncComputeTicket *>(p_userdata1));
+			t->state->assert_owner();
+			if (webgpu_perf_is_enabled()) {
+				webgpu_perf_stats.window.sum.async_pso_done++;
+			}
+			if (p_status == WGPUCreatePipelineAsyncStatus_Success && p_pipeline) {
+				t->gpu->compute.reset(p_pipeline);
+				if (auto recipe = t->recipe.lock()) {
+					auto it = recipe->variants.try_emplace(t->key, t->gpu).first;
+					if (t->spec.empty()) {
+						if (!recipe->default_variant) {
+							recipe->default_variant = it->second;
+						}
+					} else {
+						recipe->specialized_variants.try_emplace(t->spec, it->second);
+					}
+					if (recipe->async_spec == t->spec) {
+						recipe->async_state = PipelineAsyncState::READY;
+					}
+				}
+			} else {
+				if (p_pipeline) {
+					wgpuComputePipelineRelease(p_pipeline);
+				}
+				if (auto recipe = t->recipe.lock()) {
+					if (recipe->async_spec == t->spec) {
+						recipe->async_state = PipelineAsyncState::FAILED;
+					}
+				}
+			}
+		};
+		WGPUCreateComputePipelineAsyncCallbackInfo cb = WGPU_CREATE_COMPUTE_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+		cb.mode = WGPUCallbackMode_AllowSpontaneous;
+		cb.callback = on_done;
+		cb.userdata1 = new AsyncComputeTicket{ state, p_recipe, p_gpu, p_shader->prepared->key, p_spec };
+		wgpuDeviceCreateComputePipelineAsync(state->device.get(), &desc, cb);
+		if (webgpu_perf_stats.in_raf && webgpu_perf_is_enabled()) {
+			webgpu_perf_stats.frame.work.async_pso_kicks++;
+		}
+		return true;
+	};
+	enqueue_pipeline_prewarm(pipeline);
 	return resource_id<PipelineID>(std::move(pipeline));
 }
 
@@ -299,7 +376,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 		}
 		desc.depthStencil = &depth;
 	}
-	std::vector<WGPUColorTargetState> targets(pipeline->synthetic_attachment ? 1 : p_colors.size());
+	std::vector<WGPUColorTargetState> targets(pipeline->synthetic_attachment ? 1 : subpass.color_references.size());
 	std::vector<WGPUBlendState> blends(targets.size());
 	bool use_constant_alpha = false, use_constant_color = false;
 	for (size_t i = 0; i < targets.size(); ++i) {
@@ -310,12 +387,13 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 			target.writeMask = WGPUColorWriteMask_None;
 			continue;
 		}
-		if (p_colors[i] == ATTACHMENT_UNUSED) {
+		const uint32_t color_index = subpass.color_references[i].attachment;
+		if (color_index == AttachmentReference::UNUSED) {
 			target.writeMask = WGPUColorWriteMask_None;
 			continue;
 		}
-		const auto info = texture_format(*state, pass.attachments[p_colors[i]].format, false);
-		ERR_FAIL_COND_V(!info.valid() || !info.renderable, {});
+		const auto info = texture_format(*state, pass.attachments[color_index].format, false);
+		ERR_FAIL_COND_V(!info.valid() || !info.renderable || info.depth || info.stencil, {});
 		target.format = info.format;
 		const auto &blend = p_blend.attachments[i];
 		target.writeMask = (blend.write_r ? WGPUColorWriteMask_Red : 0) | (blend.write_g ? WGPUColorWriteMask_Green : 0) |
@@ -336,8 +414,15 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		pipeline->constants.push_back(p_constants[i]);
 	}
-	if (auto candidate = scene_override_options(*pipeline, pipeline->source->options)) {
+	const auto known_spec = pipeline->source->get_last_specialization();
+	CompileOptions schedule_opts = pipeline->source->options;
+	if (!known_spec.empty()) {
+		apply_binding_specialization(schedule_opts, known_spec);
+	}
+	if (auto candidate = scene_override_options(*pipeline, schedule_opts)) {
 		schedule_shader_prepare_options(p_shader, *candidate);
+	} else if (!known_spec.empty()) {
+		schedule_shader_prepare_with_options(p_shader, p_constants, schedule_opts);
 	} else {
 		schedule_shader_prepare(p_shader, p_constants);
 	}
@@ -362,36 +447,75 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 	}
 	const bool has_depth = desc.depthStencil != nullptr;
 	desc.depthStencil = nullptr;
-	pipeline->create = [this, desc, depth, has_depth, vertex_format, vertex_layouts = std::move(vertex_layouts), targets = std::move(targets),
-						   has_blend = std::move(has_blend), blends = std::move(blends)](PipelineResource &r_variant, const ShaderVariant &p_shader) {
-		ERR_FAIL_COND_V(vertex_layouts.size() + p_shader.groups.size() > state->limits.maxBindGroupsPlusVertexBuffers, false);
-		WGPURenderPipelineDescriptor info = desc;
-		info.label = wg_string(r_variant.label);
-		info.depthStencil = has_depth ? &depth : nullptr;
-		info.layout = p_shader.layout.get();
-		info.vertex.module = p_shader.modules[static_cast<size_t>(Stage::VERTEX)].get();
+	struct AsyncRenderTicket {
+		DeviceLease state;
+		std::weak_ptr<PipelineResource> recipe;
+		std::shared_ptr<PipelineResource> gpu;
+		CompileKey key;
+		std::vector<BindingSpecialization> spec;
+		uint32_t remaining = 0;
+		bool failed = false;
+	};
+	struct AsyncRenderSlot {
+		std::shared_ptr<AsyncRenderTicket> ticket;
+		uint32_t slot = 0;
+	};
+	struct RenderRecipeData {
+		WGPURenderPipelineDescriptor desc;
+		WGPUDepthStencilState depth;
+		bool has_depth = false;
+		std::shared_ptr<VertexFormatResource> vertex_format;
+		std::vector<WGPUVertexBufferLayout> vertex_layouts;
+		std::vector<WGPUColorTargetState> targets;
+		std::vector<bool> has_blend;
+		std::vector<WGPUBlendState> blends;
+	};
+	auto recipe_data = std::make_shared<RenderRecipeData>(RenderRecipeData{
+			desc, depth, has_depth, vertex_format, std::move(vertex_layouts), std::move(targets), std::move(has_blend), std::move(blends) });
+
+	auto build_render_desc = [](const RenderRecipeData &p_data, PipelineResource &r_variant, const ShaderVariant &p_shader,
+									 WGPURenderPipelineDescriptor &r_info, WGPUFragmentState &r_fragment,
+									 std::vector<WGPUColorTargetState> &r_color_targets,
+									 std::array<WGPUConstantEntry, 2> &r_vertex_constants,
+									 std::array<WGPUConstantEntry, 2> &r_fragment_constants) -> bool {
+		r_info = p_data.desc;
+		r_info.label = wg_string(r_variant.label);
+		r_info.depthStencil = p_data.has_depth ? &p_data.depth : nullptr;
+		r_info.layout = p_shader.layout.get();
+		r_info.vertex.module = p_shader.modules[static_cast<size_t>(Stage::VERTEX)].get();
 		const StageOutput &vertex = p_shader.stage(Stage::VERTEX);
-		info.vertex.entryPoint = wg_string(vertex.entry_point);
-		std::array<WGPUConstantEntry, 2> vertex_constants{};
-		set_scene_overrides(info.vertex, vertex, r_variant.constants, vertex_constants);
-		info.vertex.bufferCount = vertex_layouts.size();
-		info.vertex.buffers = vertex_layouts.data(); // Attribute arrays are owned by vertex_format.
-		auto color_targets = targets;
-		for (size_t i = 0; i < color_targets.size(); ++i) {
-			color_targets[i].blend = has_blend[i] ? &blends[i] : nullptr;
+		r_info.vertex.entryPoint = wg_string(vertex.entry_point);
+		set_scene_overrides(r_info.vertex, vertex, r_variant.constants, r_vertex_constants);
+		r_info.vertex.bufferCount = p_data.vertex_layouts.size();
+		r_info.vertex.buffers = p_data.vertex_layouts.data(); // Attribute arrays are owned by vertex_format.
+		r_color_targets = p_data.targets;
+		for (size_t i = 0; i < r_color_targets.size(); ++i) {
+			r_color_targets[i].blend = p_data.has_blend[i] ? &p_data.blends[i] : nullptr;
 		}
-		WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-		std::array<WGPUConstantEntry, 2> fragment_constants{};
+		r_fragment = WGPU_FRAGMENT_STATE_INIT;
 		if (p_shader.modules[static_cast<size_t>(Stage::FRAGMENT)]) {
-			fragment.module = p_shader.modules[static_cast<size_t>(Stage::FRAGMENT)].get();
+			r_fragment.module = p_shader.modules[static_cast<size_t>(Stage::FRAGMENT)].get();
 			const StageOutput &fragment_stage = p_shader.stage(Stage::FRAGMENT);
-			fragment.entryPoint = wg_string(fragment_stage.entry_point);
-			set_scene_overrides(fragment, fragment_stage, r_variant.constants, fragment_constants);
-			fragment.targetCount = color_targets.size();
-			fragment.targets = color_targets.data();
-			info.fragment = &fragment;
+			r_fragment.entryPoint = wg_string(fragment_stage.entry_point);
+			set_scene_overrides(r_fragment, fragment_stage, r_variant.constants, r_fragment_constants);
+			r_fragment.targetCount = r_color_targets.size();
+			r_fragment.targets = r_color_targets.data();
+			r_info.fragment = &r_fragment;
 		} else {
-			ERR_FAIL_COND_V(!color_targets.empty(), false);
+			ERR_FAIL_COND_V(!r_color_targets.empty(), false);
+		}
+		return true;
+	};
+
+	pipeline->create = [this, recipe_data, build_render_desc](PipelineResource &r_variant, const ShaderVariant &p_shader) {
+		ERR_FAIL_COND_V(recipe_data->vertex_layouts.size() + p_shader.groups.size() > state->limits.maxBindGroupsPlusVertexBuffers, false);
+		WGPURenderPipelineDescriptor info{};
+		WGPUFragmentState fragment{};
+		std::vector<WGPUColorTargetState> color_targets;
+		std::array<WGPUConstantEntry, 2> vertex_constants{};
+		std::array<WGPUConstantEntry, 2> fragment_constants{};
+		if (!build_render_desc(*recipe_data, r_variant, p_shader, info, fragment, color_targets, vertex_constants, fragment_constants)) {
+			return false;
 		}
 		constexpr WGPUIndexFormat index_formats[] = { WGPUIndexFormat_Undefined, WGPUIndexFormat_Uint16, WGPUIndexFormat_Uint32 };
 		const uint32_t variant_count = r_variant.is_strip ? std::size(index_formats) : 1;
@@ -403,6 +527,79 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 		}
 		return true;
 	};
+
+	pipeline->create_async = [this, recipe_data, build_render_desc](const std::shared_ptr<PipelineResource> &p_recipe,
+									 const std::shared_ptr<PipelineResource> &p_gpu, const std::shared_ptr<ShaderVariant> &p_shader,
+									 const std::vector<BindingSpecialization> &p_spec) {
+		ERR_FAIL_COND_V(recipe_data->vertex_layouts.size() + p_shader->groups.size() > state->limits.maxBindGroupsPlusVertexBuffers, false);
+		WGPURenderPipelineDescriptor info{};
+		WGPUFragmentState fragment{};
+		std::vector<WGPUColorTargetState> color_targets;
+		std::array<WGPUConstantEntry, 2> vertex_constants{};
+		std::array<WGPUConstantEntry, 2> fragment_constants{};
+		if (!build_render_desc(*recipe_data, *p_gpu, *p_shader, info, fragment, color_targets, vertex_constants, fragment_constants)) {
+			return false;
+		}
+		constexpr WGPUIndexFormat index_formats[] = { WGPUIndexFormat_Undefined, WGPUIndexFormat_Uint16, WGPUIndexFormat_Uint32 };
+		const uint32_t variant_count = p_gpu->is_strip ? std::size(index_formats) : 1;
+		auto ticket = std::make_shared<AsyncRenderTicket>(AsyncRenderTicket{
+				state,
+				p_recipe,
+				p_gpu,
+				p_shader->prepared->key,
+				p_spec,
+				variant_count,
+				false,
+		});
+		auto on_done = [](WGPUCreatePipelineAsyncStatus p_status, WGPURenderPipeline p_pipeline, WGPUStringView, void *p_userdata1, void *) {
+			std::unique_ptr<AsyncRenderSlot> slot(static_cast<AsyncRenderSlot *>(p_userdata1));
+			auto &t = *slot->ticket;
+			t.state->assert_owner();
+			if (p_status == WGPUCreatePipelineAsyncStatus_Success && p_pipeline) {
+				t.gpu->raster[slot->slot].reset(p_pipeline);
+			} else {
+				if (p_pipeline) {
+					wgpuRenderPipelineRelease(p_pipeline);
+				}
+				t.failed = true;
+			}
+			if (--t.remaining == 0) {
+				if (webgpu_perf_is_enabled()) {
+					webgpu_perf_stats.window.sum.async_pso_done++;
+				}
+				if (auto recipe = t.recipe.lock()) {
+					if (!t.failed) {
+						auto it = recipe->variants.try_emplace(t.key, t.gpu).first;
+						if (t.spec.empty()) {
+							if (!recipe->default_variant) {
+								recipe->default_variant = it->second;
+							}
+						} else {
+							recipe->specialized_variants.try_emplace(t.spec, it->second);
+						}
+						if (recipe->async_spec == t.spec) {
+							recipe->async_state = PipelineAsyncState::READY;
+						}
+					} else if (recipe->async_spec == t.spec) {
+						recipe->async_state = PipelineAsyncState::FAILED;
+					}
+				}
+			}
+		};
+		for (uint32_t i = 0; i < variant_count; ++i) {
+			info.primitive.stripIndexFormat = index_formats[i];
+			WGPUCreateRenderPipelineAsyncCallbackInfo cb = WGPU_CREATE_RENDER_PIPELINE_ASYNC_CALLBACK_INFO_INIT;
+			cb.mode = WGPUCallbackMode_AllowSpontaneous;
+			cb.callback = on_done;
+			cb.userdata1 = new AsyncRenderSlot{ ticket, i };
+			wgpuDeviceCreateRenderPipelineAsync(state->device.get(), &info, cb);
+		}
+		if (webgpu_perf_stats.in_raf && webgpu_perf_is_enabled()) {
+			webgpu_perf_stats.frame.work.async_pso_kicks++;
+		}
+		return true;
+	};
+	enqueue_pipeline_prewarm(pipeline);
 	return resource_id<PipelineID>(std::move(pipeline));
 }
 
@@ -428,15 +625,9 @@ std::shared_ptr<PipelineResource> RenderingDeviceDriverWebGPU::materialize_pipel
 	}
 	std::optional<CompileOptions> overrides;
 	if (!specialization.empty()) {
+		r_pipeline.source->set_last_specialization(specialization);
 		overrides.emplace(r_pipeline.source->options);
-		for (const auto &[key, kind, format] : specialization) {
-			switch (kind) {
-				case BindingSpecialization::RAW_DEPTH: overrides->raw_depth.push_back(key); break;
-				case BindingSpecialization::UNFILTERABLE_FLOAT: overrides->unfilterable_float.push_back(key); break;
-				case BindingSpecialization::STORAGE_FORMAT: overrides->storage_formats[key] = format; break;
-				case BindingSpecialization::ATOMIC_IMAGE: overrides->atomic_images[key] = format; break;
-			}
-		}
+		apply_binding_specialization(*overrides, specialization);
 	}
 	const CompileOptions &options = overrides ? *overrides : r_pipeline.source->options;
 	std::shared_ptr<ShaderVariant> variant;
@@ -481,4 +672,231 @@ std::shared_ptr<PipelineResource> RenderingDeviceDriverWebGPU::materialize_pipel
 void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 	state->assert_owner();
 	free_id<PipelineResource>(p_pipeline);
+}
+
+void RenderingDeviceDriverWebGPU::enqueue_pipeline_prewarm(const std::shared_ptr<PipelineResource> &p_pipeline) {
+	std::lock_guard<std::mutex> lock(prewarm_mutex);
+	prewarm_queue.push_back(p_pipeline);
+}
+
+void RenderingDeviceDriverWebGPU::drain_async_prewarm() {
+	state->assert_owner();
+	const SubmitSerial cur_serial = state->submitted();
+	if (async_kick_serial != cur_serial) {
+		async_kick_serial = cur_serial;
+		async_kicks_this_frame = 0;
+	}
+	constexpr uint32_t MAX_PREWARM_KICKS_PER_FRAME = 2;
+	uint32_t prewarm_kicks = 0;
+	std::vector<std::weak_ptr<PipelineResource>> deferred;
+	constexpr uint32_t MAX_INSPECT_PER_FRAME = 16;
+	for (uint32_t inspected = 0; inspected < MAX_INSPECT_PER_FRAME && prewarm_kicks < MAX_PREWARM_KICKS_PER_FRAME; ++inspected) {
+		std::weak_ptr<PipelineResource> weak;
+		{
+			std::lock_guard<std::mutex> lock(prewarm_mutex);
+			if (prewarm_queue.empty()) {
+				break;
+			}
+			weak = std::move(prewarm_queue.front());
+			prewarm_queue.pop_front();
+		}
+		auto pipeline = weak.lock();
+		if (!pipeline || !pipeline->create_async) {
+			continue;
+		}
+		const auto spec = pipeline->source->get_last_specialization();
+		if (spec.empty()) {
+			bool needs_runtime_spec = pipeline->source->options.subgroup_lowering == SubgroupLowering::CLUSTERED_SCENE;
+			for (const auto &set_uniforms : pipeline->source->reflection.uniform_sets) {
+				if (needs_runtime_spec) {
+					break;
+				}
+				for (const auto &u : set_uniforms) {
+					if (u.type == UNIFORM_TYPE_IMAGE) {
+						needs_runtime_spec = true;
+						break;
+					}
+				}
+			}
+			if (needs_runtime_spec) {
+				deferred.push_back(std::move(weak));
+				continue;
+			}
+		}
+		if (spec.empty() ? bool(pipeline->default_variant) : (pipeline->specialized_variants.find(spec) != pipeline->specialized_variants.end())) {
+			continue;
+		}
+		if (pipeline->async_state == PipelineAsyncState::PENDING && pipeline->async_spec == spec) {
+			continue;
+		}
+		if (pipeline->async_state == PipelineAsyncState::FAILED && pipeline->async_spec == spec) {
+			continue;
+		}
+		CompileOptions base_options = pipeline->source->options;
+		if (!spec.empty()) {
+			apply_binding_specialization(base_options, spec);
+		}
+		const auto candidate = scene_override_options(*pipeline, base_options);
+		const VectorView<PipelineSpecializationConstant> constants(pipeline->constants.data(), pipeline->constants.size());
+		const CompileOptions target_options = candidate
+				? shader_variant_options(*pipeline->source, {}, *candidate)
+				: shader_variant_options(*pipeline->source, constants, base_options);
+		const PrepareRequest req = pipeline->source->source->acquire_prepare(target_options, false);
+		if (!req.cached && !pipeline->source->source->ensure_embedded_plan(target_options)) {
+			// Only prewarm pipelines whose CPU ShaderPlan is already ready (or in-flight on WorkerThreadPool);
+			// never trigger speculative Tint compiles from background prewarm.
+			if (req.state) {
+				deferred.push_back(std::move(weak));
+			}
+			continue;
+		}
+		std::shared_ptr<ShaderVariant> variant;
+		if (candidate) {
+			variant = realize_shader(pipeline->source, {}, *candidate);
+		}
+		if (!variant) {
+			variant = realize_shader(pipeline->source, constants, base_options);
+		}
+		if (!variant) {
+			continue;
+		}
+		const auto &key = variant->prepared->key;
+		if (auto it = pipeline->variants.find(key); it != pipeline->variants.end()) {
+			if (spec.empty()) {
+				pipeline->default_variant = it->second;
+			} else {
+				pipeline->specialized_variants.try_emplace(spec, it->second);
+			}
+			pipeline->async_spec = spec;
+			pipeline->async_state = PipelineAsyncState::READY;
+			continue;
+		}
+		auto gpu = std::make_shared<PipelineResource>();
+		gpu->shader = variant;
+		gpu->vertex_bindings = pipeline->vertex_bindings;
+		gpu->is_strip = pipeline->is_strip;
+		gpu->label = pipeline->label;
+		if (std::any_of(variant->prepared->plan.stages.begin(), variant->prepared->plan.stages.end(),
+					[](const auto &p_stage) { return !p_stage.override_ids.empty(); })) {
+			gpu->constants = pipeline->constants;
+		}
+		pipeline->async_spec = spec;
+		pipeline->async_state = PipelineAsyncState::PENDING;
+		async_kicks_this_frame++;
+		prewarm_kicks++;
+		if (!pipeline->create_async(pipeline, gpu, variant, spec)) {
+			pipeline->async_state = PipelineAsyncState::FAILED;
+		}
+	}
+	if (!deferred.empty()) {
+		std::lock_guard<std::mutex> lock(prewarm_mutex);
+		for (auto &w : deferred) {
+			prewarm_queue.push_back(std::move(w));
+		}
+	}
+}
+
+bool RenderingDeviceDriverWebGPU::pipeline_is_ready(PipelineID p_pipeline) {
+	state->assert_owner();
+	auto pipeline = resource<PipelineResource>(p_pipeline);
+	if (!pipeline) {
+		return false;
+	}
+	const auto spec = pipeline->source->get_last_specialization();
+	const bool ready = spec.empty()
+			? bool(pipeline->default_variant)
+			: (pipeline->specialized_variants.find(spec) != pipeline->specialized_variants.end());
+	if (ready || (pipeline->async_state == PipelineAsyncState::FAILED && pipeline->async_spec == spec)) {
+		return true;
+	}
+	if (pipeline->async_state == PipelineAsyncState::PENDING && pipeline->async_spec == spec) {
+		return false;
+	}
+	if (!pipeline->create_async) {
+		return true;
+	}
+	CompileOptions base_options = pipeline->source->options;
+	if (!spec.empty()) {
+		apply_binding_specialization(base_options, spec);
+	}
+	const auto candidate = scene_override_options(*pipeline, base_options);
+	const VectorView<PipelineSpecializationConstant> constants(pipeline->constants.data(), pipeline->constants.size());
+	const CompileOptions target_options = candidate
+			? shader_variant_options(*pipeline->source, {}, *candidate)
+			: shader_variant_options(*pipeline->source, constants, base_options);
+	const PrepareRequest req = pipeline->source->source->acquire_prepare(target_options, false);
+	if (!req.cached) {
+		if (req.state) {
+			return false; // Background WorkerThreadPool Tint prepare is still running; keep rendering with ubershader.
+		}
+		if (!pipeline->source->source->ensure_embedded_plan(target_options)) {
+#ifdef THREADS_ENABLED
+			if (candidate) {
+				schedule_shader_prepare_resource(pipeline->source, {}, *candidate);
+			} else {
+				schedule_shader_prepare_resource(pipeline->source, constants, base_options);
+			}
+			return false;
+#else
+			const SubmitSerial cur_serial = state->submitted();
+			if (async_kick_serial != cur_serial) {
+				async_kick_serial = cur_serial;
+				async_kicks_this_frame = 0;
+			}
+			if (async_kicks_this_frame > 0) {
+				return false;
+			}
+#endif
+		}
+	}
+	const SubmitSerial cur_serial = state->submitted();
+	if (async_kick_serial != cur_serial) {
+		async_kick_serial = cur_serial;
+		async_kicks_this_frame = 0;
+	}
+	constexpr uint32_t MAX_ASYNC_KICKS_PER_FRAME = 6;
+	if (async_kicks_this_frame >= MAX_ASYNC_KICKS_PER_FRAME) {
+		return false;
+	}
+	std::shared_ptr<ShaderVariant> variant;
+	if (candidate) {
+		variant = realize_shader(pipeline->source, {}, *candidate);
+	}
+	if (!variant) {
+		variant = realize_shader(pipeline->source, constants, base_options);
+	}
+	godot::webgpu_shader_plan_cache::flush_pending_writes();
+	if (!variant) {
+		pipeline->async_spec = spec;
+		pipeline->async_state = PipelineAsyncState::FAILED;
+		return true;
+	}
+	const auto &key = variant->prepared->key;
+	if (auto it = pipeline->variants.find(key); it != pipeline->variants.end()) {
+		if (spec.empty()) {
+			pipeline->default_variant = it->second;
+		} else {
+			pipeline->specialized_variants.try_emplace(spec, it->second);
+		}
+		pipeline->async_spec = spec;
+		pipeline->async_state = PipelineAsyncState::READY;
+		return true;
+	}
+	auto gpu = std::make_shared<PipelineResource>();
+	gpu->shader = variant;
+	gpu->vertex_bindings = pipeline->vertex_bindings;
+	gpu->is_strip = pipeline->is_strip;
+	gpu->label = pipeline->label;
+	if (std::any_of(variant->prepared->plan.stages.begin(), variant->prepared->plan.stages.end(),
+				[](const auto &p_stage) { return !p_stage.override_ids.empty(); })) {
+		gpu->constants = pipeline->constants;
+	}
+	pipeline->async_spec = spec;
+	pipeline->async_state = PipelineAsyncState::PENDING;
+	async_kicks_this_frame++;
+	if (!pipeline->create_async(pipeline, gpu, variant, spec)) {
+		pipeline->async_state = PipelineAsyncState::FAILED;
+		return true;
+	}
+	return false;
 }

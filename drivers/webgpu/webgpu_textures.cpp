@@ -14,14 +14,15 @@ extern "C" WGPUTextureView godot_webgpu_texture_create_view(
 		uint32_t p_base_array_layer,
 		uint32_t p_array_layer_count,
 		uint32_t p_aspect,
-		uint32_t p_usage);
+		uint32_t p_usage,
+		uint32_t p_swizzle_mode);
 #endif
 
 using namespace godot::webgpu;
 
 namespace godot::webgpu {
 
-TextureViewHandle create_texture_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc) {
+TextureViewHandle create_texture_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc, bool p_force_alpha_one) {
 	DEV_ASSERT(p_texture && !p_desc.nextInChain);
 #ifdef WEB_ENABLED
 	return TextureViewHandle(godot_webgpu_texture_create_view(
@@ -33,8 +34,10 @@ TextureViewHandle create_texture_view(WGPUTexture p_texture, const WGPUTextureVi
 			p_desc.baseArrayLayer,
 			p_desc.arrayLayerCount,
 			static_cast<uint32_t>(p_desc.aspect),
-			static_cast<uint32_t>(p_desc.usage)));
+			static_cast<uint32_t>(p_desc.usage),
+			p_force_alpha_one ? 1u : 0u));
 #else
+	(void)p_force_alpha_one;
 	return TextureViewHandle(wgpuTextureCreateView(p_texture, &p_desc));
 #endif
 }
@@ -102,6 +105,7 @@ bool create_atomic_backing(DeviceState &p_state, TextureBacking &r_backing) {
 	desc.mappedAtCreation = true;
 	r_backing.atomic_buffer.reset(wgpuDeviceCreateBuffer(p_state.device.get(), &desc));
 	ERR_FAIL_COND_V(!r_backing.atomic_buffer, false);
+	r_backing.memory_account = MemoryAccount(p_state.shared_from_this(), desc.size, true);
 	const uint32_t extent[] = { format.width, format.height, slices, 0 };
 	void *mapped = wgpuBufferGetMappedRange(r_backing.atomic_buffer.get(), 0, desc.size);
 	ERR_FAIL_NULL_V(mapped, false);
@@ -139,7 +143,7 @@ Error TextureResource::initialize_views() {
 			sample.format = WGPUTextureFormat_Undefined; // Uses the aspect-specific format for depth/stencil.
 			sample.aspect = format.depth ? WGPUTextureAspect_DepthOnly : WGPUTextureAspect_StencilOnly;
 		}
-		TextureViewHandle view = create_texture_view(backing->texture.get(), sample);
+		TextureViewHandle view = create_texture_view(backing->texture.get(), sample, format.force_alpha_one);
 		ERR_FAIL_COND_V(!view, ERR_CANT_CREATE);
 		(format.depth ? depth_sampling : sampling) = std::move(view);
 	}
@@ -227,7 +231,7 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		}
 	}
 	// Texture2DRD retroactively adds sRGB sharing via _texture_ensure_shareable_format().
-	if ((backing->usage & WGPUTextureUsage_TextureBinding) && info.encoding == TexelEncoding::COPY) {
+	if ((backing->usage & WGPUTextureUsage_TextureBinding) && (info.encoding == TexelEncoding::COPY || info.encoding == TexelEncoding::BC1_RGB_OPAQUE)) {
 		add_srgb_partner(srgb_partner(info.format));
 	}
 	TextureFormatInfo primary_format = info;
@@ -252,6 +256,20 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		ERR_FAIL_COND_V(!desc.usage, {});
 		backing->texture.reset(wgpuDeviceCreateTexture(state->device.get(), &desc));
 		ERR_FAIL_COND_V(!backing->texture, {});
+		uint64_t allocated_bytes = 0;
+		TextureFormatInfo accounting_info = info;
+		if (!accounting_info.physical_bytes && (accounting_info.depth || accounting_info.stencil)) {
+			accounting_info.physical_bytes = 4; // Depth24Plus / Depth24PlusStencil8 hardware footprint.
+		}
+		for (uint32_t mip = 0; mip < p_format.mipmaps; ++mip) {
+			const WGPUExtent3D mip_extent = {
+				MAX(1u, p_format.width >> mip),
+				MAX(1u, p_format.height >> mip),
+				backing->dimension == WGPUTextureDimension_3D ? MAX(1u, p_format.depth >> mip) : p_format.array_layers,
+			};
+			allocated_bytes += copy_layout(accounting_info, mip_extent, true, false).size() << p_format.samples;
+		}
+		backing->memory_account = MemoryAccount(state, allocated_bytes, true);
 		if (webgpu_perf_is_enabled() && webgpu_perf_stats.in_raf) {
 			webgpu_perf_stats.frame.work.texture_creates++;
 		}

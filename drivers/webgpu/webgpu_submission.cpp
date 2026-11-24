@@ -178,7 +178,8 @@ std::shared_ptr<PushPage> RenderingDeviceDriverWebGPU::acquire_push_page(uint32_
 			return page;
 		}
 	}
-	const uint32_t page_size = std::max(PUSH_PAGE_BYTES, p_size);
+	const uint32_t max_page = static_cast<uint32_t>(std::min<uint64_t>(PUSH_PAGE_BYTES, state->limits.maxStorageBufferBindingSize));
+	const uint32_t page_size = std::max(max_page, p_size);
 	auto page = std::make_shared<PushPage>();
 	page->gpu = make_transfer_buffer(*state, page_size, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
 	ERR_FAIL_COND_V(!page->gpu, {});
@@ -211,6 +212,7 @@ void RenderingDeviceDriverWebGPU::command_bind_push_constants(CommandBufferID p_
 void RenderingDeviceDriverWebGPU::begin_segment(uint32_t, uint32_t) {
 	state->assert_owner();
 	wgpuInstanceProcessEvents(state->instance.get());
+	drain_async_prewarm();
 }
 
 void RenderingDeviceDriverWebGPU::end_segment() {}

@@ -164,7 +164,9 @@ bool RenderingDeviceDriverWebGPU::pipeline_cache_create(const Vector<uint8_t> &)
 void RenderingDeviceDriverWebGPU::pipeline_cache_free() {}
 size_t RenderingDeviceDriverWebGPU::pipeline_cache_query_size() { return 0; }
 Vector<uint8_t> RenderingDeviceDriverWebGPU::pipeline_cache_serialize() { return {}; }
-uint64_t RenderingDeviceDriverWebGPU::get_total_memory_used() { return 0; } // WebGPU does not expose heap residency.
+uint64_t RenderingDeviceDriverWebGPU::get_total_memory_used() {
+	return state->buffer_memory_bytes.load(std::memory_order_relaxed) + state->texture_memory_bytes.load(std::memory_order_relaxed);
+}
 uint64_t RenderingDeviceDriverWebGPU::get_lazily_memory_used() { return 0; }
 
 bool RenderingDeviceDriverWebGPU::is_composite_alpha_supported(CommandQueueID) const {

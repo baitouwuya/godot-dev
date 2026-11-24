@@ -14,7 +14,9 @@ inline constexpr uint32_t SPIRV_WORD_BYTES = sizeof(uint32_t);
 inline constexpr uint32_t ATOMIC_IMAGE_HEADER_BYTES = 4 * SPIRV_WORD_BYTES;
 inline constexpr uint32_t COPY_ROW_ALIGNMENT = 256;
 inline constexpr uint32_t BUFFER_COPY_ALIGNMENT = 4;
-inline constexpr uint32_t PUSH_PAGE_BYTES = 64 * 1024;
+// Large enough to hold a full high-complexity frame (up to ~8k draws at 256 B alignment)
+// in one buffer per in-flight frame, eliminating multi-page writeBuffer splits and BindGroup churn.
+inline constexpr uint32_t PUSH_PAGE_BYTES = 2 * 1024 * 1024;
 inline constexpr uint32_t MAX_PUSH_CONSTANT_BYTES = 256;
 inline constexpr uint32_t QUERY_RESOLVE_ALIGNMENT = 256;
 inline constexpr uint32_t MAX_DRIVER_FRAMES = 4; // RenderingDevice frame-index packing contract.

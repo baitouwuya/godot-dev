@@ -4,6 +4,8 @@
 #include "webgpu_formats.h"
 
 #include <array>
+#include <deque>
+#include <mutex>
 #include <optional>
 
 class RenderingShaderContainerWebGPU;
@@ -48,6 +50,7 @@ struct BufferResource : GpuUse {
 		uint64_t byte_count = 0;
 	};
 	BufferHandle buffer;
+	MemoryAccount memory_account;
 	WGPUBufferUsage usage = WGPUBufferUsage_None;
 	BufferAccess access = BufferAccess::GPU;
 	DownloadState download_state = DownloadState::IDLE;
@@ -66,6 +69,7 @@ struct BufferResource : GpuUse {
 struct TextureBacking : GpuUse {
 	TextureHandle texture;
 	BufferHandle atomic_buffer;
+	MemoryAccount memory_account;
 	uint64_t atomic_size = 0;
 	WGPUTextureUsage usage = WGPUTextureUsage_None;
 	TextureFormatInfo storage;
@@ -91,7 +95,7 @@ struct TextureResource : GpuUse {
 	Error initialize_views();
 };
 
-TextureViewHandle create_texture_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc);
+TextureViewHandle create_texture_view(WGPUTexture p_texture, const WGPUTextureViewDescriptor &p_desc, bool p_force_alpha_one = false);
 
 struct SamplerResource : GpuUse {
 	SamplerHandle sampler;
@@ -236,6 +240,7 @@ public:
 			uint32_t p_render_subpass, VectorView<PipelineSpecializationConstant> p_specialization_constants) override;
 	PipelineID compute_pipeline_create(ShaderID p_shader, VectorView<PipelineSpecializationConstant> p_specialization_constants) override;
 	void pipeline_free(PipelineID p_pipeline) override;
+	bool pipeline_is_ready(PipelineID p_pipeline) override;
 
 	// 2B-2 calls these on the owner. The encoder must submit the recorded copies
 	// before arm_readback() or arm_download_buffer().
@@ -354,6 +359,12 @@ public:
 protected:
 	const godot::webgpu::DeviceLease state;
 	uint32_t frame_count = 0;
+	godot::webgpu::SubmitSerial async_kick_serial = 0;
+	uint32_t async_kicks_this_frame = 0;
+	std::mutex prewarm_mutex;
+	std::deque<std::weak_ptr<godot::webgpu::PipelineResource>> prewarm_queue;
+	void enqueue_pipeline_prewarm(const std::shared_ptr<godot::webgpu::PipelineResource> &p_pipeline);
+	void drain_async_prewarm();
 	std::shared_ptr<godot::webgpu::ShaderVariant> realize_shader(const std::shared_ptr<godot::webgpu::ShaderResource> &p_shader, VectorView<PipelineSpecializationConstant> p_constants, const godot::webgpu::CompileOptions &p_options);
 
 private:

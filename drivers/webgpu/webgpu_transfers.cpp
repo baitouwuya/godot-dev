@@ -51,6 +51,7 @@ std::shared_ptr<BufferResource> make_transfer_buffer(DeviceState &p_state, uint6
 	buffer->usage = p_usage;
 	buffer->buffer.reset(wgpuDeviceCreateBuffer(p_state.device.get(), &desc));
 	ERR_FAIL_COND_V(!buffer->buffer, {});
+	buffer->memory_account = MemoryAccount(p_state.shared_from_this(), buffer->allocation_size, false);
 	return buffer;
 }
 

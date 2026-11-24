@@ -14,7 +14,8 @@ enum class TexelEncoding : uint8_t { COPY,
 	UNORM16_FLOAT,
 	SNORM16_FLOAT,
 	LUMINANCE,
-	LUMINANCE_ALPHA };
+	LUMINANCE_ALPHA,
+	BC1_RGB_OPAQUE };
 
 struct TextureFormatInfo {
 	WGPUTextureFormat format = WGPUTextureFormat_Undefined;
@@ -32,6 +33,7 @@ struct TextureFormatInfo {
 	bool multisample = false;
 	bool srgb = false;
 	bool compressed = false;
+	bool force_alpha_one = false;
 	Rdc::DataFormat logical_format = Rdc::DATA_FORMAT_MAX;
 	bool valid() const { return format != WGPUTextureFormat_Undefined; }
 };

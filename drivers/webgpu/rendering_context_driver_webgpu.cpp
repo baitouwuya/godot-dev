@@ -11,8 +11,48 @@ static_assert(!std::is_abstract_v<RenderingDeviceDriverWebGPU>);
 
 extern "C" int godot_webgpu_has_bootstrap_device();
 extern "C" int godot_webgpu_has_texture_formats_tier2();
+extern "C" int godot_webgpu_has_texture_component_swizzle();
 
 namespace godot::webgpu {
+
+MemoryAccount::MemoryAccount(const DeviceLease &p_state, uint64_t p_bytes, bool p_is_texture) :
+		state(p_state), bytes(p_bytes), is_texture(p_is_texture) {
+	if (p_state && bytes) {
+		(is_texture ? p_state->texture_memory_bytes : p_state->buffer_memory_bytes).fetch_add(bytes, std::memory_order_relaxed);
+		(is_texture ? webgpu_perf_texture_bytes : webgpu_perf_buffer_bytes).fetch_add(bytes, std::memory_order_relaxed);
+	}
+}
+
+MemoryAccount::~MemoryAccount() {
+	reset();
+}
+
+MemoryAccount::MemoryAccount(MemoryAccount &&p_other) noexcept :
+		state(std::move(p_other.state)), bytes(p_other.bytes), is_texture(p_other.is_texture) {
+	p_other.bytes = 0;
+}
+
+MemoryAccount &MemoryAccount::operator=(MemoryAccount &&p_other) noexcept {
+	if (this != &p_other) {
+		reset();
+		state = std::move(p_other.state);
+		bytes = p_other.bytes;
+		is_texture = p_other.is_texture;
+		p_other.bytes = 0;
+	}
+	return *this;
+}
+
+void MemoryAccount::reset() {
+	if (bytes) {
+		if (auto lease = state.lock()) {
+			(is_texture ? lease->texture_memory_bytes : lease->buffer_memory_bytes).fetch_sub(bytes, std::memory_order_relaxed);
+		}
+		(is_texture ? webgpu_perf_texture_bytes : webgpu_perf_buffer_bytes).fetch_sub(bytes, std::memory_order_relaxed);
+		bytes = 0;
+	}
+	state.reset();
+}
 
 struct DeviceState::Completion {
 	DeviceLease state;
@@ -59,12 +99,13 @@ struct DeviceState::Completion::Timed {
 
 static void print_perf_caps(const DeviceState &p_state) {
 	const auto has = [&](WGPUFeatureName p_feature) { return wgpuDeviceHasFeature(p_state.device.get(), p_feature) ? "true" : "false"; };
-	// Neither swizzle nor formats-tier2 has a WGPUFeatureName in the pinned emdawnwebgpu port.
-	const bool swizzle = EM_ASM_INT({ return Module['preinitializedWebGPUDevice']['features']['has']('texture-component-swizzle'); });
-	std::printf("[WebGPU-Caps] {\"texture-compression-bc\":%s,\"texture-component-swizzle\":%s,\"timestamp-query\":%s,"
+	const bool bc1_hw = p_state.has(WGPUFeatureName_TextureCompressionBC);
+	std::printf("[WebGPU-Caps] {\"texture-compression-bc\":%s,\"texture-component-swizzle\":%s,\"bc1-rgb-hw\":\"%s\",\"timestamp-query\":%s,"
 			"\"texture-formats-tier2\":%s,\"depth-clip-control\":%s,\"subgroups\":%s,\"float32-filterable\":%s,"
 			"\"maxStorageTexturesPerShaderStage\":%" PRIu32 ",\"maxBindGroups\":%" PRIu32 ",\"maxBindGroupsPlusVertexBuffers\":%" PRIu32 "}\n",
-			has(WGPUFeatureName_TextureCompressionBC), swizzle ? "true" : "false", has(WGPUFeatureName_TimestampQuery),
+			has(WGPUFeatureName_TextureCompressionBC), p_state.has_texture_component_swizzle ? "true" : "false",
+			bc1_hw ? (p_state.has_texture_component_swizzle ? "swizzle" : "opaque-block") : "fallback-rgba8",
+			has(WGPUFeatureName_TimestampQuery),
 			p_state.has_texture_formats_tier2 ? "true" : "false", has(WGPUFeatureName_DepthClipControl), has(WGPUFeatureName_Subgroups), has(WGPUFeatureName_Float32Filterable),
 			p_state.limits.maxStorageTexturesPerShaderStage, p_state.limits.maxBindGroups, p_state.limits.maxBindGroupsPlusVertexBuffers);
 }
@@ -90,7 +131,8 @@ DeviceLease DeviceState::acquire() {
 	}
 	wgpuSupportedFeaturesFreeMembers(supported);
 	state->has_read_write_storage_textures = wgpuInstanceHasWGSLLanguageFeature(state->instance.get(), WGPUWGSLLanguageFeatureName_ReadonlyAndReadwriteStorageTextures);
-	state->has_texture_formats_tier2 = godot_webgpu_has_texture_formats_tier2();
+	state->has_texture_formats_tier2 = godot_webgpu_has_texture_formats_tier2() != 0;
+	state->has_texture_component_swizzle = godot_webgpu_has_texture_component_swizzle() != 0;
 	WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
 	if (wgpuDeviceGetAdapterInfo(state->device.get(), &info) == WGPUStatus_Success) {
 		if (info.description.data && info.description.length) {

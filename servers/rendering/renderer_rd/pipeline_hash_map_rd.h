@@ -206,6 +206,9 @@ public:
 				return RID();
 			}
 		} else {
+			if (!p_wait_for_compilation && e->value().is_valid() && !RD::get_singleton()->render_pipeline_is_ready(e->value())) {
+				return RID();
+			}
 			return e->value();
 		}
 	}

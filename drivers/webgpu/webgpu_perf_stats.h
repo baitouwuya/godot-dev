@@ -19,6 +19,8 @@ inline std::atomic<int8_t> webgpu_perf_enabled_cache{-1};
 inline std::atomic<uint64_t> webgpu_perf_worker_tint_us{0};
 inline std::atomic<uint64_t> webgpu_perf_worker_tint_calls{0};
 inline std::atomic<uint32_t> webgpu_perf_worker_count{0};
+inline std::atomic<uint64_t> webgpu_perf_buffer_bytes{0};
+inline std::atomic<uint64_t> webgpu_perf_texture_bytes{0};
 
 inline bool webgpu_perf_init_owner() {
 	int8_t v = webgpu_perf_enabled_cache.load(std::memory_order_acquire);
@@ -81,6 +83,8 @@ inline void webgpu_perf_set_worker_count(uint32_t p_workers) {
 	m_field(double, module_ms) \
 	m_field(uint64_t, render_pso_calls) \
 	m_field(double, render_pso_ms) \
+	m_field(uint64_t, async_pso_kicks) \
+	m_field(uint64_t, async_pso_done) \
 	m_field(uint64_t, compute_pso_calls) \
 	m_field(double, compute_pso_ms) \
 	m_field(double, cull_ms) \
@@ -195,21 +199,24 @@ inline void webgpu_perf_on_raf_end(double p_now_ms) {
 	const double hz = 1000.0 / elapsed_ms;
 	const double pf = w.admitted_iters ? 1.0 / w.admitted_iters : 0.0;
 	const auto &sum = w.sum;
+	const double buf_mb = webgpu_perf_buffer_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
+	const double tex_mb = webgpu_perf_texture_bytes.load(std::memory_order_relaxed) / (1024.0 * 1024.0);
 	std::printf("[WebGPU-Perf] {\"raf_hz\":%.2f,\"fps_admitted\":%.2f,\"workers\":%" PRIu32 ",\"skip_serial\":%" PRIu64 ",\"skip_map\":%" PRIu64 ","
 			"\"iter_avg_ms\":%.2f,\"iter_max_ms\":%.2f,\"upgrade_ms\":%.2f,\"upg_max_ms\":%.2f,\"done_avg_ms\":%.2f,\"done_max_ms\":%.2f,\"done_n\":%" PRIu64 ","
 			"\"cull_ms\":%.2f,\"shadow_ms\":%.2f,\"rlist_ms\":%.2f,\"cluster_ms\":%.2f,"
 			"\"tint_ms\":%.2f,\"wtint_ms\":%.2f,\"module_ms\":%.2f,\"pipe_ms\":%.2f,"
 			"\"draws_pf\":%.2f,\"disp_pf\":%.2f,\"rpass_pf\":%.2f,\"rpass_split_alias_pf\":%.2f,\"rpass_split_other_pf\":%.2f,\"cpass_pf\":%.2f,"
 			"\"wbuf_pf\":%.2f,\"wbuf_kb_pf\":%.2f,\"push_pf\":%.2f,\"push_kb_pf\":%.2f,"
-			"\"rpso_n\":%" PRIu64 ",\"rpso_ms\":%.2f,\"cpso_n\":%" PRIu64 ",\"cpso_ms\":%.2f,\"shdr_n\":%" PRIu64 ",\"shdr_ms\":%.2f,"
-			"\"buf_c\":%" PRIu64 ",\"tex_c\":%" PRIu64 ",\"bg_c\":%" PRIu64 "}\n",
+			"\"rpso_n\":%" PRIu64 ",\"rpso_ms\":%.2f,\"apso_k\":%" PRIu64 ",\"apso_d\":%" PRIu64 ",\"cpso_n\":%" PRIu64 ",\"cpso_ms\":%.2f,\"shdr_n\":%" PRIu64 ",\"shdr_ms\":%.2f,"
+			"\"buf_c\":%" PRIu64 ",\"tex_c\":%" PRIu64 ",\"bg_c\":%" PRIu64 ",\"vram_mb\":%.1f,\"tex_mb\":%.1f,\"buf_mb\":%.1f}\n",
 			w.raf_ticks * hz, w.admitted_iters * hz, workers, w.skipped_serial_busy, w.skipped_map_busy,
 			w.sum_iter_ms * pf, w.max_iter_ms, w.sum_upgrade_ms * pf, w.max_upgrade_ms, w.work_done_callbacks ? w.sum_submit_done_ms / w.work_done_callbacks : 0.0, w.max_submit_done_ms, w.work_done_callbacks,
 			sum.cull_ms * pf, sum.shadow_ms * pf, sum.rlist_ms * pf, sum.cluster_ms * pf,
 			sum.tint_ms, sum.worker_tint_ms, sum.module_ms, sum.render_pso_ms + sum.compute_pso_ms,
 			sum.draws * pf, sum.dispatches * pf, sum.render_passes * pf, sum.render_pass_splits_alias * pf, sum.render_pass_splits_other * pf, sum.compute_passes * pf,
 			sum.write_buffer_calls * pf, sum.write_buffer_bytes * pf / 1024.0, sum.push_write_calls * pf, sum.push_write_bytes * pf / 1024.0,
-			sum.render_pso_calls, sum.render_pso_ms, sum.compute_pso_calls, sum.compute_pso_ms, sum.shader_module_calls, sum.shader_module_ms, sum.buffer_creates, sum.texture_creates, sum.bind_group_creates);
+			sum.render_pso_calls, sum.render_pso_ms, sum.async_pso_kicks, sum.async_pso_done, sum.compute_pso_calls, sum.compute_pso_ms, sum.shader_module_calls, sum.shader_module_ms, sum.buffer_creates, sum.texture_creates, sum.bind_group_creates,
+			buf_mb + tex_mb, tex_mb, buf_mb);
 	s.window_start_ms = p_now_ms;
 	w = {};
 }

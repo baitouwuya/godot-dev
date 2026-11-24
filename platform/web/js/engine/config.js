@@ -312,7 +312,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		'depth32float-stencil8', 'depth-clip-control', 'clip-distances', 'dual-source-blending', 'subgroups',
 		'texture-compression-bc', 'texture-compression-etc2', 'texture-compression-astc',
 		'indirect-first-instance', 'shader-f16', 'bgra8unorm-storage',
-		'texture-formats-tier1', 'texture-formats-tier2',
+		'texture-formats-tier1', 'texture-formats-tier2', 'texture-component-swizzle',
 	];
 
 	/** @ignore */

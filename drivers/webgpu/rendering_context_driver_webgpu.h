@@ -5,6 +5,7 @@
 #include "core/os/thread.h"
 #include "servers/rendering/rendering_context_driver.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -38,6 +39,9 @@ public:
 	RenderingContextDriver::Device description;
 	bool has_read_write_storage_textures = false;
 	bool has_texture_formats_tier2 = false;
+	bool has_texture_component_swizzle = false;
+	std::atomic<uint64_t> buffer_memory_bytes{ 0 };
+	std::atomic<uint64_t> texture_memory_bytes{ 0 };
 
 	static std::shared_ptr<DeviceState> acquire();
 	~DeviceState();
@@ -50,6 +54,21 @@ public:
 	void retire(SubmitSerial p_serial, std::shared_ptr<const void> p_object);
 };
 using DeviceLease = std::shared_ptr<DeviceState>;
+
+struct MemoryAccount {
+	std::weak_ptr<DeviceState> state;
+	uint64_t bytes = 0;
+	bool is_texture = false;
+
+	MemoryAccount() = default;
+	MemoryAccount(const DeviceLease &p_state, uint64_t p_bytes, bool p_is_texture);
+	~MemoryAccount();
+	MemoryAccount(const MemoryAccount &) = delete;
+	MemoryAccount &operator=(const MemoryAccount &) = delete;
+	MemoryAccount(MemoryAccount &&p_other) noexcept;
+	MemoryAccount &operator=(MemoryAccount &&p_other) noexcept;
+	void reset();
+};
 
 struct WebGPUSurfacePlatformData {
 	const char *canvas_selector = nullptr;

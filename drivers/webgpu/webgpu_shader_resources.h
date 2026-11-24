@@ -4,10 +4,24 @@
 #include "rendering_shader_container_webgpu.h"
 
 #include <functional>
+#include <mutex>
 #include <tuple>
 #include <unordered_map>
 
 namespace godot::webgpu {
+
+struct BindingSpecialization {
+	enum Kind : uint8_t { RAW_DEPTH, UNFILTERABLE_FLOAT, STORAGE_FORMAT, ATOMIC_IMAGE };
+	BindingKey key;
+	Kind kind;
+	uint32_t format = 0;
+	bool operator<(const BindingSpecialization &p_other) const {
+		return std::tie(key, kind, format) < std::tie(p_other.key, p_other.kind, p_other.format);
+	}
+	bool operator==(const BindingSpecialization &p_other) const {
+		return std::tie(key, kind, format) == std::tie(p_other.key, p_other.kind, p_other.format);
+	}
+};
 
 struct ShaderResource {
 	Ref<RenderingShaderContainerWebGPU> source;
@@ -17,6 +31,19 @@ struct ShaderResource {
 	std::map<CompileKey, std::shared_ptr<ShaderVariant>> variants;
 	std::string label;
 	int64_t prepare_task = -1;
+	mutable std::mutex last_specialization_mutex;
+	std::vector<BindingSpecialization> last_specialization;
+
+	std::vector<BindingSpecialization> get_last_specialization() const {
+		std::lock_guard<std::mutex> lock(last_specialization_mutex);
+		return last_specialization;
+	}
+	void set_last_specialization(const std::vector<BindingSpecialization> &p_spec) {
+		std::lock_guard<std::mutex> lock(last_specialization_mutex);
+		if (last_specialization != p_spec) {
+			last_specialization = p_spec;
+		}
+	}
 };
 
 // These ranges describe WebGPU usage scopes, not individual shader accesses.
@@ -119,16 +146,6 @@ struct LogicalBinding {
 	uint32_t dynamic_frame_shift = UINT32_MAX;
 };
 
-struct BindingSpecialization {
-	enum Kind : uint8_t { RAW_DEPTH, UNFILTERABLE_FLOAT, STORAGE_FORMAT, ATOMIC_IMAGE };
-	BindingKey key;
-	Kind kind;
-	uint32_t format = 0;
-	bool operator<(const BindingSpecialization &p_other) const {
-		return std::tie(key, kind, format) < std::tie(p_other.key, p_other.kind, p_other.format);
-	}
-};
-
 struct LogicalUniformSet {
 	uint32_t set = 0;
 	std::map<BindingKey, LogicalBinding> bindings;
@@ -141,14 +158,23 @@ struct LogicalUniformSet {
 	std::unordered_map<std::shared_ptr<BindGroupRecipe>, std::shared_ptr<BindGroupResource>> bind_groups;
 };
 
+enum class PipelineAsyncState : uint8_t {
+	NONE,
+	PENDING,
+	READY,
+	FAILED,
+};
+
 struct PipelineResource : GpuUse {
 	std::shared_ptr<ShaderResource> source;
 	std::vector<RDD::PipelineSpecializationConstant> constants;
 	std::function<bool(PipelineResource &, const ShaderVariant &)> create;
+	std::function<bool(const std::shared_ptr<PipelineResource> &, const std::shared_ptr<PipelineResource> &, const std::shared_ptr<ShaderVariant> &, const std::vector<BindingSpecialization> &)> create_async;
 	std::map<CompileKey, std::shared_ptr<PipelineResource>> variants;
 	std::shared_ptr<PipelineResource> default_variant;
 	std::map<std::vector<BindingSpecialization>, std::shared_ptr<PipelineResource>> specialized_variants;
 	std::vector<BindingSpecialization> specialization_key;
+	std::vector<BindingSpecialization> async_spec;
 	std::string label;
 	std::shared_ptr<ShaderVariant> shader;
 	ComputePipelineHandle compute;
@@ -161,8 +187,12 @@ struct PipelineResource : GpuUse {
 	bool is_strip = false;
 	bool synthetic_attachment = false;
 	uint32_t sample_count = 1;
+	PipelineAsyncState async_state = PipelineAsyncState::NONE;
 	WGPURenderPipeline render_variant(WGPUIndexFormat p_index) const;
 };
+
+CompileOptions shader_variant_options(const ShaderResource &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, CompileOptions p_options);
+int64_t schedule_shader_prepare_resource(const std::shared_ptr<ShaderResource> &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, const CompileOptions &p_options);
 
 bool create_pipeline_layout(DeviceState &p_state, ShaderVariant &r_shader);
 

@@ -606,6 +606,7 @@ public:
 	/******************/
 
 	virtual void pipeline_free(PipelineID p_pipeline) = 0;
+	virtual bool pipeline_is_ready(PipelineID p_pipeline) { return true; }
 
 	// ----- BINDING -----
 

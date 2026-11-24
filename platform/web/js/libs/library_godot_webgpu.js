@@ -42,6 +42,13 @@ const GodotWebGPU = {
 		return device && device['features'] && device['features']['has']('texture-formats-tier2') ? 1 : 0;
 	},
 
+	godot_webgpu_has_texture_component_swizzle__proxy: 'sync',
+	godot_webgpu_has_texture_component_swizzle__sig: 'i',
+	godot_webgpu_has_texture_component_swizzle: function () {
+		const device = Module['preinitializedWebGPUDevice'];
+		return device && device['features'] && device['features']['has']('texture-component-swizzle') ? 1 : 0;
+	},
+
 	godot_webgpu_replay_render_pass__deps: ['$WebGPU'],
 	godot_webgpu_replay_render_pass__sig: 'vppi',
 	godot_webgpu_replay_render_pass: function (passPtr, wordsPtr, wordCount) {
@@ -126,11 +133,12 @@ const GodotWebGPU = {
 	},
 
 	// emdawnwebgpu v20250531 omits WGPUTextureViewDescriptor.usage in wgpuTextureCreateView,
-	// preventing narrowed sRGB sampling/attachment views on StorageBinding textures.
+	// preventing narrowed sRGB sampling/attachment views on StorageBinding textures, and
+	// lacks the optional texture-component-swizzle descriptor chain.
 	godot_webgpu_texture_create_view__deps: ['$WebGPU', 'emwgpuCreateTextureView'],
 	godot_webgpu_texture_create_view__proxy: 'sync',
-	godot_webgpu_texture_create_view__sig: 'ppiiiiiiii',
-	godot_webgpu_texture_create_view: function (texturePtr, format, dimension, baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount, aspect, usage) {
+	godot_webgpu_texture_create_view__sig: 'ppiiiiiiiii',
+	godot_webgpu_texture_create_view: function (texturePtr, format, dimension, baseMipLevel, mipLevelCount, baseArrayLayer, arrayLayerCount, aspect, usage, swizzleMode) {
 		const mipCount = mipLevelCount >>> 0;
 		const layerCount = arrayLayerCount >>> 0;
 		const viewUsage = usage >>> 0;
@@ -145,6 +153,9 @@ const GodotWebGPU = {
 		};
 		if (viewUsage !== 0) {
 			desc['usage'] = viewUsage;
+		}
+		if ((swizzleMode >>> 0) === 1) {
+			desc['swizzle'] = 'rgb1';
 		}
 		const texture = WebGPU.getJsObject(texturePtr);
 		const view = texture.createView(desc);

@@ -11,13 +11,8 @@
 using namespace godot::webgpu;
 
 namespace godot::webgpu {
-namespace {
 
-std::atomic<uint32_t> pending_shader_prepares{ 0 };
-std::atomic<uint32_t> completed_shader_prepares{ 0 };
-std::atomic<uint32_t> total_shader_prepares{ 0 };
-
-CompileOptions variant_options(const ShaderResource &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, CompileOptions options) {
+CompileOptions shader_variant_options(const ShaderResource &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, CompileOptions options) {
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		const auto &value = p_constants[i];
 		uint32_t bits = value.int_value;
@@ -35,6 +30,16 @@ CompileOptions variant_options(const ShaderResource &p_shader, VectorView<RDD::P
 		options.immutable_samplers[key] = descriptor.first->second;
 	}
 	return options;
+}
+
+namespace {
+
+std::atomic<uint32_t> pending_shader_prepares{ 0 };
+std::atomic<uint32_t> completed_shader_prepares{ 0 };
+std::atomic<uint32_t> total_shader_prepares{ 0 };
+
+CompileOptions variant_options(const ShaderResource &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, CompileOptions options) {
+	return shader_variant_options(p_shader, p_constants, std::move(options));
 }
 
 struct PrepareJob {
@@ -144,6 +149,13 @@ const StageOutput &ShaderVariant::stage(Stage p_stage) const {
 		}
 	}
 	CRASH_NOW_MSG("WebGPU pipeline has no requested shader stage.");
+}
+
+int64_t schedule_shader_prepare_resource(const std::shared_ptr<ShaderResource> &p_shader, VectorView<RDD::PipelineSpecializationConstant> p_constants, const CompileOptions &p_options) {
+	if (!p_shader) {
+		return -1;
+	}
+	return queue_shader_prepare(p_shader->source, variant_options(*p_shader, p_constants, p_options));
 }
 
 } // namespace godot::webgpu

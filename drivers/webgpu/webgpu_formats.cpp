@@ -111,9 +111,13 @@ struct BlockFormat {
 		Rdc::DATA_FORMAT_ASTC_##m_size##_SRGB_BLOCK, WGPUTextureFormat_ASTC##m_size##UnormSrgb, WGPUFeatureName_TextureCompressionASTC, 16, m_w, m_h, true \
 	}
 constexpr BlockFormat blocks[] = {
-	// BC1 RGB is not interchangeable with BC1 RGBA when the fourth selector is used.
+	// Keep BC1_RGBA first so srgb_partner() pairs BC1RGBAUnorm <-> BC1RGBAUnormSrgb.
+	// BC1_RGB maps to hardware BC1RGBA with alpha=1 via texture-component-swizzle ("rgb1"),
+	// or opaque 4-color block sanitization on devices without texture-component-swizzle.
 	BLOCK(BC1_RGBA_UNORM, BC1RGBAUnorm, BC, 8, false),
 	BLOCK(BC1_RGBA_SRGB, BC1RGBAUnormSrgb, BC, 8, true),
+	BLOCK(BC1_RGB_UNORM, BC1RGBAUnorm, BC, 8, false),
+	BLOCK(BC1_RGB_SRGB, BC1RGBAUnormSrgb, BC, 8, true),
 	BLOCK(BC2_UNORM, BC2RGBAUnorm, BC, 16, false),
 	BLOCK(BC2_SRGB, BC2RGBAUnormSrgb, BC, 16, true),
 	BLOCK(BC3_UNORM, BC3RGBAUnorm, BC, 16, false),
@@ -210,6 +214,86 @@ void convert_texel(const TextureFormatInfo &p_format, const uint8_t *p_src, uint
 	std::memcpy(r_dst + 3 * component_bytes, &p_format.alpha_one, component_bytes); // WASM is little endian.
 }
 
+void decode_rgb565(uint16_t p_c, int r_rgb[3]) {
+	const int r5 = (p_c >> 11) & 31;
+	const int g6 = (p_c >> 5) & 63;
+	const int b5 = p_c & 31;
+	r_rgb[0] = (r5 << 3) | (r5 >> 2);
+	r_rgb[1] = (g6 << 2) | (g6 >> 4);
+	r_rgb[2] = (b5 << 3) | (b5 >> 2);
+}
+
+void sanitize_bc1_rgb_block(const uint8_t *p_src, uint8_t *r_dst) {
+	const uint16_t c0 = load<uint16_t>(p_src);
+	const uint16_t c1 = load<uint16_t>(p_src + 2);
+	const uint32_t idx = load<uint32_t>(p_src + 4);
+	// 4-color mode (c0 > c1) and 3-color blocks never referencing selector 3 decode identically with alpha=1.
+	if (c0 > c1 || (idx & (idx >> 1) & 0x55555555u) == 0u) {
+		std::memcpy(r_dst, p_src, 8);
+		return;
+	}
+	// Exact black block: encode as 4-color mode (c0'=1 > c1'=0) with all selectors pointing to c1'=0.
+	if (c0 == 0 && c1 == 0) {
+		store<uint16_t>(r_dst, 1);
+		store<uint16_t>(r_dst + 2, 0);
+		store<uint32_t>(r_dst + 4, 0x55555555u);
+		return;
+	}
+	int src_pal[4][3];
+	decode_rgb565(c0, src_pal[0]);
+	decode_rgb565(c1, src_pal[1]);
+	for (int ch = 0; ch < 3; ++ch) {
+		src_pal[2][ch] = (src_pal[0][ch] + src_pal[1][ch]) / 2;
+		src_pal[3][ch] = 0;
+	}
+	auto eval_candidate = [&](uint16_t p_e0, uint16_t p_e1, uint32_t &r_out_idx) -> uint64_t {
+		int pal[4][3];
+		decode_rgb565(p_e0, pal[0]);
+		decode_rgb565(p_e1, pal[1]);
+		for (int ch = 0; ch < 3; ++ch) {
+			pal[2][ch] = (2 * pal[0][ch] + pal[1][ch]) / 3;
+			pal[3][ch] = (pal[0][ch] + 2 * pal[1][ch]) / 3;
+		}
+		uint32_t best_idx = 0;
+		uint64_t total_err = 0;
+		for (uint32_t p = 0; p < 16; ++p) {
+			const int *target = src_pal[(idx >> (p * 2)) & 3u];
+			uint32_t best_s = 0;
+			uint32_t best_d = UINT32_MAX;
+			for (uint32_t s = 0; s < 4; ++s) {
+				const int dr = target[0] - pal[s][0];
+				const int dg = target[1] - pal[s][1];
+				const int db = target[2] - pal[s][2];
+				const uint32_t d = uint32_t(dr * dr + dg * dg + db * db);
+				if (d < best_d) {
+					best_d = d;
+					best_s = s;
+				}
+			}
+			best_idx |= best_s << (p * 2);
+			total_err += best_d;
+		}
+		r_out_idx = best_idx;
+		return total_err;
+	};
+	// Since c0 <= c1 and not both zero, c1 > 0 guarantees (c1, 0) is always valid 4-color opaque mode.
+	uint16_t best_e0 = c1;
+	uint16_t best_e1 = 0;
+	uint32_t best_idx = 0;
+	uint64_t best_err = eval_candidate(best_e0, best_e1, best_idx);
+	if (c1 > c0 && c0 > 0) {
+		uint32_t alt_idx = 0;
+		const uint64_t alt_err = eval_candidate(c1, c0, alt_idx);
+		if (alt_err < best_err) {
+			best_e1 = c0;
+			best_idx = alt_idx;
+		}
+	}
+	store<uint16_t>(r_dst, best_e0);
+	store<uint16_t>(r_dst + 2, best_e1);
+	store<uint32_t>(r_dst + 4, best_idx);
+}
+
 void convert_rows(const TextureFormatInfo &p_format, WGPUExtent3D p_extent, const uint8_t *p_src, uint32_t p_src_pitch,
 		uint8_t *r_dst, uint32_t p_dst_pitch, bool p_pack) {
 	const auto layout = copy_layout(p_format, p_extent, false, false);
@@ -219,8 +303,12 @@ void convert_rows(const TextureFormatInfo &p_format, WGPUExtent3D p_extent, cons
 	for (uint64_t y = 0; y < uint64_t(layout.rows) * layout.images; ++y) {
 		const auto *src = p_src + y * p_src_pitch;
 		auto *dst = r_dst + y * p_dst_pitch;
-		if (p_format.encoding == TexelEncoding::COPY) {
+		if (p_format.encoding == TexelEncoding::COPY || (!p_pack && p_format.encoding == TexelEncoding::BC1_RGB_OPAQUE)) {
 			std::memcpy(dst, src, layout.row_size);
+		} else if (p_format.encoding == TexelEncoding::BC1_RGB_OPAQUE) {
+			for (uint32_t offset = 0; offset < layout.row_size; offset += 8) {
+				sanitize_bc1_rgb_block(src + offset, dst + offset);
+			}
 		} else {
 			for (uint32_t x = 0; x < p_extent.width; ++x) {
 				convert_texel(p_format, src + x * src_stride, dst + x * dst_stride, p_pack);
@@ -298,6 +386,13 @@ TextureFormatInfo texture_format(const DeviceState &p_device, DF p_format, bool 
 			info.logical_bytes = info.physical_bytes = row.bytes;
 			info.srgb = row.srgb;
 			info.compressed = true;
+			if (p_format == Rdc::DATA_FORMAT_BC1_RGB_UNORM_BLOCK || p_format == Rdc::DATA_FORMAT_BC1_RGB_SRGB_BLOCK) {
+				if (p_device.has_texture_component_swizzle) {
+					info.force_alpha_one = true;
+				} else {
+					info.encoding = TexelEncoding::BC1_RGB_OPAQUE;
+				}
+			}
 			return info;
 		}
 	}
@@ -389,6 +484,9 @@ bool bake_texture_swizzle(TextureFormatInfo &r_format, const RDD::TextureView &p
 					break;
 			}
 		} else if (is_identity(v.swizzle_g, Rdc::TEXTURE_SWIZZLE_G) && is_identity(v.swizzle_b, Rdc::TEXTURE_SWIZZLE_B)) {
+			if (r_format.force_alpha_one) {
+				return true;
+			}
 			switch (r_format.format) {
 				case WGPUTextureFormat_RG11B10Ufloat:
 				case WGPUTextureFormat_RGB9E5Ufloat:
@@ -401,6 +499,11 @@ bool bake_texture_swizzle(TextureFormatInfo &r_format, const RDD::TextureView &p
 					break;
 			}
 		}
+	}
+	if (r_format.encoding == TexelEncoding::BC1_RGB_OPAQUE && is_identity(v.swizzle_r, Rdc::TEXTURE_SWIZZLE_R) &&
+			is_identity(v.swizzle_g, Rdc::TEXTURE_SWIZZLE_G) && is_identity(v.swizzle_b, Rdc::TEXTURE_SWIZZLE_B) &&
+			v.swizzle_a == Rdc::TEXTURE_SWIZZLE_ONE) {
+		return true; // Opaque block sanitization guarantees alpha=1 on hardware BC1RGBA.
 	}
 	if (p_storage) {
 		return false;
