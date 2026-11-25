@@ -9,7 +9,9 @@
 webgpu = "yes"
 opengl3 = "no"
 lto = "thin"
-optimize = "size"
+# Use -O3 with ThinLTO so hot WebGPU rendering/culling loops stay aggressively
+# inlined and SIMD-vectorized while module pruning + compressed WGSL keep size small.
+optimize = "speed"
 debug_symbols = "no"
 # Optional for clean CI builds (triggers full recompile):
 # deprecated = "no"
