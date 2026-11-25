@@ -2,7 +2,7 @@
 <html lang="en">
 	<head>
 		<meta charset="utf-8">
-		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0, viewport-fit=cover">
 		<title>$GODOT_PROJECT_NAME</title>
 		<style>
 :root {
@@ -26,6 +26,11 @@ html, body, #canvas {
 	height: 100%;
 }
 
+html, body {
+	height: 100%;
+	height: 100dvh;
+}
+
 body {
 	color: var(--text-primary);
 	background-color: #090a0d;
@@ -46,15 +51,26 @@ body {
 #status {
 	position: fixed;
 	inset: 0;
+	width: 100%;
+	height: 100%;
+	height: 100dvh;
+	box-sizing: border-box;
+	padding:
+		max(14px, env(safe-area-inset-top))
+		max(16px, env(safe-area-inset-right))
+		max(16px, env(safe-area-inset-bottom))
+		max(16px, env(safe-area-inset-left));
 	background-color: var(--splash-bg);
 	display: flex;
 	flex-direction: column;
 	justify-content: center;
 	align-items: center;
+	gap: clamp(10px, 2.2dvh, 22px);
 	visibility: hidden;
 	opacity: 1;
 	transition: opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 	z-index: 10;
+	overflow: hidden;
 }
 
 #status.is-hiding {
@@ -63,9 +79,13 @@ body {
 }
 
 #status-splash {
-	max-height: 68%;
-	max-width: 78%;
-	margin: auto;
+	flex: 1 1 0;
+	min-height: 0;
+	max-height: min(68%, 100%);
+	max-width: min(78%, 100%);
+	width: auto;
+	height: auto;
+	object-fit: contain;
 	user-select: none;
 	-webkit-user-drag: none;
 }
@@ -75,12 +95,12 @@ body {
 }
 
 #status-splash.fullsize--true {
-	position: absolute;
-	inset: 0;
+	flex: 1 1 0;
+	min-height: 0;
 	max-height: 100%;
 	max-width: 100%;
-	height: 100%;
 	width: 100%;
+	height: 100%;
 	object-fit: contain;
 }
 
@@ -89,12 +109,20 @@ body {
 }
 
 #status-hud {
-	position: absolute;
-	bottom: clamp(28px, 7vh, 64px);
-	width: min(440px, calc(100vw - 48px));
+	flex: 0 0 auto;
+	position: relative;
+	width: min(460px, 100%);
+	box-sizing: border-box;
+	padding: clamp(10px, 1.8vmin, 14px) clamp(14px, 2.4vmin, 18px);
+	border-radius: clamp(10px, 1.8vmin, 14px);
+	background: rgba(14, 16, 22, 0.82);
+	border: 1px solid rgba(255, 255, 255, 0.12);
+	box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+	backdrop-filter: blur(14px);
+	-webkit-backdrop-filter: blur(14px);
 	display: none;
 	flex-direction: column;
-	gap: 9px;
+	gap: clamp(7px, 1.3vmin, 10px);
 	z-index: 2;
 }
 
@@ -103,14 +131,14 @@ body {
 	justify-content: space-between;
 	align-items: center;
 	gap: 12px;
-	font-size: 12px;
+	font-size: clamp(11.5px, 1.5vmin, 13px);
 	letter-spacing: 0.02em;
 	color: var(--text-muted);
 	font-variant-numeric: tabular-nums;
 }
 
 #status-percent {
-	font-size: 13px;
+	font-size: clamp(12.5px, 1.7vmin, 14px);
 	font-weight: 600;
 	color: var(--text-primary);
 	font-variant-numeric: tabular-nums;
@@ -123,12 +151,12 @@ body {
 	gap: 6px;
 	padding: 2px 9px;
 	border-radius: 999px;
-	background: var(--surface-card);
+	background: rgba(255, 255, 255, 0.06);
 	border: 1px solid var(--surface-border);
 	color: var(--text-primary);
-	font-size: 11px;
+	font-size: clamp(10.5px, 1.4vmin, 12px);
 	font-weight: 500;
-	backdrop-filter: blur(8px);
+	white-space: nowrap;
 }
 
 #status-backend::before {
@@ -143,9 +171,9 @@ body {
 #status-track {
 	position: relative;
 	width: 100%;
-	height: 5px;
+	height: clamp(5px, 0.8vmin, 6px);
 	border-radius: 999px;
-	background: rgba(255, 255, 255, 0.12);
+	background: rgba(255, 255, 255, 0.14);
 	overflow: hidden;
 }
 
@@ -172,9 +200,9 @@ body {
 	display: flex;
 	justify-content: space-between;
 	align-items: center;
-	gap: 12px;
-	font-size: 12px;
-	color: var(--text-muted);
+	gap: 10px;
+	font-size: clamp(11.5px, 1.5vmin, 13px);
+	color: rgba(243, 244, 246, 0.78);
 	font-variant-numeric: tabular-nums;
 }
 
@@ -209,8 +237,8 @@ body {
 
 #status-detail {
 	flex-shrink: 0;
-	font-size: 11px;
-	color: rgba(243, 244, 246, 0.50);
+	font-size: clamp(10.5px, 1.35vmin, 12px);
+	color: rgba(243, 244, 246, 0.58);
 }
 
 @keyframes status-slide {
@@ -227,16 +255,21 @@ body {
 }
 
 #status-notice {
+	flex: 0 0 auto;
 	display: none;
-	max-width: min(520px, calc(100vw - 40px));
+	max-width: min(520px, 100%);
+	max-height: 80dvh;
+	overflow-y: auto;
+	box-sizing: border-box;
 	background: var(--danger-bg);
 	border: 1px solid var(--danger-border);
 	border-radius: 12px;
 	box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
-	padding: 20px 24px;
+	padding: clamp(14px, 2.5vmin, 20px) clamp(16px, 3vmin, 24px);
 	text-align: left;
 	z-index: 3;
 	backdrop-filter: blur(12px);
+	-webkit-backdrop-filter: blur(12px);
 }
 
 #status-notice-title {
@@ -259,22 +292,51 @@ body {
 
 #stream-pill {
 	position: fixed;
-	top: 14px;
-	right: 14px;
+	top: max(12px, env(safe-area-inset-top));
+	right: max(12px, env(safe-area-inset-right));
 	display: none;
 	flex-direction: column;
 	gap: 6px;
-	min-width: 220px;
+	min-width: min(210px, calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+	max-width: calc(100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+	box-sizing: border-box;
 	padding: 8px 12px;
 	border-radius: 10px;
 	background: var(--surface-card);
 	border: 1px solid var(--surface-border);
 	box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
 	backdrop-filter: blur(10px);
+	-webkit-backdrop-filter: blur(10px);
 	pointer-events: none;
 	opacity: 1;
 	transition: opacity 0.35s ease;
 	z-index: 9;
+}
+
+@media (max-height: 520px) {
+	#status {
+		padding:
+			max(8px, env(safe-area-inset-top))
+			max(14px, env(safe-area-inset-right))
+			max(10px, env(safe-area-inset-bottom))
+			max(14px, env(safe-area-inset-left));
+		gap: 8px;
+	}
+	#status-hud {
+		width: min(500px, 100%);
+		padding: 8px 12px;
+		gap: 6px;
+		border-radius: 10px;
+	}
+}
+
+@media (max-width: 480px) {
+	#status-hud {
+		padding: 10px 12px;
+	}
+	#status-phase-row {
+		gap: 8px;
+	}
 }
 
 #stream-pill.is-done {

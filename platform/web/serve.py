@@ -41,32 +41,54 @@ class CORSRequestHandler(SimpleHTTPRequestHandler):
     def _make_etag(fs):
         return f'"{fs.st_mtime_ns:x}-{fs.st_size:x}"'
 
-    def _send_full_file(self, f, fs, ctype, etag):
+    def _send_full_file(self, f, fs, ctype, etag, content_encoding=None):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-type", ctype)
+        if content_encoding:
+            self.send_header("Content-Encoding", content_encoding)
+            self.send_header("Vary", "Accept-Encoding")
+        else:
+            self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(fs.st_size))
-        self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", etag)
         self.send_header("Last-Modified", self.date_time_string(fs.st_mtime))
         self.end_headers()
         return f
+
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
 
     def send_head(self):
         self._byte_range = None
         range_header = self.headers.get("Range")
         if not range_header:
             path = self.translate_path(self.path)
+            if os.path.isdir(path):
+                for idx in ("index.html", "index.htm"):
+                    cand = os.path.join(path, idx)
+                    if os.path.isfile(cand):
+                        path = cand
+                        break
             if os.path.isfile(path):
                 ctype = self.guess_type(path)
+                serve_path = path
+                encoding = None
+                if (
+                    self._accepts_gzip()
+                    and not path.lower().endswith((".pck", ".gz", ".wgslcache"))
+                    and os.path.isfile(path + ".gz")
+                ):
+                    serve_path = path + ".gz"
+                    encoding = "gzip"
                 try:
-                    f = open(path, "rb")
+                    f = open(serve_path, "rb")
                 except OSError:
                     self.send_error(HTTPStatus.NOT_FOUND, "File not found")
                     return None
                 try:
                     fs = os.fstat(f.fileno())
                     etag = self._make_etag(fs)
-                    return self._send_full_file(f, fs, ctype, etag)
+                    return self._send_full_file(f, fs, ctype, etag, content_encoding=encoding)
                 except Exception:
                     f.close()
                     raise
