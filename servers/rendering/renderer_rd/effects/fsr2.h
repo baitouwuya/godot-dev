@@ -30,6 +30,52 @@
 
 #pragma once
 
+#ifdef WEB_ENABLED
+
+#include "core/math/projection.h"
+#include "core/math/vector2.h"
+#include "core/math/vector2i.h"
+#include "core/templates/rid.h"
+
+namespace RendererRD {
+
+class FSR2Context {
+public:
+	~FSR2Context() = default;
+};
+
+class FSR2Effect {
+public:
+	struct Parameters {
+		FSR2Context *context = nullptr;
+		Size2i internal_size;
+		RID color;
+		RID depth;
+		RID velocity;
+		RID reactive;
+		RID exposure;
+		RID output;
+		float z_near = 0.0f;
+		float z_far = 0.0f;
+		float fovy = 0.0f;
+		Vector2 jitter;
+		float delta_time = 0.0f;
+		float sharpness = 0.0f;
+		bool reset_accumulation = false;
+		Projection reprojection;
+	};
+
+	FSR2Effect() = default;
+	~FSR2Effect() = default;
+	static bool is_supported() { return false; }
+	FSR2Context *create_context(Size2i p_internal_size, Size2i p_target_size) { return nullptr; }
+	void upscale(const Parameters &p_params) {}
+};
+
+} // namespace RendererRD
+
+#else
+
 #include "servers/rendering/renderer_rd/shaders/effects/fsr2/fsr2_accumulate_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr2/fsr2_autogen_reactive_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr2/fsr2_compute_luminance_pyramid_pass.glsl.gen.h"
@@ -202,3 +248,5 @@ private:
 };
 
 } // namespace RendererRD
+
+#endif // WEB_ENABLED

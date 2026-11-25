@@ -30,6 +30,8 @@
 
 #include "fsr2.h"
 
+#ifndef WEB_ENABLED
+
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
@@ -887,3 +889,5 @@ void FSR2Effect::upscale(const Parameters &p_params) {
 	FfxErrorCode result = ffxFsr2ContextDispatch(&p_params.context->fsr_context, &dispatch_desc);
 	ERR_FAIL_COND(result != FFX_OK);
 }
+
+#endif // !WEB_ENABLED

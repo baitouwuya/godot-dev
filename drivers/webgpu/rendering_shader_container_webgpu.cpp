@@ -8,7 +8,6 @@
 
 #ifdef WEBGPU_PRECOMPILED_SHADERS
 #include "core/crypto/crypto_core.h"
-#include "webgpu_shader_cache.gen.h"
 #endif
 
 using namespace godot::webgpu;
@@ -201,15 +200,11 @@ bool RenderingShaderContainerWebGPU::ensure_embedded_plan(const CompileOptions &
 		const CharString hex = String::hex_encode_buffer(digest, sizeof(digest)).ascii();
 		hashes[static_cast<size_t>(stage.stage)] = hex.get_data();
 	}
-	for (const auto &entry : embedded::entries) {
-		if (hashes[0] != entry.sha256[0] || hashes[1] != entry.sha256[1] || hashes[2] != entry.sha256[2]) {
-			continue;
-		}
-		const CompileKey compiled(entry.options());
-		if (exact_fields(key.options) == exact_fields(compiled.options) && contains_storage_formats(key.options, compiled.options)) {
-			seed_verified_plan(compiled.options, entry.plan());
-			return true;
-		}
+	CompileOptions compiled_options;
+	ShaderPlan embedded_plan;
+	if (godot::webgpu_shader_plan_cache::lookup_embedded_plan(hashes, key.options, compiled_options, embedded_plan)) {
+		seed_verified_plan(compiled_options, std::move(embedded_plan));
+		return true;
 	}
 #endif
 	return false;

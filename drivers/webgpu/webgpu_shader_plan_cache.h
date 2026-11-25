@@ -2,6 +2,7 @@
 
 #include "webgpu_shader_plan.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,6 +16,8 @@ std::string make_key(const std::vector<webgpu::StageInput> &p_stages, const webg
 // These functions are safe to call from worker threads. They never call into
 // JavaScript; IndexedDB work is deferred to flush_pending_writes().
 bool lookup_plan(const std::string &p_key, webgpu::ShaderPlan &r_out);
+bool lookup_embedded_plan(const std::array<std::string, webgpu::SHADER_STAGE_COUNT> &p_hashes,
+		const webgpu::CompileOptions &p_options, webgpu::CompileOptions &r_compiled_options, webgpu::ShaderPlan &r_out);
 void store_plan(const std::string &p_key, const webgpu::ShaderPlan &p_plan);
 
 // Must be called once by the browser owner thread after Module has been

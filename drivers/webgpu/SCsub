@@ -42,7 +42,7 @@ if env["webgpu_precompile_shaders"]:
     env.AlwaysBuild(header)
     env_driver.Append(CPPDEFINES=["WEBGPU_PRECOMPILED_SHADERS"])
     for source in driver_sources:
-        if source.name in ("rendering_shader_container_webgpu.cpp", "webgpu_shader_plan_cache.cpp"):
+        if source.name == "webgpu_shader_plan_cache.cpp":
             env.Depends(source, header)
 
 env.drivers_sources.extend(env_driver.Object(driver_sources))

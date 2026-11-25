@@ -1,6 +1,7 @@
 #include "webgpu_shader_plan_cache.h"
 
 #include "core/crypto/crypto_core.h"
+#include "core/io/compression.h"
 #include "core/os/mutex.h"
 #include "core/templates/vector.h"
 #include "core/version.h"
@@ -21,6 +22,7 @@ void godot_js_shader_cache_put(const char *p_key, const uint8_t *p_data, uint32_
 }
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -28,7 +30,9 @@ void godot_js_shader_cache_put(const char *p_key, const uint8_t *p_data, uint32_
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -696,6 +700,247 @@ bool lookup_plan(const std::string &p_key, ShaderPlan &r_out) {
 		return true;
 	}
 	erase_record(p_key);
+	return false;
+}
+
+#ifdef WEBGPU_PRECOMPILED_SHADERS
+namespace {
+
+struct EmbeddedEntry {
+	std::array<std::string, SHADER_STAGE_COUNT> sha256;
+	CompileOptions options;
+	std::string key;
+	Vector<uint8_t> record;
+};
+
+auto embedded_exact_fields(const CompileOptions &p) {
+	return std::tie(p.specialization, p.raw_depth, p.unfilterable_float, p.atomic_images, p.immutable_samplers,
+			p.uniform_memory_fences, p.texture_barrier, p.promote_narrow_storage, p.non_uniform_derivatives, p.flip_vertex_y, p.subgroup_lowering);
+}
+
+bool embedded_contains_storage_formats(const CompileOptions &p_requested, const CompileOptions &p_compiled) {
+	return std::includes(p_requested.storage_formats.begin(), p_requested.storage_formats.end(),
+			p_compiled.storage_formats.begin(), p_compiled.storage_formats.end());
+}
+
+const std::vector<EmbeddedEntry> &embedded_entries() {
+	static std::vector<EmbeddedEntry> entries;
+	static std::once_flag init_once;
+	std::call_once(init_once, []() {
+		if (godot::webgpu::embedded::raw_size < 12) {
+			return;
+		}
+		Vector<uint8_t> raw;
+		if (raw.resize(godot::webgpu::embedded::raw_size) != OK) {
+			return;
+		}
+		const int64_t decoded = Compression::decompress(
+				raw.ptrw(), raw.size(),
+				godot::webgpu::embedded::compressed_blob,
+				sizeof(godot::webgpu::embedded::compressed_blob),
+				Compression::MODE_DEFLATE);
+		if (decoded != raw.size() || memcmp(raw.ptr(), "GDWGEMB1", 8) != 0) {
+			return;
+		}
+
+		size_t pos = 8;
+		const size_t total = static_cast<size_t>(raw.size());
+		const uint8_t *buf = raw.ptr();
+
+		auto read_u8 = [&](uint8_t &r_val) -> bool {
+			if (pos + 1 > total) {
+				return false;
+			}
+			r_val = buf[pos++];
+			return true;
+		};
+		auto read_u32 = [&](uint32_t &r_val) -> bool {
+			if (pos + 4 > total) {
+				return false;
+			}
+			r_val = uint32_t(buf[pos]) | (uint32_t(buf[pos + 1]) << 8) | (uint32_t(buf[pos + 2]) << 16) | (uint32_t(buf[pos + 3]) << 24);
+			pos += 4;
+			return true;
+		};
+		auto read_binding_key = [&](BindingKey &r_key) -> bool {
+			uint8_t role = 0;
+			if (!read_u32(r_key.set) || !read_u32(r_key.binding) || !read_u32(r_key.element) || !read_u8(role)) {
+				return false;
+			}
+			r_key.role = static_cast<godot::webgpu::Role>(role);
+			return valid_role(r_key.role);
+		};
+
+		uint32_t count = 0;
+		if (!read_u32(count) || count > 65536) {
+			return;
+		}
+		entries.reserve(count);
+		for (uint32_t i = 0; i < count; ++i) {
+			EmbeddedEntry entry;
+			for (size_t s = 0; s < SHADER_STAGE_COUNT; ++s) {
+				uint8_t present = 0;
+				if (!read_u8(present)) {
+					entries.clear();
+					return;
+				}
+				if (present) {
+					if (pos + 32 > total) {
+						entries.clear();
+						return;
+					}
+					entry.sha256[s] = hex_string(buf + pos, 32);
+					pos += 32;
+				}
+			}
+
+			uint8_t flags = 0;
+			uint8_t subgroup = 0;
+			if (!read_u8(flags) || !read_u8(subgroup)) {
+				entries.clear();
+				return;
+			}
+			CompileOptions opts;
+			opts.uniform_memory_fences = (flags & (1u << 0)) != 0;
+			opts.texture_barrier = (flags & (1u << 1)) != 0;
+			opts.promote_narrow_storage = (flags & (1u << 2)) != 0;
+			opts.non_uniform_derivatives = (flags & (1u << 3)) != 0;
+			opts.flip_vertex_y = (flags & (1u << 4)) != 0;
+			opts.subgroup_lowering = static_cast<godot::webgpu::SubgroupLowering>(subgroup);
+
+			uint32_t n = 0;
+			if (!read_u32(n) || n > 4096) {
+				entries.clear();
+				return;
+			}
+			for (uint32_t j = 0; j < n; ++j) {
+				uint32_t id = 0;
+				uint8_t has_bits = 0;
+				uint32_t bits = 0;
+				if (!read_u32(id) || !read_u8(has_bits) || !read_u32(bits)) {
+					entries.clear();
+					return;
+				}
+				if (has_bits) {
+					opts.specialization[id] = bits;
+				}
+			}
+
+			if (!read_u32(n) || n > 4096) {
+				entries.clear();
+				return;
+			}
+			opts.raw_depth.reserve(n);
+			for (uint32_t j = 0; j < n; ++j) {
+				BindingKey bk;
+				if (!read_binding_key(bk)) {
+					entries.clear();
+					return;
+				}
+				opts.raw_depth.push_back(bk);
+			}
+
+			if (!read_u32(n) || n > 4096) {
+				entries.clear();
+				return;
+			}
+			opts.unfilterable_float.reserve(n);
+			for (uint32_t j = 0; j < n; ++j) {
+				BindingKey bk;
+				if (!read_binding_key(bk)) {
+					entries.clear();
+					return;
+				}
+				opts.unfilterable_float.push_back(bk);
+			}
+
+			if (!read_u32(n) || n > 4096) {
+				entries.clear();
+				return;
+			}
+			for (uint32_t j = 0; j < n; ++j) {
+				BindingKey bk;
+				uint32_t fmt = 0;
+				if (!read_binding_key(bk) || !read_u32(fmt)) {
+					entries.clear();
+					return;
+				}
+				opts.storage_formats[bk] = fmt;
+			}
+
+			if (!read_u32(n) || n > 4096) {
+				entries.clear();
+				return;
+			}
+			for (uint32_t j = 0; j < n; ++j) {
+				BindingKey bk;
+				uint32_t fmt = 0;
+				if (!read_binding_key(bk) || !read_u32(fmt)) {
+					entries.clear();
+					return;
+				}
+				opts.atomic_images[bk] = fmt;
+			}
+
+			if (!read_u32(n) || n > 4096) {
+				entries.clear();
+				return;
+			}
+			for (uint32_t j = 0; j < n; ++j) {
+				BindingKey bk;
+				uint32_t equiv = 0;
+				if (!read_binding_key(bk) || !read_u32(equiv)) {
+					entries.clear();
+					return;
+				}
+				opts.immutable_samplers[bk] = equiv;
+			}
+
+			entry.options = CompileKey(opts).options;
+
+			uint32_t key_len = 0;
+			uint32_t rec_len = 0;
+			if (!read_u32(key_len) || !read_u32(rec_len) || pos + key_len + rec_len > total) {
+				entries.clear();
+				return;
+			}
+			entry.key.assign(reinterpret_cast<const char *>(buf + pos), key_len);
+			pos += key_len;
+			entry.record.resize(rec_len);
+			memcpy(entry.record.ptrw(), buf + pos, rec_len);
+			pos += rec_len;
+
+			entries.push_back(std::move(entry));
+		}
+	});
+	return entries;
+}
+
+} // namespace
+#endif
+
+bool lookup_embedded_plan(const std::array<std::string, SHADER_STAGE_COUNT> &p_hashes,
+		const CompileOptions &p_options, CompileOptions &r_compiled_options, ShaderPlan &r_out) {
+#ifdef WEBGPU_PRECOMPILED_SHADERS
+	const CompileKey requested(p_options);
+	for (const EmbeddedEntry &entry : embedded_entries()) {
+		if (p_hashes[0] != entry.sha256[0] || p_hashes[1] != entry.sha256[1] || p_hashes[2] != entry.sha256[2]) {
+			continue;
+		}
+		if (embedded_exact_fields(requested.options) == embedded_exact_fields(entry.options) &&
+				embedded_contains_storage_formats(requested.options, entry.options)) {
+			if (deserialize_plan(entry.key, entry.record, r_out)) {
+				r_compiled_options = entry.options;
+				return true;
+			}
+		}
+	}
+#else
+	(void)p_hashes;
+	(void)p_options;
+	(void)r_compiled_options;
+	(void)r_out;
+#endif
 	return false;
 }
 
