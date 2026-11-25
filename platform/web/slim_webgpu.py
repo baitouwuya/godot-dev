@@ -1,6 +1,6 @@
 # Slim WebGPU-only 3D release build profile for fast Web loading.
-# Usage:
-#   scons platform=web target=template_release threads=yes webgpu=yes webgpu_precompile_shaders=yes profile=platform/web/slim_webgpu.py -j8
+# Usage (pass optimize=speed on CLI to override detect.py's default -Os for maximum FPS):
+#   scons platform=web target=template_release threads=yes webgpu=yes webgpu_precompile_shaders=yes profile=platform/web/slim_webgpu.py optimize=speed -j8
 #
 # Drops WebGL2/GLES3, ICU/HarfBuzz (uses lightweight FreeType text_server_fb),
 # duplicate physics engines (keeps GodotPhysics3D), and heavy unused runtime modules
