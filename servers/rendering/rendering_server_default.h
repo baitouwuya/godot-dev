@@ -764,6 +764,7 @@ public:
 
 	FUNC2(viewport_set_canvas_cull_mask, RID, uint32_t)
 
+	FUNC1(viewport_reset_temporal_upscaler_history, RID)
 	FUNC2(viewport_attach_camera, RID, RID)
 	FUNC2(viewport_set_scenario, RID, RID)
 	FUNC2(viewport_attach_canvas, RID, RID)

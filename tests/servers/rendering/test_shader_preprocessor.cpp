@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_shader_preprocessor)
 
+#include "core/os/os.h"
 #include "servers/rendering/shader_preprocessor.h"
 
 #include <cctype>
@@ -99,6 +100,43 @@ String compact_spaces(String &p_str) {
 
 #define CHECK_SHADER_EQ(a, b) CHECK_EQ(compact_spaces(a), compact_spaces(b))
 #define CHECK_SHADER_NE(a, b) CHECK_NE(compact_spaces(a), compact_spaces(b))
+
+TEST_CASE("[ShaderPreprocessor] Hybrid Deferred built-in defines") {
+	OS *os = OS::get_singleton();
+	struct RestoreRenderer {
+		OS *os;
+		String method;
+		OS::RenderingSource source;
+		~RestoreRenderer() { os->set_current_rendering_method(method, source); }
+	} restore{ os, os->get_current_rendering_method(), os->get_current_rendering_method_source() };
+
+	const String code = R"(
+#if CURRENT_RENDERER == 2
+clustered_path
+#endif
+#ifdef HYBRID_DEFERRED
+#if HYBRID_DEFERRED == 1
+hybrid_path
+#endif
+#endif
+)";
+	ShaderPreprocessor preprocessor;
+	String result;
+	os->set_current_rendering_method(OS::RENDERING_METHOD_HYBRID_DEFERRED, OS::RENDERING_SOURCE_COMMANDLINE);
+	REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
+	CHECK(result.contains("clustered_path"));
+	CHECK(result.contains("hybrid_path"));
+
+	os->set_current_rendering_method("forward_plus", OS::RENDERING_SOURCE_COMMANDLINE);
+	REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
+	CHECK(result.contains("clustered_path"));
+	CHECK_FALSE(result.contains("hybrid_path"));
+
+	os->set_current_rendering_method("mobile", OS::RENDERING_SOURCE_COMMANDLINE);
+	REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
+	CHECK_FALSE(result.contains("clustered_path"));
+	CHECK_FALSE(result.contains("hybrid_path"));
+}
 
 TEST_CASE("[ShaderPreprocessor] Simple defines") {
 	String code(

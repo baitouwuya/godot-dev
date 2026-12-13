@@ -269,6 +269,7 @@ public:
 		int processing_layer = 0;
 		Sky *dirty_list = nullptr;
 		float baked_exposure = 1.0;
+		float baked_brightness = 1.0; // Undo the actual octmap bake, not the current camera exposure.
 
 		// State to track when radiance octmap needs updating.
 		SkyMaterialData *prev_material = nullptr;

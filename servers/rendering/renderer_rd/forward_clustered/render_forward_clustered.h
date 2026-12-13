@@ -34,10 +34,12 @@
 #include "servers/rendering/multi_uma_buffer.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
+#include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_deferred_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
@@ -59,6 +61,18 @@ namespace RendererSceneRenderImplementation {
 
 class RenderForwardClustered : public RendererSceneRenderRD {
 	friend SceneShaderForwardClustered;
+
+public:
+	enum class RenderingMode {
+		FORWARD_PLUS,
+		HYBRID_DEFERRED,
+	};
+
+private:
+	const RenderingMode rendering_mode;
+	RendererRD::HybridDeferredRD *const hybrid_deferred;
+	RID hybrid_empty_cache_frame;
+	RID hybrid_empty_cache_surface;
 
 	enum {
 		SCENE_UNIFORM_SET = 0,
@@ -96,6 +110,12 @@ public:
 	private:
 		RenderSceneBuffersRD *render_buffers = nullptr;
 		RendererRD::FSR2Context *fsr2_context = nullptr;
+		RendererRD::TemporalUpscaler *temporal_upscaler = nullptr;
+		RendererRD::TemporalUpscalerContext *temporal_contexts[MAX_RENDER_VIEWS] = {};
+		RendererRD::TemporalUpscalerHistory temporal_history[MAX_RENDER_VIEWS];
+		bool capture_opaque_color = false;
+
+		void free_temporal_upscaler();
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
 #endif
@@ -142,6 +162,10 @@ public:
 		RID get_voxelgi(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI, p_layer, 0); }
 		RID get_voxelgi_msaa(uint32_t p_layer) { return render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI_MSAA, p_layer, 0); }
 
+		bool ensure_temporal_upscaler(RendererRD::TemporalUpscaler *p_upscaler);
+		bool needs_opaque_color() const { return capture_opaque_color; }
+		bool upscale_temporal(const RenderDataRD &p_render_data, bool p_has_opaque_color, RID p_luminance, float p_auto_exposure_scale, float p_delta_time);
+
 		void ensure_fsr2(RendererRD::FSR2Effect *p_effect);
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
@@ -175,7 +199,8 @@ private:
 	uint64_t lightmap_texture_array_version = 0xFFFFFFFF;
 
 	void _update_render_base_uniform_set();
-	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
+	void _render_volume(const Vector3i &p_from, const Vector3i &p_size, const AABB &p_bounds, const PagedArray<RenderGeometryInstance *> &p_instances, const RID &p_albedo_texture, const RID &p_emission_texture, const RID &p_emission_aniso_texture, const RID &p_geom_facing_texture, float p_exposure_normalization, RID p_capture);
+	RID _setup_volume_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, RID p_capture);
 	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
 
 	struct BestFitNormal {
@@ -199,6 +224,7 @@ private:
 
 	enum PassMode {
 		PASS_MODE_COLOR,
+		PASS_MODE_GBUFFER,
 		PASS_MODE_SHADOW,
 		PASS_MODE_SHADOW_DP,
 		PASS_MODE_DEPTH,
@@ -206,6 +232,7 @@ private:
 		PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI,
 		PASS_MODE_DEPTH_MATERIAL,
 		PASS_MODE_SDF,
+		PASS_MODE_CACHE_CAPTURE,
 		PASS_MODE_MAX
 	};
 
@@ -225,6 +252,8 @@ private:
 		int element_count = 0;
 		bool reverse_cull = false;
 		PassMode pass_mode = PASS_MODE_COLOR;
+		bool skip_deferred = false;
+		bool gbuffer_failed = false;
 		uint32_t color_pass_flags = 0;
 		bool no_gi = false;
 		uint32_t view_count = 1;
@@ -318,6 +347,9 @@ private:
 			uint32_t volumetric_fog_pad;
 		};
 
+		static_assert(sizeof(UBO) == 144 && offsetof(UBO, sdf_to_bounds) == 32);
+		static_assert(offsetof(UBO, sdf_offset) == 96 && offsetof(UBO, sdf_size) == 112);
+
 		struct PushConstantUbershader {
 			SceneShaderForwardClustered::ShaderSpecialization specialization;
 			SceneShaderForwardClustered::UbershaderConstants constants;
@@ -330,6 +362,12 @@ private:
 			uint32_t multimesh_motion_vectors_previous_offset;
 			PushConstantUbershader ubershader;
 		};
+
+		static_assert(sizeof(PushConstant) == 32 && sizeof(PushConstantUbershader) == 16);
+		static_assert(offsetof(PushConstant, base_index) == 0 && offsetof(PushConstant, uv_offset) == 4);
+		static_assert(offsetof(PushConstant, multimesh_motion_vectors_current_offset) == 8);
+		static_assert(offsetof(PushConstant, multimesh_motion_vectors_previous_offset) == 12);
+		static_assert(offsetof(PushConstant, ubershader) == 16 && offsetof(PushConstantUbershader, constants) == 12);
 
 		struct InstanceData {
 			float transform[12];
@@ -390,6 +428,16 @@ private:
 			}
 		};
 
+		static_assert(offsetof(InstanceData, transform) == 0 && offsetof(InstanceData, compressed_aabb_position) == 48);
+		static_assert(offsetof(InstanceData, compressed_aabb_size) == 64 && offsetof(InstanceData, uv_scale) == 80);
+		static_assert(offsetof(InstanceData, flags) == 96 && offsetof(InstanceData, instance_uniforms_ofs) == 100);
+		static_assert(offsetof(InstanceData, gi_offset) == 104 && offsetof(InstanceData, layer_mask) == 108);
+		static_assert(offsetof(InstanceData, prev_transform) == 112 && offsetof(InstanceData, lightmap_uv_scale) == 160);
+#ifdef REAL_T_IS_DOUBLE
+		static_assert(sizeof(InstanceData) == 208 && offsetof(InstanceData, model_precision) == 176 && offsetof(InstanceData, prev_model_precision) == 192);
+#else
+		static_assert(sizeof(InstanceData) == 176);
+#endif
 		static_assert(std::is_trivially_destructible_v<InstanceData>);
 		static_assert(std::is_trivially_constructible_v<InstanceData>);
 
@@ -502,6 +550,7 @@ private:
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_MOTION_VECTOR = 131072,
 			FLAG_USES_STENCIL = 262144,
+			FLAG_ORDERED_PASS = 524288,
 		};
 
 		union {
@@ -535,6 +584,11 @@ private:
 		uint32_t flags = 0;
 		uint32_t surface_index = 0;
 		uint32_t color_pass_inclusion_mask = 0;
+		uint32_t deferred_rejections = SceneShaderForwardClustered::ShaderData::REJECT_INVALID_SHADER;
+
+		bool is_deferred_eligible() const {
+			return deferred_rejections == SceneShaderForwardClustered::ShaderData::DEFERRED_ELIGIBLE;
+		}
 
 		void *surface = nullptr;
 		RID material_uniform_set;
@@ -564,6 +618,7 @@ private:
 
 		//used during rendering
 
+		uint64_t temporal_instance_id = 0;
 		uint32_t gi_offset_cache = 0;
 		bool store_transform_cache = true;
 		RID transforms_uniform_set;
@@ -615,6 +670,7 @@ private:
 	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compilation_dirty_list;
 	SelfList<GeometryInstanceSurfaceDataCache>::List geometry_surface_compilation_all_list;
 
+	SafeNumeric<uint64_t> temporal_id_counter;
 	PagedAllocator<GeometryInstanceForwardClustered> geometry_instance_alloc;
 	PagedAllocator<GeometryInstanceSurfaceDataCache> geometry_instance_surface_alloc;
 	PagedAllocator<GeometryInstanceLightmapSH> geometry_instance_lightmap_sh;
@@ -660,7 +716,7 @@ private:
 
 	void _update_global_pipeline_data_requirements_from_project();
 	void _update_global_pipeline_data_requirements_from_light_storage();
-	void _geometry_instance_add_surface_with_material(GeometryInstanceForwardClustered *ginstance, uint32_t p_surface, SceneShaderForwardClustered::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh);
+	void _geometry_instance_add_surface_with_material(GeometryInstanceForwardClustered *ginstance, uint32_t p_surface, SceneShaderForwardClustered::MaterialData *p_material, uint32_t p_material_id, uint32_t p_shader_id, RID p_mesh, bool p_ordered);
 	void _geometry_instance_add_surface_with_material_chain(GeometryInstanceForwardClustered *ginstance, uint32_t p_surface, SceneShaderForwardClustered::MaterialData *p_material, RID p_mat_src, RID p_mesh);
 	void _geometry_instance_add_surface(GeometryInstanceForwardClustered *ginstance, uint32_t p_surface, RID p_material, RID p_mesh);
 	void _geometry_instance_update(RenderGeometryInstance *p_geometry_instance);
@@ -744,6 +800,7 @@ private:
 
 	RendererRD::TAA *taa = nullptr;
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
+	HashMap<RSE::ViewportScaling3DMode, RendererRD::TemporalUpscaler *> temporal_upscalers;
 	RendererRD::SSEffects *ss_effects = nullptr;
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -804,6 +861,8 @@ protected:
 
 	virtual void _render_material(const Transform3D &p_cam_transform, const Projection &p_cam_projection, bool p_cam_orthogonal, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region, float p_exposure_normalization) override;
 	virtual void _render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) override;
+	bool prepare_world_region_query(const Ref<RenderSceneBuffers> &p_buffers, RID p_scenario, const Vector3 &p_camera, LocalVector<AABB> &r_regions) override;
+	void submit_world_regions(const Ref<RenderSceneBuffers> &p_buffers, WorldRegionResult &&p_result) override;
 	virtual void _render_sdfgi(Ref<RenderSceneBuffersRD> p_render_buffers, const Vector3i &p_from, const Vector3i &p_size, const AABB &p_bounds, const PagedArray<RenderGeometryInstance *> &p_instances, const RID &p_albedo_texture, const RID &p_emission_texture, const RID &p_emission_aniso_texture, const RID &p_geom_facing_texture, float p_exposure_normalization) override;
 	virtual void _render_particle_collider_heightfield(RID p_fb, const Transform3D &p_cam_transform, const Projection &p_cam_projection, const PagedArray<RenderGeometryInstance *> &p_instances) override;
 
@@ -849,7 +908,9 @@ public:
 
 	virtual void update() override;
 
-	RenderForwardClustered();
+	explicit RenderForwardClustered(RenderingMode p_mode);
 	~RenderForwardClustered();
+
+	RendererRD::TemporalUpscaler *get_temporal_upscaler(RSE::ViewportScaling3DMode p_mode) const override;
 };
 } // namespace RendererSceneRenderImplementation

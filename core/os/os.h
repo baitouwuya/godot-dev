@@ -159,6 +159,14 @@ public:
 
 	String get_current_rendering_driver_name() const { return _current_rendering_driver_name; }
 	String get_current_rendering_method() const { return _current_rendering_method; }
+
+	static constexpr const char *RENDERING_METHOD_HYBRID_DEFERRED = "hybrid_deferred";
+	static bool is_clustered_rendering_method(const String &p_method) {
+		return p_method == "forward_plus" || p_method == RENDERING_METHOD_HYBRID_DEFERRED;
+	}
+	bool is_clustered_rendering_method() const { return is_clustered_rendering_method(_current_rendering_method); }
+	bool is_hybrid_deferred() const { return _current_rendering_method == RENDERING_METHOD_HYBRID_DEFERRED; }
+
 	RenderingSource get_current_rendering_driver_name_source() const { return _current_rendering_driver_name_source; }
 	RenderingSource get_current_rendering_method_source() const { return _current_rendering_method_source; }
 	bool get_gles_over_gl() const { return _is_gles_over_gl; }

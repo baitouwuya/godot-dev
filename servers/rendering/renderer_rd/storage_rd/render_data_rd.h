@@ -49,6 +49,9 @@ public:
 	// Members are publicly accessible within the render engine.
 	Ref<RenderSceneBuffersRD> render_buffers;
 	RenderSceneDataRD *scene_data = nullptr;
+	const RendererSceneRender::CameraData *camera_data = nullptr;
+	const RendererSceneRender::CameraData *prev_camera_data = nullptr;
+	bool temporal_upscale_succeeded = false;
 
 	const PagedArray<RenderGeometryInstance *> *instances = nullptr;
 	const PagedArray<RID> *lights = nullptr;

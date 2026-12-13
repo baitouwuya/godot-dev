@@ -2872,6 +2872,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("viewport_set_disable_3d", "viewport", "disable"), &RenderingServer::viewport_set_disable_3d);
 	ClassDB::bind_method(D_METHOD("viewport_set_disable_2d", "viewport", "disable"), &RenderingServer::viewport_set_disable_2d);
 	ClassDB::bind_method(D_METHOD("viewport_set_environment_mode", "viewport", "mode"), &RenderingServer::viewport_set_environment_mode);
+	ClassDB::bind_method(D_METHOD("viewport_reset_temporal_upscaler_history", "viewport"), &RenderingServer::viewport_reset_temporal_upscaler_history);
 	ClassDB::bind_method(D_METHOD("viewport_attach_camera", "viewport", "camera"), &RenderingServer::viewport_attach_camera);
 	ClassDB::bind_method(D_METHOD("viewport_set_scenario", "viewport", "scenario"), &RenderingServer::viewport_set_scenario);
 	ClassDB::bind_method(D_METHOD("viewport_attach_canvas", "viewport", "canvas"), &RenderingServer::viewport_attach_canvas);
@@ -2920,6 +2921,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_NEAREST);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_FSR3);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_SCALING_3D_MODE_MAX);
 
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_UPDATE_DISABLED);
@@ -3007,6 +3009,16 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_OCCLUDERS);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_INTERNAL_BUFFER);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_CLUSTER_AREA_LIGHTS);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_AREA_LIGHT_ATLAS);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_GBUFFER_ALBEDO);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_GBUFFER_NORMALS);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_MATERIAL_ROUTE);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_RADIANCE_HIZ);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_WORLD_CACHE);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_DIFFUSE_GI);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_SPECULAR_REFLECTIONS);
+	BIND_ENUM_CONSTANT(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_HISTORY_CONFIDENCE);
 
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_VRS_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::VIEWPORT_VRS_TEXTURE);
@@ -3754,7 +3766,7 @@ void RenderingServer::init() {
 		String mode_hints;
 		String mode_hints_metal;
 		{
-			Vector<String> mode_hints_arr = { "Nearest (Fastest):5", "Bilinear (Fastest):0", "FSR 1.0 (Fast):1", "FSR 2.2 (Slow):2" };
+			Vector<String> mode_hints_arr = { "Nearest (Fastest):5", "Bilinear (Fastest):0", "FSR 1.0 (Fast):1", "FSR 2.2 (Slow):2", "FSR 3.1 (Slow):6" };
 			mode_hints = String(",").join(mode_hints_arr);
 
 			mode_hints_arr.push_back("MetalFX (Spatial - Fast):3");

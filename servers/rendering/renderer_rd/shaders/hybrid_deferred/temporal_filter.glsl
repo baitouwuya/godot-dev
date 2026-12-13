@@ -1,0 +1,219 @@
+#[compute]
+
+#version 450
+
+#VERSION_DEFINES
+
+#extension GL_EXT_samplerless_texture_functions : require
+
+#include "../oct_inc.glsl"
+#include "radiance_gi_inc.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 1) uniform utexture2D geometry;
+layout(set = 0, binding = 2) uniform texture2D velocity;
+layout(set = 0, binding = 3) uniform utexture2D previous_geometry;
+layout(set = 0, binding = 4) uniform texture2D current_signal;
+layout(set = 0, binding = 5) uniform texture2D previous_signal;
+layout(set = 0, binding = 6) uniform texture2D previous_moments;
+#ifdef MODE_SPECULAR
+layout(set = 0, binding = 7) uniform texture2D hit_distance;
+#endif
+layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D next_signal;
+layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D next_moments;
+
+bool compatible_history(ivec2 pixel, uvec4 surface, vec2 uv, ivec2 prev, out bool depth_motion) {
+	depth_motion = false;
+	uvec4 previous = texelFetch(previous_geometry, prev, 0);
+#ifdef MODE_SPECULAR
+	// Inactive broad tiles have no temporal glossy signal.
+	if (!gi_same_lobe(gi_roughness(surface), gi_roughness(previous))) {
+		return false;
+	}
+#endif
+	return gi_reprojection_valid(pixel, surface, uv, prev, previous, previous_geometry, depth_motion);
+}
+
+void main() {
+#ifdef MODE_SPECULAR
+	ivec2 sig_pixel = gi_reflection_pixel();
+#else
+	ivec2 sig_pixel = ivec2(gl_GlobalInvocationID.xy);
+#endif
+	ivec2 size = imageSize(next_signal);
+	if (any(greaterThanEqual(sig_pixel, size))) {
+		return;
+	}
+	int scale = max(1, int(round(gi.settings.w)));
+	ivec2 pixel = sig_pixel * scale;
+	uvec4 surface = texelFetch(geometry, pixel, 0);
+	if (!gi_valid(surface)) {
+		imageStore(next_signal, sig_pixel, vec4(0.0));
+		imageStore(next_moments, sig_pixel, vec4(0.0));
+		return;
+	}
+
+	vec4 signal = texelFetch(current_signal, sig_pixel, 0);
+	float roughness = gi_roughness(surface);
+	float hit_dist = 0.0;
+#ifdef MODE_SPECULAR
+	hit_dist = texelFetch(hit_distance, sig_pixel, 0).r;
+	if (roughness >= GI_ROUGH_REFLECTION_END) {
+		// The broad lobe is already filtered diffuse. A second history makes
+		// it trail the diffuse result and survive disocclusions.
+		float luma = gi_signal_luma(signal);
+		imageStore(next_signal, sig_pixel, signal);
+		imageStore(next_moments, sig_pixel, vec4(luma, luma * luma, 1.0, hit_dist));
+		return;
+	}
+#endif
+	vec2 motion = texelFetch(velocity, pixel, 0).xy;
+	vec2 uv = gi_previous_uv(pixel, motion);
+	ivec2 prev = gi_previous_pixel(uv, scale);
+	vec4 history_signal = vec4(0.0);
+	vec4 old = vec4(0.0);
+	bool depth_motion = false;
+	if (gi.state.y != 0u && gi_inside(prev)) {
+		bool compatible = compatible_history(pixel, surface, uv, prev, depth_motion);
+		if (!compatible) {
+			// A subpixel shift can put the nearest sample on the other side
+			// of a silhouette. Search only the original bilinear footprint;
+			// never interpolate IDs, depths or two competing history lobes.
+			vec2 coord = (vec2(gi.region.xy) + uv * vec2(gi.region.zw) - 0.5) / float(scale);
+			ivec2 base = ivec2(floor(coord));
+			float best = 0.0;
+			for (int i = 0; i < 4; ++i) {
+				ivec2 tap = base + ivec2(i & 1, i >> 1);
+				vec2 w = 1.0 - abs(vec2(tap) - coord);
+				float support = w.x * w.y;
+				bool tap_motion;
+				if (support > best && gi_inside(tap * scale) && compatible_history(pixel, surface, uv, tap * scale, tap_motion)) {
+					depth_motion = tap_motion;
+					prev = tap * scale;
+					best = support;
+					compatible = true;
+				}
+			}
+		}
+		if (compatible) {
+			old = texelFetch(previous_moments, prev / scale, 0);
+			history_signal = texelFetch(previous_signal, prev / scale, 0);
+			history_signal.rgb = clamp(history_signal.rgb * gi.settings.z, vec3(0.0), vec3(65504.0));
+			if (gi.settings.z != 1.0) {
+				// Old log moments are not in the new exposure domain.
+				float old_luma = gi_signal_luma(history_signal);
+				old.xy = vec2(old_luma, old_luma * old_luma);
+			}
+#ifdef MODE_SPECULAR
+			if (roughness <= GI_MIRROR_ROUGHNESS && abs(old.w - hit_dist) >= max(0.18, hit_dist * 0.06)) {
+				old.z = 0.0;
+			}
+#else
+			if (history_signal.a <= 0.0) {
+				old.z = 0.0;
+			}
+#endif
+		}
+	}
+
+#ifdef MODE_SPECULAR
+	// No new ray: transport the validated premultiplied signal, distance
+	// and moments as a unit. Never count an interpolated neighbor as a ray.
+	if (hit_dist < 0.0) {
+		imageStore(next_signal, sig_pixel, history_signal);
+		imageStore(next_moments, sig_pixel, old);
+		return;
+	}
+#else
+	// Missing probe support is not a black measurement. Consume one unit
+	// of confidence on a gap so stale lighting cannot persist indefinitely.
+	if (signal.a <= 0.0) {
+		old.z = max(old.z - 1.0, 0.0);
+		imageStore(next_signal, sig_pixel, old.z > 0.0 ? history_signal : vec4(0.0));
+		imageStore(next_moments, sig_pixel, old);
+		return;
+	}
+#endif
+
+	// A stationary validated receiver samples the same integral. A single
+	// frame's correlated neighborhood is not a bound on that integral.
+	// Jitter can move a static receiver to another texel at full rate.
+	// Test the unjittered velocity, not the reprojected integer coordinate.
+	bool stationary = !depth_motion && all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5)));
+	vec2 neighborhood = vec2(0.0);
+	float count = 0.0;
+	if (old.z > 0.0 && !stationary) {
+		vec3 p = gi_position(pixel, gi_depth(surface));
+		vec3 n = gi_normal(surface);
+		float tolerance = max(0.005, gi_pixel_size(p.z));
+		for (int y = -1; y <= 1; ++y) {
+			for (int x = -1; x <= 1; ++x) {
+				ivec2 tap_sig = sig_pixel + ivec2(x, y);
+				if (any(lessThan(tap_sig, ivec2(0))) || any(greaterThanEqual(tap_sig, size))) {
+					continue;
+				}
+				ivec2 tap = tap_sig * scale;
+				uvec4 neighbor = texelFetch(geometry, tap, 0);
+				if (any(notEqual(neighbor.xy, surface.xy))) {
+					continue;
+				}
+#ifdef MODE_SPECULAR
+				if (!gi_same_lobe(roughness, gi_roughness(neighbor))) {
+					continue;
+				}
+				float distance_to_hit = texelFetch(hit_distance, tap_sig, 0).r;
+				if (distance_to_hit < 0.0) {
+					continue;
+				}
+#endif
+				vec3 other_n = gi_normal(neighbor);
+				if (dot(n, other_n) < 0.93 || gi_plane_error(p, n, gi_position(tap, gi_depth(neighbor)), other_n) > tolerance) {
+					continue;
+				}
+				vec4 sample_signal = texelFetch(current_signal, tap_sig, 0);
+				if (sample_signal.a > 0.0) {
+					float luma = gi_signal_luma(sample_signal);
+					neighborhood += vec2(luma, luma * luma);
+					count += 1.0;
+				}
+			}
+		}
+	}
+
+	float weight = old.z / (old.z + 1.0);
+	if (count > 1.0 && history_signal.a > 0.0) {
+		neighborhood /= count;
+		float variance = max(neighborhood.y - neighborhood.x * neighborhood.x, 0.0);
+		variance = max(variance, old.y - old.x * old.x);
+		float radius = 2.0 * sqrt(variance);
+		float history_luma = gi_signal_luma(history_signal);
+		float lower = max(0.0, neighborhood.x - radius);
+		float upper = neighborhood.x + radius;
+		// Reject dark outliers towards current samples instead of inventing
+		// chroma for black history. Clip bright history without changing alpha.
+		if (history_luma < lower) {
+			weight *= history_luma / lower;
+		} else if (history_luma > upper) {
+			history_signal.rgb *= (exp2(upper) - 1.0) / max(exp2(history_luma) - 1.0, 1e-6);
+		}
+	}
+	float luma = gi_signal_luma(signal);
+	vec2 moments = vec2(luma, luma * luma);
+	if (weight > 0.0) {
+		moments = mix(moments, old.xy, weight);
+#ifdef MODE_SPECULAR
+		// Filter the distance with the same hit mass as the radiance. A
+		// stochastic miss must not switch the wavelet kernel to trace range.
+		float hit_mass = mix(signal.a, history_signal.a, weight);
+		if (roughness > GI_MIRROR_ROUGHNESS && hit_mass > 0.0) {
+			hit_dist = mix(hit_dist * signal.a, old.w * history_signal.a, weight) / hit_mass;
+		}
+		signal = mix(signal, history_signal, weight);
+#else
+		float coverage = mix(signal.a, history_signal.a, weight);
+		signal = vec4(mix(signal.rgb * signal.a, history_signal.rgb * history_signal.a, weight) / coverage, coverage);
+#endif
+	}
+	imageStore(next_signal, sig_pixel, signal);
+	imageStore(next_moments, sig_pixel, vec4(moments, min(old.z + 1.0, 32.0), hit_dist));
+}

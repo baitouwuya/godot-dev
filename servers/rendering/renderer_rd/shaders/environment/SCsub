@@ -13,6 +13,8 @@ if "RD_GLSL" in env["BUILDERS"]:
     # make sure we recompile shaders if include files change
     env.Depends([f + ".gen.h" for f in glsl_files], gl_include_files + ["#glsl_builders.py"])
 
+    env.Depends("volumetric_fog_process.glsl.gen.h", "../hybrid_deferred/cache_ambient_inc.glsl")
+
     # compile shaders
     for glsl_file in glsl_files:
         env.RD_GLSL(glsl_file)

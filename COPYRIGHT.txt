@@ -191,6 +191,11 @@ Comment: AccessKit
 Copyright: 2023, The AccessKit Authors.
 License: Expat
 
+Files: thirdparty/amd-ffx-api/*
+Comment: AMD FSR API
+Copyright: 2026, Advanced Micro Devices, Inc.
+License: Expat
+
 Files: thirdparty/amd-fsr/*
 Comment: AMD FidelityFX Super Resolution
 Copyright: 2021, Advanced Micro Devices, Inc.
@@ -199,6 +204,11 @@ License: Expat
 Files: thirdparty/amd-fsr2/*
 Comment: AMD FidelityFX Super Resolution 2
 Copyright: 2022-2023, Advanced Micro Devices, Inc.
+License: Expat
+
+Files: thirdparty/amd-fsr3/*
+Comment: AMD FidelityFX Super Resolution 3 Upscaler
+Copyright: 2024, Advanced Micro Devices, Inc.
 License: Expat
 
 Files: thirdparty/angle/*

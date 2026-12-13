@@ -1,0 +1,127 @@
+/**************************************************************************/
+/*  radiance_cache.h                                                      */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#pragma once
+
+#include "hybrid_gpu_layout.h"
+
+#include "servers/rendering/renderer_scene_render.h"
+#include "servers/rendering/rendering_device.h"
+
+namespace RendererRD {
+
+// One pipeline library per renderer; one persistent torus per viewport (both eyes).
+class RadianceCache : public RefCounted {
+	GDCLASS(RadianceCache, RefCounted);
+
+public:
+	struct Kernels;
+	static Kernels *init(bool p_sky_array);
+	static void free(Kernels *p_kernels);
+	static constexpr int CASCADES = 4;
+	static constexpr int SIDE = 64;
+	static constexpr int BRICK = 8;
+	static constexpr int BRICKS = CASCADES * 512;
+	static constexpr int CAPTURE_BUDGET = 16;
+	static constexpr int RELIGHT_BUDGET = 64;
+	static constexpr float BASE_PITCH = 0.25f;
+	static_assert(CAPTURE_BUDGET * BRICK * BRICK * BRICK == 8192);
+	struct Capture {
+		AABB bounds;
+		uint32_t brick;
+		bool dominant_only;
+	};
+
+private:
+	friend struct RadianceCacheTestAccess;
+
+	struct Brick {
+		Vector3i world;
+		uint64_t dirty_since = 0;
+		uint32_t generation = 0;
+		bool invalidate = true;
+		bool occupied = false;
+		bool dominant_only = false;
+	};
+	struct Snapshot {
+		AABB bounds;
+		uint64_t version;
+		uint32_t layers;
+	};
+	Brick bricks[BRICKS];
+	HashMap<RID, Snapshot> previous;
+	RendererSceneRender::WorldRegionResult pending;
+	RID scenario;
+	uint64_t query_pass = 0;
+	uint64_t frame = 0;
+	uint32_t rolling = 0;
+	uint32_t throttle = 0;
+	// Physical brick -> capture slot + invalidation bit + relight slot;
+	// then compact relight and surface-update lists. See cache_work_inc.glsl.
+	uint32_t jobs[BRICKS + RELIGHT_BUDGET + BRICKS] = {};
+	static_assert(BRICKS == 2048 && RELIGHT_BUDGET == 64 && sizeof(jobs) == 4160 * sizeof(uint32_t));
+	LocalVector<Capture> captures;
+	HybridGPU::CacheFrame uniforms = {};
+	RID surface, layers, occupancy, radiance, mips[4];
+	RID records, work, lights, direct, staging, frame_buffer, sky_texture, sky_sampler;
+	bool ready = false;
+	uint32_t light_capacity = 0;
+	bool allocation_failed = false;
+	float cache_exposure = 1.0f;
+	bool allocate();
+	void _reset_history();
+	void _schedule_brick_jobs();
+	void mark(const AABB &p_bounds, bool p_changed, bool p_present = true);
+	void overflow(const PackedByteArray &p_bytes, const PackedInt32Array &p_tickets);
+	bool upload_lights(float p_exposure);
+	RID setup_sky(RID p_environment, RID p_sky, const Color &p_background, bool p_array, float p_exposure);
+
+public:
+	~RadianceCache() override;
+	void prepare_world_region_query(RID p_scenario, const Vector3 &p_camera, LocalVector<AABB> &r_regions);
+	void submit(RendererSceneRender::WorldRegionResult &&p_result, uint64_t p_pass);
+	bool begin_capture(uint64_t p_pass);
+	void update_and_relight(Kernels *p_kernels, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
+	const LocalVector<Capture> &get_captures() const { return captures; }
+	const auto &get_geometry() const { return pending.geometry; }
+	RID get_records() const { return records; }
+	RID get_surface() const { return surface; }
+	RID get_layers() const { return layers; }
+	RID get_occupancy() const { return occupancy; }
+	// Use only after update_and_relight has ended its producer list.
+	bool is_ready() const { return ready; }
+	RID get_radiance() const { return ready ? radiance : RID(); }
+	RID get_sky_texture() const { return sky_texture; }
+	RID get_sky_sampler() const { return sky_sampler; }
+	RID get_frame_buffer() const { return frame_buffer; }
+	const HybridGPU::CacheFrame &get_frame() const { return uniforms; }
+};
+
+} // namespace RendererRD

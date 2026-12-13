@@ -156,8 +156,7 @@ bool ShaderBakerExportPlugin::_begin_customize_resources(const Ref<EditorExportP
 	for (RID rid : rid_set) {
 		RendererRD::MaterialStorage::ShaderData *shader_data = material_storage->shader_get_data(rid);
 		if (shader_data != nullptr) {
-			Pair<ShaderRD *, RID> shader_version_pair = shader_data->get_native_shader_and_version();
-			if (shader_version_pair.first != nullptr) {
+			for (const Pair<ShaderRD *, RID> &shader_version_pair : shader_data->get_native_shader_versions()) {
 				_customize_shader_version(shader_version_pair.first, shader_version_pair.second);
 			}
 		}
@@ -284,8 +283,7 @@ Ref<Resource> ShaderBakerExportPlugin::_customize_resource(const Ref<Resource> &
 		if (material_rid.is_valid()) {
 			RendererRD::MaterialStorage::ShaderData *shader_data = singleton->material_get_shader_data(material_rid);
 			if (shader_data != nullptr) {
-				Pair<ShaderRD *, RID> shader_version_pair = shader_data->get_native_shader_and_version();
-				if (shader_version_pair.first != nullptr) {
+				for (const Pair<ShaderRD *, RID> &shader_version_pair : shader_data->get_native_shader_versions()) {
 					_customize_shader_version(shader_version_pair.first, shader_version_pair.second);
 				}
 			}

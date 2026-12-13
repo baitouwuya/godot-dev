@@ -20,6 +20,13 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #include "../area_lights_inc.glsl"
 
+#ifdef ENABLE_WORLD_CACHE
+#define CACHE_AMBIENT_SET 1
+#define CACHE_AMBIENT_BINDING 0
+#include "../hybrid_deferred/cache_ambient_inc.glsl"
+layout(set = 1, binding = 3) uniform utexture3D fog_cache_occupancy;
+#endif
+
 #define M_TAU 6.28318530718
 #define M_PI 3.14159265359
 
@@ -289,6 +296,51 @@ const vec3 halton_map[TEMPORAL_FRAMES] = vec3[](
 		vec3(0.9375, 0.25925926, 0.12),
 		vec3(0.03125, 0.59259259, 0.32));
 
+#ifdef ENABLE_WORLD_CACHE
+// Fog consumes the spherical mean of incident radiance (SDFGI's L0), not
+// the premultiplied surface correction used by forward materials. Follow
+// each axis independently so one contact doesn't hide the other five cones.
+vec3 fog_cache_ambient(vec3 world) {
+	vec3 sum = vec3(0.0);
+	mat3 rotation = mat3(hybrid_cache.sky_rotation[0].xyz, hybrid_cache.sky_rotation[1].xyz, hybrid_cache.sky_rotation[2].xyz);
+	for (int i = 0; i < 6; ++i) {
+		ivec3 axis = CACHE_AXES[i];
+		vec4 incident = vec4(0.0);
+		for (int c = 0; c < 4 && incident.a == 0.0; ++c) {
+			ivec3 base = ivec3(floor(world / (0.25 * float(1 << c))));
+			if (any(greaterThanEqual(uvec3(base - hybrid_cache.origin[c].xyz), uvec3(64)))) {
+				continue;
+			}
+			// Increasing footprint with distance. Test the narrow occupancy
+			// texture before fetching either face of a material voxel.
+			for (int j = 1; j <= (c == 3 ? 4 : 2); ++j) {
+				ivec3 cell = base + j * axis;
+				if (any(greaterThanEqual(uvec3(cell - hybrid_cache.origin[c].xyz), uvec3(64)))) {
+					break;
+				}
+				ivec3 addr = (cell & 63) + ivec3(0, 0, c * 64);
+				if (texelFetch(fog_cache_occupancy, addr, 0).x != 0u) {
+					incident = hybrid_cache_incident(addr, vec3(axis));
+					break;
+				}
+			}
+		}
+		vec3 environment = hybrid_cache.ambient.rgb;
+		if (incident.a < 1.0 && hybrid_cache.ambient.w > 0.0) {
+			vec2 uv = vec3_to_oct_with_border(rotation * vec3(axis), params.sky_border_size);
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			vec3 sky = textureLod(sampler2DArray(sky_texture, linear_sampler_with_mipmaps), vec3(uv, MAX_SKY_LOD), 0.0).rgb;
+#else
+			vec3 sky = textureLod(sampler2D(sky_texture, linear_sampler_with_mipmaps), uv, MAX_SKY_LOD).rgb;
+#endif
+			environment += sky * hybrid_cache.ambient.w;
+		}
+		sum += incident.rgb + environment * (1.0 - incident.a);
+	}
+	return sum * (hybrid_cache.ambient_scale / 6.0);
+}
+#endif
+
 // Higher values will make light in volumetric fog fade out sooner when it's occluded by shadow.
 const float INV_FOG_FADE = 10.0;
 
@@ -447,7 +499,7 @@ void main() {
 			vec3 anisotropic = vec3(0.0);
 			if (params.sky_contribution > 0.0) {
 				float mip_bias = 2.0 + total_density * (MAX_SKY_LOD - 2.0); // Not physically based, but looks nice
-				vec3 scatter_direction = (params.radiance_inverse_xform * safe_normalize(view_pos)) * sign(params.phase_g);
+				vec3 scatter_direction = (params.radiance_inverse_xform * safe_normalize(view_pos)) * (params.phase_g < 0.0 ? -1.0 : 1.0);
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 				isotropic = texture(sampler2DArray(sky_texture, linear_sampler_with_mipmaps), vec3(vec3_to_oct_with_border(vec3(0.0, 1.0, 0.0), params.sky_border_size), mip_bias)).rgb;
 				anisotropic = texture(sampler2DArray(sky_texture, linear_sampler_with_mipmaps), vec3(vec3_to_oct_with_border(scatter_direction, params.sky_border_size), mip_bias)).rgb;
@@ -455,6 +507,10 @@ void main() {
 				isotropic = textureLod(sampler2D(sky_texture, linear_sampler_with_mipmaps), vec3_to_oct_with_border(vec3(0.0, 1.0, 0.0), params.sky_border_size), mip_bias).rgb;
 				anisotropic = textureLod(sampler2D(sky_texture, linear_sampler_with_mipmaps), vec3_to_oct_with_border(scatter_direction, params.sky_border_size), mip_bias).rgb;
 #endif //USE_RADIANCE_OCTMAP_ARRAY
+#ifdef ENABLE_WORLD_CACHE
+				isotropic *= hybrid_cache.sky_rotation[1].w;
+				anisotropic *= hybrid_cache.sky_rotation[1].w;
+#endif
 			}
 
 			total_light += mix(params.ambient_color, mix(isotropic, anisotropic, abs(params.phase_g)), params.sky_contribution) * params.ambient_inject;
@@ -701,12 +757,18 @@ void main() {
 		}
 
 		vec3 world_pos = mat3(params.cam_rotation) * view_pos;
+#ifdef ENABLE_WORLD_CACHE
+		bool voxel_covered = false;
+#endif
 
 		for (uint i = 0; i < params.max_voxel_gi_instances; i++) {
 			vec3 position = (voxel_gi_instances.data[i].xform * vec4(world_pos, 1.0)).xyz;
 
 			//this causes corrupted pixels, i have no idea why..
 			if (all(bvec2(all(greaterThanEqual(position, vec3(0.0))), all(lessThan(position, voxel_gi_instances.data[i].bounds))))) {
+#ifdef ENABLE_WORLD_CACHE
+				voxel_covered = true;
+#endif
 				position /= voxel_gi_instances.data[i].bounds;
 
 				vec4 light = vec4(0.0);
@@ -721,6 +783,15 @@ void main() {
 				total_light += light.rgb;
 			}
 		}
+
+#ifdef ENABLE_WORLD_CACHE
+		if (!voxel_covered && hybrid_cache.ambient_scale > 0.0) {
+			// The stock VoxelGI transform consumes camera-relative world coordinates.
+			// The toroidal cache consumes absolute world coordinates.
+			vec3 camera_origin = vec3(params.cam_rotation[0].w, params.cam_rotation[1].w, params.cam_rotation[2].w);
+			total_light += fog_cache_ambient(world_pos + camera_origin) * params.gi_inject;
+		}
+#endif
 
 		//sdfgi
 #ifdef ENABLE_SDFGI

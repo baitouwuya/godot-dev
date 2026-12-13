@@ -586,6 +586,15 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	_register_requested_device_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_NV_RAY_TRACING_VALIDATION_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
+#if defined(WINDOWS_ENABLED) && (defined(_M_X64) || defined(__x86_64__))
+	if (GLOBAL_GET("rendering/scaling_3d/fsr3_use_ffx_api")) {
+		// The signed upscaler runs on this VkDevice and cannot enable features itself.
+		_register_requested_device_extension(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, false);
+		_register_requested_device_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, false);
+		_register_requested_device_extension(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, false);
+		_register_requested_device_extension(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME, false);
+	}
+#endif
 
 	// We don't actually use this extension, but some runtime components on some platforms
 	// can and will fill the validation layers with useless info otherwise if not enabled.
@@ -1440,6 +1449,47 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		raytracing_validation_features.rayTracingValidation = raytracing_capabilities.validation;
 		create_info_next = &raytracing_validation_features;
 	}
+
+#if defined(WINDOWS_ENABLED) && (defined(_M_X64) || defined(__x86_64__))
+	VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivative_features = {};
+	VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix_features = {};
+	VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dot_product_features = {};
+	VkPhysicalDeviceShaderFloat8FeaturesEXT float8_features = {};
+	VkPhysicalDeviceFeatures2 native_features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+	if (enabled_device_extension_names.has(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
+		derivative_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+		derivative_features.pNext = native_features.pNext;
+		native_features.pNext = &derivative_features;
+	}
+	if (enabled_device_extension_names.has(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+		matrix_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+		matrix_features.pNext = native_features.pNext;
+		native_features.pNext = &matrix_features;
+	}
+	if (enabled_device_extension_names.has(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
+		dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
+		dot_product_features.pNext = native_features.pNext;
+		native_features.pNext = &dot_product_features;
+	}
+	if (enabled_device_extension_names.has(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+		float8_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT;
+		float8_features.pNext = native_features.pNext;
+		native_features.pNext = &float8_features;
+	}
+	const PFN_vkGetPhysicalDeviceFeatures2 get_features = context_driver->functions_get().GetPhysicalDeviceFeatures2;
+	if (get_features && native_features.pNext) {
+		get_features(physical_device, &native_features);
+		native_compute_features.linear_derivative_groups = derivative_features.computeDerivativeGroupLinear;
+		native_compute_features.cooperative_matrix = matrix_features.cooperativeMatrix;
+		// Append exactly the supported feature bits to device creation.
+		VkBaseOutStructure *last = static_cast<VkBaseOutStructure *>(native_features.pNext);
+		while (last->pNext) {
+			last = last->pNext;
+		}
+		last->pNext = static_cast<VkBaseOutStructure *>(create_info_next);
+		create_info_next = native_features.pNext;
+	}
+#endif
 
 	VkPhysicalDeviceVulkan11Features vulkan_1_1_features = {};
 	VkPhysicalDevice16BitStorageFeaturesKHR storage_features = {};
@@ -2698,6 +2748,16 @@ Vector<uint8_t> RenderingDeviceDriverVulkan::texture_get_data(TextureID p_textur
 	return image_data;
 }
 
+bool RenderingDeviceDriverVulkan::texture_supports_sampled_color_samples(DataFormat p_format, TextureSamples p_samples) {
+	const VkSampleCountFlagBits samples = RD_TO_VK_SAMPLE_COUNT[p_samples];
+	if (_ensure_supported_sample_count(p_samples) != samples) {
+		return false;
+	}
+	VkImageFormatProperties properties = {};
+	return vkGetPhysicalDeviceImageFormatProperties(physical_device, RD_TO_VK_FORMAT[p_format], VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, &properties) == VK_SUCCESS && (properties.sampleCounts & samples);
+}
+
 BitField<RDD::TextureUsageBits> RenderingDeviceDriverVulkan::texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) {
 	if (p_format >= DATA_FORMAT_ASTC_4x4_SFLOAT_BLOCK && p_format <= DATA_FORMAT_ASTC_12x12_SFLOAT_BLOCK && !enabled_device_extension_names.has(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME)) {
 		// Formats that were introduced later with extensions must not reach vkGetPhysicalDeviceFormatProperties if the extension isn't available. This means it's not supported.
@@ -3494,10 +3554,20 @@ bool RenderingDeviceDriverVulkan::command_buffer_begin_secondary(CommandBufferID
 }
 
 void RenderingDeviceDriverVulkan::command_buffer_end(CommandBufferID p_cmd_buffer) {
-	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
-	vkEndCommandBuffer(command_buffer->vk_command_buffer);
+	ERR_FAIL_COND_MSG(!command_buffer_end_external(p_cmd_buffer), "Failed to end the Vulkan command buffer.");
 }
 
+bool RenderingDeviceDriverVulkan::command_buffer_end_external(CommandBufferID p_cmd_buffer) {
+	return vkEndCommandBuffer(reinterpret_cast<const CommandBufferInfo *>(p_cmd_buffer.id)->vk_command_buffer) == VK_SUCCESS;
+}
+
+uint64_t RenderingDeviceDriverVulkan::command_buffer_get_native_handle(CommandBufferID p_cmd_buffer) const {
+	return uint64_t(reinterpret_cast<const CommandBufferInfo *>(p_cmd_buffer.id)->vk_command_buffer);
+}
+
+uint64_t RenderingDeviceDriverVulkan::get_device_proc_address_function() const {
+	return uint64_t(context_driver->functions_get().GetDeviceProcAddr);
+}
 void RenderingDeviceDriverVulkan::command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) {
 	thread_local LocalVector<VkCommandBuffer> secondary_command_buffers;
 	CommandBufferInfo *command_buffer = (CommandBufferInfo *)(p_cmd_buffer.id);
@@ -7367,6 +7437,8 @@ uint64_t RenderingDeviceDriverVulkan::limit_get(Limit p_limit) {
 
 uint64_t RenderingDeviceDriverVulkan::api_trait_get(ApiTrait p_trait) {
 	switch (p_trait) {
+		case API_TRAIT_SUPPORTS_FRAGMENT_STORAGE_WRITES:
+			return requested_device_features.fragmentStoresAndAtomics;
 		case API_TRAIT_TEXTURE_TRANSFER_ALIGNMENT:
 			return (uint64_t)MAX((uint64_t)16, physical_device_properties.limits.optimalBufferCopyOffsetAlignment);
 		case API_TRAIT_SHADER_CHANGE_INVALIDATION:

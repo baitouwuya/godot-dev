@@ -145,18 +145,16 @@ SMAA::~SMAA() {
 	smaa.blend_shader.version_free(smaa.blend_shader_version);
 }
 
-void SMAA::allocate_render_targets(Ref<RenderSceneBuffersRD> p_render_buffers) {
-	Size2i full_size = p_render_buffers->get_internal_size();
-
+void SMAA::allocate_render_targets(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_scope, Size2i p_size) {
 	// As we're not clearing these, and render buffers will return the cached texture if it already exists,
 	// we don't first check has_texture here.
 
-	p_render_buffers->create_texture(RB_SCOPE_SMAA, RB_EDGES, RD::DATA_FORMAT_R8G8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, full_size, 1, 1, true, true);
-	p_render_buffers->create_texture(RB_SCOPE_SMAA, RB_BLEND, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, full_size, 1, 1, true, true);
-	p_render_buffers->create_texture(RB_SCOPE_SMAA, RB_STENCIL, smaa.stencil_format, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, full_size, 1, 1, true, true);
+	p_render_buffers->create_texture(p_scope, RB_EDGES, RD::DATA_FORMAT_R8G8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, p_size, 1, 1, true, true);
+	p_render_buffers->create_texture(p_scope, RB_BLEND, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, p_size, 1, 1, true, true);
+	p_render_buffers->create_texture(p_scope, RB_STENCIL, smaa.stencil_format, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, RD::TEXTURE_SAMPLES_1, p_size, 1, 1, true, true);
 }
 
-void SMAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, RID p_dst_framebuffer, bool p_use_debanding) {
+void SMAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, RID p_dst_framebuffer, bool p_use_debanding, Size2i p_size) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -166,7 +164,7 @@ void SMAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_colo
 	memset(&smaa.weight_push_constant, 0, sizeof(SMAAWeightPushConstant));
 	memset(&smaa.blend_push_constant, 0, sizeof(SMAABlendPushConstant));
 
-	Size2i size = p_render_buffers->get_internal_size();
+	const Size2i size = p_size;
 	Size2 inv_size = Size2(1.0f / (float)size.x, 1.0f / (float)size.y);
 
 	smaa.edge_push_constant.inv_size[0] = inv_size.x;
@@ -184,10 +182,11 @@ void SMAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_colo
 
 	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 
-	allocate_render_targets(p_render_buffers);
-	RID edges_tex = p_render_buffers->get_texture(RB_SCOPE_SMAA, RB_EDGES);
-	RID blend_tex = p_render_buffers->get_texture(RB_SCOPE_SMAA, RB_BLEND);
-	RID stencil_buffer = p_render_buffers->get_texture(RB_SCOPE_SMAA, RB_STENCIL);
+	const StringName scope = size == p_render_buffers->get_internal_size() ? RB_SCOPE_SMAA : SNAME("SMAA Upscaled");
+	allocate_render_targets(p_render_buffers, scope, size);
+	RID edges_tex = p_render_buffers->get_texture(scope, RB_EDGES);
+	RID blend_tex = p_render_buffers->get_texture(scope, RB_BLEND);
+	RID stencil_buffer = p_render_buffers->get_texture(scope, RB_STENCIL);
 
 	RID edges_framebuffer = FramebufferCacheRD::get_singleton()->get_cache(edges_tex, stencil_buffer);
 	RID blend_framebuffer = FramebufferCacheRD::get_singleton()->get_cache(blend_tex, stencil_buffer);

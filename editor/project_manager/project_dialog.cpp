@@ -505,6 +505,12 @@ void ProjectDialog::_renderer_selected() {
 				String::utf8("\n•  ") + TTR("Uses RenderingDevice backend.") +
 				String::utf8("\n•  ") + TTR("Slower rendering of simple scenes."));
 		rd_error = !rendering_device_supported;
+	} else if (renderer_type == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+		renderer_info->set_text(
+				String::utf8("•  ") + TTR("Experimental desktop renderer using Vulkan, Direct3D 12 or Metal.") +
+				String::utf8("\n•  ") + TTR("Combines deferred lighting with forward rendering.") +
+				String::utf8("\n•  ") + TTR("Dynamic RadianceGI and reflections."));
+		rd_error = !rendering_device_supported;
 	} else if (renderer_type == "mobile") {
 		renderer_info->set_text(
 				String::utf8("•  ") + TTR("Supports desktop + mobile platforms.") +
@@ -581,6 +587,10 @@ void ProjectDialog::ok_pressed() {
 
 		if (renderer_type == "forward_plus") {
 			project_features.push_back("Forward Plus");
+		} else if (renderer_type == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+			project_features.push_back("Hybrid Deferred");
+			initial_settings["rendering/renderer/rendering_method.mobile"] = "mobile";
+			initial_settings["rendering/renderer/rendering_method.web"] = "gl_compatibility";
 		} else if (renderer_type == "mobile") {
 			project_features.push_back("Mobile");
 		} else if (renderer_type == "gl_compatibility") {
@@ -1122,6 +1132,16 @@ ProjectDialog::ProjectDialog() {
 		default_renderer_type = EditorSettings::get_singleton()->get_setting("project_manager/default_renderer");
 	}
 
+#if !defined(VULKAN_ENABLED) && !defined(D3D12_ENABLED) && !defined(METAL_ENABLED)
+	if (default_renderer_type == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+#ifdef RD_ENABLED
+		default_renderer_type = "forward_plus";
+#else
+		default_renderer_type = "gl_compatibility";
+#endif
+	}
+#endif
+
 	Button *rs_button = memnew(CheckBox);
 	rs_button->set_button_group(renderer_button_group);
 	rs_button->set_text(TTRC("Forward+"));
@@ -1158,16 +1178,28 @@ ProjectDialog::ProjectDialog() {
 	rs_button->set_meta(SNAME("rendering_method"), "gl_compatibility");
 	rs_button->connect(SceneStringName(pressed), callable_mp(this, &ProjectDialog::_renderer_selected));
 	rvb->add_child(rs_button);
-	LinkButton *ri_link = memnew(LinkButton);
-	ri_link->set_text(TTRC("More information"));
-	ri_link->set_uri(GODOT_VERSION_DOCS_URL "/tutorials/rendering/renderers.html");
-	ri_link->set_h_size_flags(Control::SIZE_SHRINK_CENTER);
-	rvb->add_child(ri_link);
 #if defined(GLES3_ENABLED)
 	if (default_renderer_type == "gl_compatibility") {
 		rs_button->set_pressed(true);
 	}
 #endif
+#if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED) || defined(METAL_ENABLED)
+	rs_button = memnew(CheckBox);
+	rs_button->set_button_group(renderer_button_group);
+	rs_button->set_text(TTRC("Hybrid Deferred"));
+	rs_button->set_accessibility_name(TTRC("Renderer:"));
+	rs_button->set_meta(SNAME("rendering_method"), OS::RENDERING_METHOD_HYBRID_DEFERRED);
+	rs_button->connect(SceneStringName(pressed), callable_mp(this, &ProjectDialog::_renderer_selected));
+	rvb->add_child(rs_button);
+	if (default_renderer_type == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+		rs_button->set_pressed(true);
+	}
+#endif
+	LinkButton *ri_link = memnew(LinkButton);
+	ri_link->set_text(TTRC("More information"));
+	ri_link->set_uri(GODOT_VERSION_DOCS_URL "/tutorials/rendering/renderers.html");
+	ri_link->set_h_size_flags(Control::SIZE_SHRINK_CENTER);
+	rvb->add_child(ri_link);
 	rshc->add_child(memnew(VSeparator));
 
 	// Right hand side, used for text explaining each choice.

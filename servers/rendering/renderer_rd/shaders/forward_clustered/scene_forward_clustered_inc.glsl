@@ -11,9 +11,17 @@
 #include "../cluster_data_inc.glsl"
 #include "../decal_data_inc.glsl"
 #include "../oct_inc.glsl"
+#ifdef MODE_RENDER_GBUFFER
+#if !defined(HYBRID_DEFERRED) || !defined(MOTION_VECTORS) || defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(USE_LIGHTMAP) || defined(MODE_SEPARATE_SPECULAR) || defined(USE_VERTEX_LIGHTING)
+#error Invalid clustered G-buffer variant
+#endif
+#endif
+#if defined(MODE_RENDER_GBUFFER) || defined(DEFERRED_DIRECT)
+#include "../hybrid_deferred/gbuffer_inc.glsl"
+#endif
 #include "../scene_data_inc.glsl"
 
-#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RENDER_SDF) || defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_VOXEL_GI) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RENDER_SDF) || defined(MODE_CACHE_CAPTURE) || defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_VOXEL_GI) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
 #ifndef NORMAL_USED
 #define NORMAL_USED
 #endif
@@ -23,6 +31,16 @@
 #define TANGENT_USED
 #endif
 
+#ifdef DEFERRED_DIRECT
+#include "../hybrid_deferred/lighting_push_inc.glsl"
+uint sc_packed_0() {
+	return params.sc_packed_0;
+}
+
+uint sc_packed_1() {
+	return params.sc_packed_1;
+}
+#else
 layout(push_constant, std430) uniform DrawCall {
 	uint instance_index;
 	uint uv_offset;
@@ -73,6 +91,8 @@ uint sc_packed_1() {
 }
 
 #endif
+
+#endif // DEFERRED_DIRECT
 
 bool sc_use_forward_gi() {
 	return ((sc_packed_0() >> 0) & 1U) != 0;
@@ -413,12 +433,24 @@ layout(set = 1, binding = 12 + 9) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_RE
 layout(set = 1, binding = 12 + 10) uniform sampler SAMPLER_NEAREST_WITH_MIPMAPS_ANISOTROPIC_REPEAT;
 layout(set = 1, binding = 12 + 11) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_REPEAT;
 
-#ifdef MODE_RENDER_SDF
+#if defined(HYBRID_DEFERRED) && !defined(MODE_RENDER_SDF) && !defined(MODE_CACHE_CAPTURE)
+#define CACHE_AMBIENT_SET 1
+#define CACHE_AMBIENT_BINDING 37
+#include "../hybrid_deferred/cache_ambient_inc.glsl"
+#endif
 
+#if defined(MODE_RENDER_SDF) || defined(MODE_CACHE_CAPTURE)
+
+#ifdef MODE_CACHE_CAPTURE
+#ifndef CACHE_VERTEX_STAGE
+#include "../hybrid_deferred/cache_capture_inc.glsl"
+#endif
+#else
 layout(r16ui, set = 1, binding = 24) uniform restrict writeonly uimage3D albedo_volume_grid;
 layout(r32ui, set = 1, binding = 25) uniform restrict writeonly uimage3D emission_grid;
 layout(r32ui, set = 1, binding = 26) uniform restrict writeonly uimage3D emission_aniso_grid;
 layout(r32ui, set = 1, binding = 27) uniform restrict uimage3D geom_facing_grid;
+#endif
 
 //still need to be present for shaders that use it, so remap them to something
 #define depth_buffer shadow_atlas
@@ -505,9 +537,11 @@ vec3 get_energy_compensation(vec3 f0, float env) {
 
 /* Set 2 Skeleton & Instancing (can change per item) */
 
+#ifndef DEFERRED_DIRECT
 layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+#endif
 
 /* Set 3 User Material */

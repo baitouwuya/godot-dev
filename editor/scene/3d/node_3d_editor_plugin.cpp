@@ -3251,8 +3251,12 @@ void Node3DEditorViewport::_notification(int p_what) {
 						disabled_tooltip = TTR("This debug draw mode is only supported when using the Forward+ or Mobile renderer.");
 						break;
 					case SupportedRenderingMethods::FORWARD_PLUS:
-						disabled = OS::get_singleton()->get_current_rendering_method() == "gl_compatibility" || OS::get_singleton()->get_current_rendering_method() == "mobile";
-						disabled_tooltip = TTR("This debug draw mode is only supported when using the Forward+ renderer.");
+						disabled = !OS::get_singleton()->is_clustered_rendering_method();
+						disabled_tooltip = TTR("This debug draw mode requires the Forward+ or Hybrid Deferred renderer.");
+						break;
+					case SupportedRenderingMethods::HYBRID_DEFERRED:
+						disabled = !OS::get_singleton()->is_hybrid_deferred();
+						disabled_tooltip = TTR("This debug draw mode requires the Hybrid Deferred renderer.");
 						break;
 				}
 
@@ -4664,7 +4668,15 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 		case VIEW_DISPLAY_DEBUG_CLUSTER_REFLECTION_PROBES:
 		case VIEW_DISPLAY_DEBUG_OCCLUDERS:
 		case VIEW_DISPLAY_MOTION_VECTORS:
-		case VIEW_DISPLAY_INTERNAL_BUFFER: {
+		case VIEW_DISPLAY_INTERNAL_BUFFER:
+		case VIEW_DISPLAY_HYBRID_GBUFFER_ALBEDO:
+		case VIEW_DISPLAY_HYBRID_GBUFFER_NORMALS:
+		case VIEW_DISPLAY_HYBRID_MATERIAL_ROUTE:
+		case VIEW_DISPLAY_HYBRID_RADIANCE_HIZ:
+		case VIEW_DISPLAY_HYBRID_WORLD_CACHE:
+		case VIEW_DISPLAY_HYBRID_DIFFUSE_GI:
+		case VIEW_DISPLAY_HYBRID_SPECULAR_REFLECTIONS:
+		case VIEW_DISPLAY_HYBRID_HISTORY_CONFIDENCE: {
 			static const int display_options[] = {
 				VIEW_DISPLAY_NORMAL,
 				VIEW_DISPLAY_WIREFRAME,
@@ -4695,6 +4707,14 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				VIEW_DISPLAY_DEBUG_OCCLUDERS,
 				VIEW_DISPLAY_MOTION_VECTORS,
 				VIEW_DISPLAY_INTERNAL_BUFFER,
+				VIEW_DISPLAY_HYBRID_GBUFFER_ALBEDO,
+				VIEW_DISPLAY_HYBRID_GBUFFER_NORMALS,
+				VIEW_DISPLAY_HYBRID_MATERIAL_ROUTE,
+				VIEW_DISPLAY_HYBRID_RADIANCE_HIZ,
+				VIEW_DISPLAY_HYBRID_WORLD_CACHE,
+				VIEW_DISPLAY_HYBRID_DIFFUSE_GI,
+				VIEW_DISPLAY_HYBRID_SPECULAR_REFLECTIONS,
+				VIEW_DISPLAY_HYBRID_HISTORY_CONFIDENCE,
 				VIEW_MAX
 			};
 			static const Viewport::DebugDraw debug_draw_modes[] = {
@@ -4727,6 +4747,14 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				Viewport::DEBUG_DRAW_OCCLUDERS,
 				Viewport::DEBUG_DRAW_MOTION_VECTORS,
 				Viewport::DEBUG_DRAW_INTERNAL_BUFFER,
+				Viewport::DEBUG_DRAW_HYBRID_GBUFFER_ALBEDO,
+				Viewport::DEBUG_DRAW_HYBRID_GBUFFER_NORMALS,
+				Viewport::DEBUG_DRAW_HYBRID_MATERIAL_ROUTE,
+				Viewport::DEBUG_DRAW_HYBRID_RADIANCE_HIZ,
+				Viewport::DEBUG_DRAW_HYBRID_WORLD_CACHE,
+				Viewport::DEBUG_DRAW_HYBRID_DIFFUSE_GI,
+				Viewport::DEBUG_DRAW_HYBRID_SPECULAR_REFLECTIONS,
+				Viewport::DEBUG_DRAW_HYBRID_HISTORY_CONFIDENCE,
 			};
 
 			for (int idx = 0; display_options[idx] != VIEW_MAX; idx++) {
@@ -6873,6 +6901,23 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 			TTRC("Represents motion vectors with colored lines in the direction of motion. Gray dots represent areas with no per-pixel motion."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Internal Buffer"), VIEW_DISPLAY_INTERNAL_BUFFER, SupportedRenderingMethods::FORWARD_PLUS_MOBILE,
 			TTRC("Shows the scene rendered in linear colorspace before any tonemapping or post-processing."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("G-Buffer Albedo"), VIEW_DISPLAY_HYBRID_GBUFFER_ALBEDO, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows the base color of deferred materials."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("G-Buffer Normals"), VIEW_DISPLAY_HYBRID_GBUFFER_NORMALS, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows view-space shading normals of deferred materials."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Material Route"), VIEW_DISPLAY_HYBRID_MATERIAL_ROUTE, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Green: deferred. Amber: forward opaque. Magenta: transparent pass."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Radiance Hi-Z"), VIEW_DISPLAY_HYBRID_RADIANCE_HIZ, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows the reverse-Z hierarchy used for screen tracing."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("World Radiance Cache"), VIEW_DISPLAY_HYBRID_WORLD_CACHE, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows horizontal slices through the four radiance cache cascades."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Diffuse GI"), VIEW_DISPLAY_HYBRID_DIFFUSE_GI, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows the filtered diffuse RadianceGI signal."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Specular Reflections"), VIEW_DISPLAY_HYBRID_SPECULAR_REFLECTIONS, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows the filtered RadianceGI reflection signal."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("History Confidence"), VIEW_DISPLAY_HYBRID_HISTORY_CONFIDENCE, SupportedRenderingMethods::HYBRID_DEFERRED,
+			TTRC("Shows accepted temporal history length for diffuse (red) and specular (green)."));
+
 	view_display_menu->get_popup()->add_submenu_node_item(TTRC("Display Advanced..."), display_submenu, VIEW_DISPLAY_ADVANCED);
 
 	view_display_menu->get_popup()->add_separator();

@@ -1,0 +1,409 @@
+/**************************************************************************/
+/*  radiance_gi.cpp                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "radiance_gi.h"
+
+#include "hybrid_buffers.h"
+
+#include "core/config/engine.h"
+#include "core/config/project_settings.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/atrous_filter.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/probe_filter.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/probe_integrate.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/probe_place.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/probe_trace.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/radiance_hiz.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/reflection_classify.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/reflection_trace.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/temporal_filter.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+
+namespace RendererRD {
+
+struct RadianceGI::Kernels {
+	enum Pass {
+		HIZ_BASE,
+		HIZ_MSAA,
+		HIZ_STEREO,
+		HIZ_STEREO_MSAA,
+		HIZ_MIP_1,
+		HIZ_MIP_2,
+		HIZ_MIP_3,
+		HIZ_MIP_4,
+		CAPTURE,
+		PLACE,
+		TRACE_LOW,
+		TRACE_MEDIUM,
+		TRACE_HIGH,
+		FILTER,
+		INTEGRATE,
+		CLASSIFY,
+		REFLECT,
+		REFLECT_MSAA,
+		REFLECT_STEREO,
+		REFLECT_STEREO_MSAA,
+		TEMPORAL_DIFFUSE,
+		TEMPORAL_SPECULAR,
+		ATROUS_DIFFUSE,
+		ATROUS_SPECULAR,
+		PASS_COUNT,
+	};
+	RadianceHizShaderRD hiz;
+	ProbePlaceShaderRD place;
+	ProbeTraceShaderRD trace;
+	ProbeFilterShaderRD filter;
+	ProbeIntegrateShaderRD integrate;
+	ReflectionClassifyShaderRD classify;
+	ReflectionTraceShaderRD reflect;
+	TemporalFilterShaderRD temporal;
+	AtrousFilterShaderRD atrous;
+	ShaderRD *programs[9] = { &hiz, &place, &trace, &filter, &integrate, &classify, &reflect, &temporal, &atrous };
+	RID versions[9];
+	RID shaders[PASS_COUNT];
+	RID pipelines[PASS_COUNT];
+
+	bool dispatch(uint32_t p_pass, Size2i p_groups, const LocalVector<RD::Uniform> &p_uniforms,
+			const void *p_push = nullptr, uint32_t p_push_size = 0, RID p_cache_set = RID(), uint32_t p_slices = 1) const {
+		RD *rd = RD::get_singleton();
+		if (pipelines[p_pass].is_null()) {
+			return false;
+		}
+		RID set = UniformSetCacheRD::get_singleton()->get_cache_vec(shaders[p_pass], 0, p_uniforms);
+		if (set.is_null()) {
+			return false;
+		}
+		// Close each producer before using its textures as SRVs, including mip
+		// views of the same image. Each list has a single push-constant layout.
+		const RD::ComputeListID list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, pipelines[p_pass]);
+		rd->compute_list_bind_uniform_set(list, set, 0);
+		if (p_cache_set.is_valid()) {
+			rd->compute_list_bind_uniform_set(list, p_cache_set, 1);
+		}
+		if (p_push_size > 0) {
+			rd->compute_list_set_push_constant(list, p_push, p_push_size);
+		}
+		rd->compute_list_dispatch(list, p_groups.x, p_groups.y, p_slices);
+		rd->compute_list_end();
+		return true;
+	}
+
+	bool dispatch_indirect(uint32_t p_pass, RID p_indirect_buffer, std::initializer_list<RD::Uniform> p_uniforms,
+			const void *p_push = nullptr, uint32_t p_push_size = 0, RID p_cache_set = RID()) const {
+		RD *rd = RD::get_singleton();
+		if (pipelines[p_pass].is_null() || p_indirect_buffer.is_null()) {
+			return false;
+		}
+		LocalVector<RD::Uniform> uniforms;
+		for (const RD::Uniform &uniform : p_uniforms) {
+			uniforms.push_back(uniform);
+		}
+		RID set = UniformSetCacheRD::get_singleton()->get_cache_vec(shaders[p_pass], 0, uniforms);
+		if (set.is_null()) {
+			return false;
+		}
+		const RD::ComputeListID list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, pipelines[p_pass]);
+		rd->compute_list_bind_uniform_set(list, set, 0);
+		if (p_cache_set.is_valid()) {
+			rd->compute_list_bind_uniform_set(list, p_cache_set, 1);
+		}
+		if (p_push_size > 0) {
+			rd->compute_list_set_push_constant(list, p_push, p_push_size);
+		}
+		rd->compute_list_dispatch_indirect(list, p_indirect_buffer, 0);
+		rd->compute_list_end();
+		return true;
+	}
+};
+
+bool RadianceGI::is_enabled() {
+	return GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/enabled");
+}
+
+int RadianceGI::quality() {
+	return CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/quality")), 0, 2);
+}
+
+bool RadianceGI::is_half_resolution() {
+	return bool(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/half_resolution"));
+}
+
+float RadianceGI::max_trace_distance() {
+	return CLAMP(float(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/max_trace_distance")), 0.5f, 256.0f);
+}
+
+float RadianceGI::indirect_energy() {
+	return CLAMP(float(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/indirect_energy")), 0.0f, 4.0f);
+}
+
+float RadianceGI::bounce_intensity() {
+	return CLAMP(float(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/bounce_intensity")), 0.0f, 0.95f);
+}
+
+void RadianceGI::init(bool p_sky_array) {
+	kernels = memnew(Kernels);
+	Kernels &k = *kernels;
+	const String ms = "\n#define MULTISAMPLED\n";
+	const String vr = "\n#define USE_MULTIVIEW\n";
+	const String sky = p_sky_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "";
+	const String specular = "\n#define MODE_SPECULAR\n";
+	k.hiz.initialize(Vector<String>{ "", ms, vr, vr + ms, "\n#define MIP_COUNT 1\n", "\n#define MIP_COUNT 2\n", "\n#define MIP_COUNT 3\n", "\n#define MIP_COUNT 4\n", "\n#define MODE_CAPTURE\n" });
+	k.place.initialize(Vector<String>{ "" });
+	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAYS_16\n", "\n#define PROBE_RAYS_32\n", "\n#define PROBE_RAYS_64\n" }, sky);
+	k.filter.initialize(Vector<String>{ "" });
+	k.integrate.initialize(Vector<String>{ "" }, sky);
+	k.classify.initialize(Vector<String>{ "" });
+	k.reflect.initialize(Vector<String>{ "", ms, vr, vr + ms }, sky);
+	k.temporal.initialize(Vector<String>{ "", specular });
+	k.atrous.initialize(Vector<String>{ "", specular });
+	const int variant_counts[] = { 9, 1, 3, 1, 1, 1, 4, 2, 2 };
+	uint32_t slot = 0;
+	for (uint32_t i = 0; i < 9; ++i) {
+		k.versions[i] = k.programs[i]->version_create();
+		for (int variant = 0; variant < variant_counts[i]; ++variant, ++slot) {
+			k.shaders[slot] = k.programs[i]->version_get_shader(k.versions[i], variant);
+			if (k.shaders[slot].is_valid()) {
+				k.pipelines[slot] = RD::get_singleton()->compute_pipeline_create(k.shaders[slot]);
+			}
+		}
+	}
+}
+
+void RadianceGI::free() {
+	if (!kernels) {
+		return;
+	}
+	for (RID pipeline : kernels->pipelines) {
+		if (pipeline.is_valid()) {
+			RD::get_singleton()->free_rid(pipeline);
+		}
+	}
+	for (uint32_t i = 0; i < 9; ++i) {
+		kernels->programs[i]->version_free(kernels->versions[i]);
+	}
+	memdelete(kernels);
+	kernels = nullptr;
+}
+
+static RD::Uniform texture(uint32_t p_binding, RID p_rid) {
+	return RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, p_binding, p_rid);
+}
+
+static RD::Uniform image(uint32_t p_binding, RID p_rid) {
+	return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_rid);
+}
+
+bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, uint32_t p_eye, RID p_depth) {
+	RadianceCache *cache = p_buffers.get_world_cache();
+	const Size2i size = p_data.render_buffers->get_internal_size();
+	// Avoid quarter-pixel starvation when an upscaler (e.g. FSR2 at 720p) already reduced internal resolution.
+	const bool half_res = is_half_resolution() && size.x > 1280 && size.y > 800;
+	if (!kernels || !is_enabled() || !cache || cache->get_radiance().is_null() || !p_buffers.allocate_radiance(p_eye, half_res)) {
+		return false;
+	}
+	HybridBuffers::View &eye = p_buffers.views[p_eye];
+	const HybridBuffers::History &previous = eye.history[eye.read_index];
+	const HybridBuffers::History &current = eye.history[eye.read_index ^ 1];
+	const Size2i tiles = (size + Size2i(7, 7)) / 8;
+	const Size2i signal_groups = (eye.signal_size + Size2i(7, 7)) / 8;
+	const bool multiview = p_data.render_buffers->get_view_count() > 1;
+	const RenderSceneDataRD &scene = *p_data.scene_data;
+	const Projection projection = multiview ? scene.get_view_projection(p_eye) : scene.get_cam_projection();
+	const Projection &unjittered = multiview ? scene.view_projection[p_eye] : scene.cam_projection;
+	const Transform3D &camera = scene.cam_transform;
+	const Vector3 offset = multiview ? scene.view_eye_offset[p_eye] : Vector3();
+	// RenderingDevice uses an empty region to mean the full framebuffer. Compute passes need the explicit extent.
+	const Rect2i region = p_data.render_region == Rect2i() ? Rect2i(Point2i(), size) : p_data.render_region;
+	const uint64_t frame = Engine::get_singleton()->get_frames_drawn();
+	const float exposure = cache->get_frame().exposure_normalization;
+	const float max_distance = max_trace_distance();
+	bool same_projection = true;
+	for (uint32_t column = 0; column < 4; ++column) {
+		same_projection = same_projection && eye.previous_unjittered.columns[column].is_equal_approx(unjittered.columns[column]);
+	}
+	const bool history_valid = eye.history_valid && eye.last_frame + 1 == frame && eye.previous_region == region && same_projection &&
+			camera.origin.distance_to(eye.previous_camera.origin) < MIN(max_distance * 0.25f, 3.0f) && camera.basis.get_column(2).dot(eye.previous_camera.basis.get_column(2)) > 0.85f &&
+			camera.basis.get_column(1).dot(eye.previous_camera.basis.get_column(1)) > 0.85f;
+	HybridGPU::RadianceGIUniforms uniforms = {};
+	MaterialStorage::store_camera(projection, uniforms.projection);
+	MaterialStorage::store_camera(projection.inverse(), uniforms.inverse_projection);
+	MaterialStorage::store_camera(Projection(camera), uniforms.inverse_view);
+	const Projection previous_vp = get_view_projection(eye.previous_projection, eye.previous_camera, camera.origin);
+	MaterialStorage::store_camera(previous_vp, uniforms.previous_view_projection);
+	MaterialStorage::store_camera(eye.previous_projection.inverse(), uniforms.previous_inverse_projection);
+	uniforms.region[0] = region.position.x;
+	uniforms.region[1] = region.position.y;
+	uniforms.region[2] = region.size.x;
+	uniforms.region[3] = region.size.y;
+	uniforms.jitter[0] = scene.taa_jitter.x;
+	uniforms.jitter[1] = scene.taa_jitter.y;
+	uniforms.jitter[2] = eye.previous_jitter.x;
+	uniforms.jitter[3] = eye.previous_jitter.y;
+	uniforms.settings[0] = max_distance;
+	uniforms.settings[1] = eye.previous_exposure;
+	uniforms.settings[2] = history_valid ? exposure / eye.previous_exposure : 1.0f;
+	uniforms.settings[3] = float(eye.signal_scale);
+	uniforms.state[0] = p_buffers.get_metadata_count();
+	uniforms.state[1] = history_valid;
+	uniforms.state[2] = uint32_t(frame);
+	uniforms.state[3] = 1u << p_data.render_buffers->get_texture_samples();
+	uniforms.eye_offset[0] = offset.x;
+	uniforms.eye_offset[1] = offset.y;
+	uniforms.eye_offset[2] = offset.z;
+	if (region.size.x <= 0 || region.size.y <= 0 || RD::get_singleton()->buffer_update(eye.frame_uniforms, 0, sizeof(uniforms), &uniforms) != OK) {
+		return false;
+	}
+	const auto mrt = [&](HybridBuffers::Attachment p_attachment) { return p_buffers.get_mrt(p_attachment); };
+	const uint32_t source_variant = (multiview ? 2 : 0) + (uniforms.state[3] > 1);
+	const uint32_t source_push[] = { 0, p_eye };
+	const RD::Uniform ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, eye.frame_uniforms);
+	Kernels &k = *kernels;
+	RD::get_singleton()->capture_timestamp("Hybrid GI Hi-Z");
+	LocalVector<RD::Uniform> base_uniforms = { ubo, texture(1, p_depth), texture(2, mrt(HybridBuffers::NORMALS)), texture(3, mrt(HybridBuffers::SURFACE)), texture(4, mrt(HybridBuffers::METADATA_INDEX)),
+		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers.get_metadata_buffer()), image(7, eye.hiz_mips[0]), image(8, current.geometry) };
+	if (source_variant != 0) {
+		base_uniforms.push_back(texture(5, mrt(HybridBuffers::VELOCITY)));
+		base_uniforms.push_back(image(9, eye.motion));
+	}
+	if (!k.dispatch(Kernels::HIZ_BASE + source_variant, tiles, base_uniforms, source_push, sizeof(source_push))) {
+		return false;
+	}
+	// Each group owns 8x8 cells of the first output, plus any trailing
+	// partial group. Bind exactly the written mip views, including the tail.
+	for (uint32_t level = 1; level < eye.hiz_mips.size(); level += 4) {
+		const uint32_t levels = MIN(4u, uint32_t(eye.hiz_mips.size()) - level);
+		const Size2i groups(MAX(1, size.x >> (level + 3)), MAX(1, size.y >> (level + 3)));
+		LocalVector<RD::Uniform> mip_uniforms = { texture(0, eye.hiz_mips[level - 1]) };
+		for (uint32_t i = 0; i < levels; ++i) {
+			mip_uniforms.push_back(image(1 + i, eye.hiz_mips[level + i]));
+		}
+		if (!k.dispatch(Kernels::HIZ_MIP_1 + levels - 1, groups, mip_uniforms)) {
+			return false;
+		}
+	}
+	const RD::Uniform depth = texture(1, eye.hiz);
+	const RD::Uniform geometry = texture(2, current.geometry);
+	const RD::Uniform velocity = texture(3, eye.motion);
+	const RD::Uniform previous_geometry = texture(4, previous.geometry);
+	const RD::Uniform previous_radiance = texture(5, previous.radiance);
+	const auto cache_set = [&](uint32_t p_pass) {
+		RD::Uniform sky(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, cache->get_sky_sampler());
+		sky.append_id(cache->get_sky_texture());
+		return UniformSetCacheRD::get_singleton()->get_cache(k.shaders[p_pass], 1,
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, cache->get_frame_buffer()), texture(1, cache->get_surface()), texture(2, cache->get_occupancy()), texture(3, cache->get_radiance()), sky);
+	};
+	const uint32_t zero_indirect[4] = { 0, 1, 1, 0 };
+	if (RD::get_singleton()->buffer_update(eye.probe_indirect, 0, sizeof(zero_indirect), zero_indirect) != OK ||
+			RD::get_singleton()->buffer_update(eye.reflection_indirect, 0, sizeof(zero_indirect), zero_indirect) != OK) {
+		return false;
+	}
+	const Size2i probe_groups = (eye.probe_tiles + Size2i(7, 7)) / 8;
+	const uint32_t trace_pass = Kernels::TRACE_LOW + uint32_t(quality());
+	const RID trace_set = cache_set(trace_pass);
+	const RID reflection_set = cache_set(Kernels::REFLECT + source_variant);
+	const auto storage = [](uint32_t p_binding, RID p_rid) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid); };
+	RD::get_singleton()->capture_timestamp("Hybrid GI Probe Place+Trace");
+	if (trace_set.is_null() || reflection_set.is_null() ||
+			!k.dispatch(Kernels::PLACE, eye.probe_tiles, { ubo, texture(1, current.geometry), image(2, current.placement), storage(3, eye.probe_list), storage(4, eye.probe_indirect) }) ||
+			!k.dispatch_indirect(trace_pass, eye.probe_indirect, { ubo, depth, geometry, velocity, previous_geometry, previous_radiance,
+					texture(6, current.placement), image(7, eye.probe_sh[0]), storage(8, eye.probe_list), texture(9, previous.placement) }, nullptr, 0, trace_set)) {
+		return false;
+	}
+	RD::get_singleton()->capture_timestamp("Hybrid GI Probe Filter+Integrate");
+	const RID receivers = cache_set(Kernels::INTEGRATE);
+	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[0]), image(4, eye.probe_sh[1]), texture(5, eye.hiz) }, nullptr, 0, RID(), 2) ||
+			!k.dispatch(Kernels::INTEGRATE, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[1]), texture(4, eye.hiz), image(5, eye.raw[0]) }, nullptr, 0, receivers)) {
+		return false;
+	}
+	const int passes = CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/denoiser_passes")), 0, 5);
+	for (uint32_t signal = 0; signal < 2; ++signal) {
+		if (signal == 1) {
+			RD::get_singleton()->capture_timestamp("Hybrid GI Reflections");
+			const RID final_specular = passes ? eye.raw[1] : current.signal[1];
+			if (!k.dispatch(Kernels::CLASSIFY, signal_groups, { ubo, texture(1, current.geometry), texture(2, eye.filtered[0]), image(3, final_specular), image(4, current.moments[1]), storage(5, eye.reflection_tiles), storage(6, eye.reflection_indirect) }) ||
+					!k.dispatch_indirect(Kernels::REFLECT + source_variant, eye.reflection_indirect,
+							{ ubo, depth, geometry, velocity, previous_geometry, previous_radiance, texture(6, mrt(HybridBuffers::NORMALS)), image(7, eye.raw[1]), image(8, eye.hit_distance), texture(9, eye.filtered[0]), storage(10, eye.reflection_tiles) },
+							multiview ? source_push : nullptr, multiview ? sizeof(source_push) : 0, reflection_set)) {
+				return false;
+			}
+		}
+		RD::get_singleton()->capture_timestamp(signal == 0 ? "Hybrid GI Denoise Diffuse" : "Hybrid GI Denoise Specular");
+		const RD::Uniform g = texture(1, current.geometry);
+		const RD::Uniform m = texture(2, eye.motion);
+		const RD::Uniform old_g = texture(3, previous.geometry);
+		const RD::Uniform raw = texture(4, eye.raw[signal]);
+		const RD::Uniform history = texture(5, previous.signal[signal]);
+		const RD::Uniform old_m = texture(6, previous.moments[signal]);
+		const RD::Uniform output = image(8, current.signal[signal]);
+		const RD::Uniform moments = image(9, current.moments[signal]);
+		const RD::Uniform active_tiles = storage(10, eye.reflection_tiles);
+		const bool filtered = signal == 0 ?
+				k.dispatch(Kernels::TEMPORAL_DIFFUSE, signal_groups, { ubo, g, m, old_g, raw, history, old_m, output, moments }) :
+				k.dispatch_indirect(Kernels::TEMPORAL_SPECULAR, eye.reflection_indirect, { ubo, g, m, old_g, raw, history, old_m, texture(7, eye.hit_distance), output, moments, active_tiles });
+		if (!filtered) {
+			return false;
+		}
+		RID source = current.signal[signal];
+		for (int pass = 0; pass < passes; ++pass) {
+			const int step = 1 << pass;
+			// Temporal consumed raw. Ping-pong backwards from that destination
+			// so both lobes can share one temporary, for any pass count.
+			const RID target = ((passes - pass) & 1) ? eye.raw[signal] : eye.wavelet;
+			const RD::Uniform statistics = texture(3, current.moments[signal]);
+			const bool denoised = signal == 0 ?
+					k.dispatch(Kernels::ATROUS_DIFFUSE, signal_groups, { ubo, g, texture(2, source), statistics, image(4, target) }, &step, sizeof(step)) :
+					k.dispatch_indirect(Kernels::ATROUS_SPECULAR, eye.reflection_indirect, { ubo, g, texture(2, source), statistics, image(4, target), active_tiles }, &step, sizeof(step));
+			if (!denoised) {
+				return false;
+			}
+			source = target;
+		}
+		eye.filtered[signal] = source;
+	}
+	eye.last_frame = frame;
+	eye.previous_camera = camera;
+	eye.previous_projection = projection;
+	eye.previous_unjittered = unjittered;
+	eye.previous_region = region;
+	eye.previous_jitter = scene.taa_jitter;
+	eye.previous_exposure = exposure;
+	return true;
+}
+
+bool RadianceGI::capture(HybridBuffers &p_buffers, uint32_t p_eye, uint32_t p_sample) {
+	const HybridBuffers::View &eye = p_buffers.views[p_eye];
+	const Size2i tiles = (p_buffers.buffers->get_internal_size() + Size2i(7, 7)) / 8;
+	return kernels->dispatch(Kernels::CAPTURE, tiles, { RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, eye.frame_uniforms), texture(1, p_buffers.lighting.scene_radiance), texture(2, eye.motion), image(3, eye.history[eye.read_index ^ 1].radiance) }, &p_sample, sizeof(p_sample));
+}
+
+} // namespace RendererRD

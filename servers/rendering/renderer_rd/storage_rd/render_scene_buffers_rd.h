@@ -83,6 +83,7 @@ private:
 	// The internal size of the textures we render 3D to in case we render at a lower resolution and upscale
 	Size2i internal_size = Size2i(0, 0);
 	RSE::ViewportScaling3DMode scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
+	RendererRD::TemporalUpscaler *temporal_upscaler = nullptr;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
 	RSE::ViewportAnisotropicFiltering anisotropic_filtering_level = RSE::VIEWPORT_ANISOTROPY_4X;
@@ -200,6 +201,7 @@ public:
 	void cleanup();
 	virtual void configure(const RenderSceneBuffersConfiguration *p_config) override;
 	void configure_for_reflections(const Size2i p_reflection_size);
+	RendererRD::TemporalUpscaler *get_temporal_upscaler() const override { return temporal_upscaler; }
 	virtual void set_fsr_sharpness(float p_fsr_sharpness) override;
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) override;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) override;
@@ -225,7 +227,7 @@ public:
 	void clear_context(const StringName &p_context);
 
 	// Allocate shared buffers
-	void allocate_blur_textures();
+	StringName allocate_blur_textures(Size2i p_size = Size2i());
 
 	// Custom data
 	bool has_custom_data(const StringName &p_name);

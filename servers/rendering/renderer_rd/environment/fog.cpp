@@ -30,7 +30,10 @@
 
 #include "fog.h"
 
+#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
+#include "servers/rendering/renderer_rd/hybrid_deferred/radiance_cache.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -317,6 +320,7 @@ ALBEDO = vec3(1.0);
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FILTER\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_FOG\n", false));
 				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_COPY\n", false));
+				volumetric_fog_modes.push_back(ShaderRD::VariantDefine(shader_group, base_define + "\n#define MODE_DENSITY\n#define ENABLE_WORLD_CACHE\n", false));
 				shader_group++;
 			}
 		}
@@ -324,8 +328,13 @@ ALBEDO = vec3(1.0);
 		volumetric_fog.process_shader.initialize(volumetric_fog_modes, defines);
 		volumetric_fog.process_shader.enable_group(_get_fog_shader_group());
 
+		const int cache_variant = _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_WORLD_CACHE);
+		const bool hybrid = OS::get_singleton()->is_hybrid_deferred();
+		if (!hybrid) {
+			volumetric_fog.process_shader.set_variant_enabled(cache_variant, false);
+		}
 		volumetric_fog.process_shader_version = volumetric_fog.process_shader.version_create();
-		for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX; i++) {
+		for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX - !hybrid; i++) {
 			volumetric_fog.process_pipelines[i].create_compute_pipeline(volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(i)));
 		}
 		volumetric_fog.params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(VolumetricFogShader::ParamsUBO));
@@ -1028,7 +1037,21 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		}
 	}
 
-	bool using_sdfgi = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001 && RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_enabled(p_settings.env) && (p_settings.sdfgi.is_valid());
+	RID cache_set;
+	const RadianceCache *cache = p_settings.world_cache;
+	if (cache && cache->get_radiance().is_valid() && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001f) {
+		const int variant = _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_WORLD_CACHE);
+		const RID shader = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, variant);
+		if (shader.is_valid()) {
+			cache_set = UniformSetCacheRD::get_singleton()->get_cache(shader, 1,
+					RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, cache->get_frame_buffer()),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, cache->get_surface()),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, cache->get_radiance()),
+					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, cache->get_occupancy()));
+		}
+	}
+	const bool using_cache = cache_set.is_valid();
+	bool using_sdfgi = !using_cache && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001 && RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_enabled(p_settings.env) && (p_settings.sdfgi.is_valid());
 
 	if (using_sdfgi) {
 		if (fog->sdfgi_uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(fog->sdfgi_uniform_set)) {
@@ -1122,15 +1145,15 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.cam_rotation[0] = p_cam_transform.basis[0][0];
 	params.cam_rotation[1] = p_cam_transform.basis[1][0];
 	params.cam_rotation[2] = p_cam_transform.basis[2][0];
-	params.cam_rotation[3] = 0;
+	params.cam_rotation[3] = using_cache ? p_cam_transform.origin.x : 0.0f;
 	params.cam_rotation[4] = p_cam_transform.basis[0][1];
 	params.cam_rotation[5] = p_cam_transform.basis[1][1];
 	params.cam_rotation[6] = p_cam_transform.basis[2][1];
-	params.cam_rotation[7] = 0;
+	params.cam_rotation[7] = using_cache ? p_cam_transform.origin.y : 0.0f;
 	params.cam_rotation[8] = p_cam_transform.basis[0][2];
 	params.cam_rotation[9] = p_cam_transform.basis[1][2];
 	params.cam_rotation[10] = p_cam_transform.basis[2][2];
-	params.cam_rotation[11] = 0;
+	params.cam_rotation[11] = using_cache ? p_cam_transform.origin.z : 0.0f;
 	params.filter_axis = 0;
 	params.max_voxel_gi_instances = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.001 ? p_voxel_gi_count : 0;
 	params.temporal_frame = RSG::rasterizer->get_frame_number() % VolumetricFog::MAX_TEMPORAL_FRAMES;
@@ -1173,15 +1196,24 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[using_sdfgi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY].get_rid());
+	const auto density_variant = using_cache ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_WORLD_CACHE :
+			using_sdfgi ? VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_SDFGI : VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY;
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, volumetric_fog.process_pipelines[density_variant].get_rid());
 
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->gi_dependent_sets.process_uniform_set_density, 0);
 
-	if (using_sdfgi) {
+	if (using_cache) {
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, cache_set, 1);
+	} else if (using_sdfgi) {
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, fog->sdfgi_uniform_set, 1);
 	}
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, fog->width, fog->height, fog->depth);
-	RD::get_singleton()->compute_list_add_barrier(compute_list);
+	if (using_cache) {
+		RD::get_singleton()->compute_list_end();
+		compute_list = RD::get_singleton()->compute_list_begin();
+	} else {
+		RD::get_singleton()->compute_list_add_barrier(compute_list);
+	}
 
 	// Copy fog to history buffer
 	if (RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_temporal_reprojection(p_settings.env)) {

@@ -37,6 +37,7 @@
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+#include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_deferred_rd.h"
 #include "servers/rendering/rendering_server_types.h"
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
@@ -316,6 +317,36 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 
 RendererCompositorRD *RendererCompositorRD::singleton = nullptr;
 
+void RendererCompositorRD::preflight_rendering_method(const RenderingDevice &p_rd) {
+	OS *os = OS::get_singleton();
+	const String method = os->get_current_rendering_method();
+	if (method == "mobile") {
+		return;
+	}
+
+	const uint64_t textures = p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
+	String reason;
+	if (textures < 48) {
+		reason = vformat("clustered rendering requires 48 textures per stage, found %d", textures);
+	} else if (os->is_hybrid_deferred()) {
+		reason = RendererRD::HybridDeferredRD::get_unsupported_reason(p_rd);
+	} else if (!OS::is_clustered_rendering_method(method)) {
+		ERR_PRINT(vformat("Cannot instantiate RenderingDevice-based renderer '%s'. Falling back to Forward+.", method));
+		os->set_current_rendering_method("forward_plus", OS::RENDERING_SOURCE_FALLBACK);
+	}
+
+	if (!reason.is_empty()) {
+		// Forward+ also needs storage-capable render buffers. Mobile does not.
+		const String message = vformat("Cannot use '%s': %s. Falling back to Mobile.", method, reason);
+		if (os->is_hybrid_deferred()) {
+			ERR_PRINT(message);
+		} else {
+			WARN_PRINT(message);
+		}
+		os->set_current_rendering_method("mobile", OS::RENDERING_SOURCE_FALLBACK);
+	}
+}
+
 RendererCompositorRD::RendererCompositorRD() {
 	uniform_set_cache = memnew(UniformSetCacheRD);
 	framebuffer_cache = memnew(FramebufferCacheRD);
@@ -374,20 +405,14 @@ RendererCompositorRD::RendererCompositorRD() {
 	canvas = memnew(RendererCanvasRenderRD());
 	texture_storage->_tex_blit_shader_initialize();
 
-	String rendering_method = OS::get_singleton()->get_current_rendering_method();
-	uint64_t textures_per_stage = RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
-
-	if (rendering_method == "mobile" || textures_per_stage < 48) {
-		if (rendering_method == "forward_plus") {
-			WARN_PRINT_ONCE("Platform supports less than 48 textures per stage which is less than required by the Clustered renderer. Defaulting to Mobile renderer.");
-		}
-		scene = memnew(RendererSceneRenderImplementation::RenderForwardMobile());
-	} else if (rendering_method == "forward_plus") {
-		scene = memnew(RendererSceneRenderImplementation::RenderForwardClustered());
+	// The main device completed preflight before any renderer or shader was constructed.
+	using namespace RendererSceneRenderImplementation;
+	if (OS::get_singleton()->is_clustered_rendering_method()) {
+		using Mode = RenderForwardClustered::RenderingMode;
+		const Mode mode = OS::get_singleton()->is_hybrid_deferred() ? Mode::HYBRID_DEFERRED : Mode::FORWARD_PLUS;
+		scene = memnew(RenderForwardClustered(mode));
 	} else {
-		// Fall back to our high end renderer.
-		ERR_PRINT(vformat("Cannot instantiate RenderingDevice-based renderer with renderer type '%s'. Defaulting to Forward+ renderer.", rendering_method));
-		scene = memnew(RendererSceneRenderImplementation::RenderForwardClustered());
+		scene = memnew(RenderForwardMobile());
 	}
 
 	scene->init();

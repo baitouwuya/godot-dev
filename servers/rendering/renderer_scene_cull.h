@@ -1138,6 +1138,19 @@ public:
 	template <bool p_fade_check>
 	_FORCE_INLINE_ int _visibility_range_check(InstanceVisibilityData &r_vis_data, const Vector3 &p_camera_pos, uint64_t p_viewport_mask);
 
+	struct WorldGather {
+		const Scenario *scenario;
+		const LocalVector<AABB> *regions;
+		uint32_t layers;
+		struct Chunk {
+			RendererSceneRender::WorldRegionResult result;
+			LocalVector<RID> meshes;
+		};
+		LocalVector<Chunk> chunks;
+	};
+	void _gather_world_chunk(uint32_t p_index, WorldGather *p_gather);
+	void _gather_world(const Ref<RenderSceneBuffers> &p_buffers, Scenario *p_scenario, const Vector3 &p_camera, uint32_t p_layers);
+
 	struct CullData {
 		Cull *cull = nullptr;
 		Scenario *scenario = nullptr;

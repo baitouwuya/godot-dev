@@ -40,6 +40,7 @@
 #include "servers/rendering/renderer_canvas_cull.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_scene_occlusion_cull.h"
+#include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_method.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -146,13 +147,20 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			float scaling_3d_scale = p_viewport->scaling_3d_scale;
 			RSE::ViewportScaling3DMode scaling_3d_mode = p_viewport->scaling_3d_mode;
 			const bool upscaler_available = p_viewport->fsr_enabled;
+			const bool uses_temporal_upscaler = RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode);
+			const auto *temporal_upscaler = uses_temporal_upscaler ? RSG::rasterizer->get_scene()->get_temporal_upscaler(scaling_3d_mode) : nullptr;
+			const RendererRD::TemporalUpscalerCapabilities capabilities = temporal_upscaler ? temporal_upscaler->get_capabilities() : RendererRD::TemporalUpscalerCapabilities();
+			if (uses_temporal_upscaler && !capabilities.supports_viewport(p_viewport->transparent_bg)) {
+				WARN_PRINT_ONCE("The requested temporal upscaler is unavailable for this renderer, device or transparent viewport. Using bilinear 3D scaling.");
+				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+			}
 
 			if ((!upscaler_available || RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_SPATIAL) &&
 					scaling_3d_scale >= (1.0 - EPSILON) && scaling_3d_scale <= (1.0 + EPSILON)) {
 				// No 3D scaling for spatial modes? Ignore scaling mode, this just introduces overhead.
 				// - Mobile can't perform optimal path
 				// - FSR does an extra pass (or 2 extra passes if 2D-MSAA is enabled)
-				// Scaling = 1.0 on FSR2 and MetalFX temporal has benefits
+				// Temporal upscalers can perform anti-aliasing at native resolution.
 				scaling_3d_scale = 1.0;
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 			}
@@ -251,6 +259,19 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 					render_height = target_height;
 					break;
 				default:
+					if (RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode)) {
+						target_width = p_viewport->size.width;
+						target_height = p_viewport->size.height;
+						render_width = MAX(target_width * scaling_3d_scale, 1.0);
+						render_height = MAX(target_height * scaling_3d_scale, 1.0);
+						if (!capabilities.supports_size(Size2i(render_width, render_height), Size2i(target_width, target_height))) {
+							WARN_PRINT_ONCE("The viewport resolution is outside the temporal upscaler's limits. Using bilinear 3D scaling.");
+							scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+							render_width = MIN(render_width, 16384);
+							render_height = MIN(render_height, 16384);
+						}
+						break;
+					}
 					// This is an unknown mode.
 					WARN_PRINT_ONCE(vformat("Unknown scaling mode: %d. Disabling 3D resolution scaling.", scaling_3d_mode));
 					scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
@@ -265,15 +286,18 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			const RSE::ViewportScaling3DType scaling_type = RSE::scaling_3d_mode_type(scaling_3d_mode);
 			bool use_taa = p_viewport->use_taa;
 			if (use_taa && scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-				WARN_PRINT_ONCE("FSR 2 or MetalFX Temporal is not compatible with TAA. Disabling TAA internally.");
+				WARN_PRINT_ONCE("Temporal 3D upscaling already applies temporal anti-aliasing. Disabling the separate TAA pass internally.");
 				use_taa = false;
 			}
 
 			uint32_t jitter_phase_count = 0;
 			if (scaling_type == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-				// Implementation has been copied from ffxFsr2GetJitterPhaseCount.
-				// Also used for MetalFX Temporal scaling.
-				jitter_phase_count = uint32_t(8.0f * std::pow(float(target_width) / render_width, 2.0f));
+				if (temporal_upscaler) {
+					jitter_phase_count = temporal_upscaler->get_jitter_phase_count(render_width, target_width);
+				} else {
+					// FSR 2 jitter phase count, also used for MetalFX Temporal.
+					jitter_phase_count = uint32_t(8.0f * std::pow(float(target_width) / render_width, 2.0f));
+				}
 			} else if (use_taa) {
 				// Default jitter count for TAA.
 				jitter_phase_count = 16;
@@ -284,7 +308,8 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 
 			// At resolution scales lower than 1.0, use negative texture mipmap bias
 			// to compensate for the loss of sharpness.
-			const float texture_mipmap_bias = std::log2(MIN(scaling_3d_scale, 1.0)) + p_viewport->texture_mipmap_bias;
+			const float texture_mipmap_bias = p_viewport->texture_mipmap_bias +
+					(RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode) ? 0.0f : std::log2(MIN(scaling_3d_scale, 1.0)));
 
 			RenderSceneBuffersConfiguration rb_config;
 			rb_config.set_render_target(p_viewport->render_target);
@@ -1000,6 +1025,9 @@ void RendererViewport::viewport_initialize(RID p_rid) {
 	viewport->viewport_render_direct_to_screen = false;
 
 	viewport->fsr_enabled = !RSG::rasterizer->is_low_end() && !viewport->disable_3d;
+	if (_viewport_requires_motion_vectors(viewport)) {
+		num_viewports_with_motion_vectors++;
+	}
 }
 
 #ifndef XR_DISABLED
@@ -1023,25 +1051,26 @@ void RendererViewport::viewport_set_use_xr(RID p_viewport, bool p_use_xr) {
 #endif // !XR_DISABLED
 
 void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode) {
+	ERR_FAIL_INDEX(int(p_mode), RSE::VIEWPORT_SCALING_3D_MODE_MAX);
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 	const String rendering_method = OS::get_singleton()->get_current_rendering_method();
-	if (rendering_method != "forward_plus") {
+	if (!OS::is_clustered_rendering_method(rendering_method)) {
 		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR) {
-			WARN_PRINT_ONCE_ED("FSR1 3D scaling is only available when using the Forward+ renderer.");
+			WARN_PRINT_ONCE_ED("FSR1 3D scaling is only available when using the Forward+ or Hybrid Deferred renderer.");
 			return;
 		}
 		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2) {
-			WARN_PRINT_ONCE_ED("FSR2 3D scaling is only available when using the Forward+ renderer.");
+			WARN_PRINT_ONCE_ED("FSR2 3D scaling is only available when using the Forward+ or Hybrid Deferred renderer.");
 			return;
 		}
 		if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL) {
-			WARN_PRINT_ONCE_ED("MetalFX Temporal 3D scaling is only available when using the Forward+ renderer.");
+			WARN_PRINT_ONCE_ED("MetalFX Temporal 3D scaling is only available when using the Forward+ or Hybrid Deferred renderer.");
 			return;
 		}
 	}
 	if (rendering_method == "gl_compatibility" && p_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL) {
-		WARN_PRINT_ONCE_ED("MetalFX Spatial 3D scaling is only available when using the Forward+ or Mobile renderer.");
+		WARN_PRINT_ONCE_ED("MetalFX Spatial 3D scaling is only available when using the Forward+, Hybrid Deferred or Mobile renderer.");
 		return;
 	}
 
@@ -1122,8 +1151,11 @@ void RendererViewport::_viewport_set_size(Viewport *p_viewport, int p_width, int
 }
 
 bool RendererViewport::_viewport_requires_motion_vectors(Viewport *p_viewport) {
-	return p_viewport->use_taa ||
-			RSE::scaling_3d_mode_type(p_viewport->scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ||
+	const RSE::ViewportScaling3DMode mode = p_viewport->scaling_3d_mode;
+	const bool temporal_scaling = RSE::scaling_3d_mode_type(mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL &&
+			(!RSE::scaling_3d_mode_uses_temporal_upscaler(mode) || RSG::rasterizer->get_scene()->get_temporal_upscaler(mode));
+	// RadianceGI needs temporal geometry even without temporal anti-aliasing or upscaling.
+	return (!p_viewport->disable_3d && OS::get_singleton()->is_hybrid_deferred()) || p_viewport->use_taa || temporal_scaling ||
 			p_viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS || p_viewport->force_motion_vectors;
 }
 
@@ -1254,9 +1286,10 @@ void RendererViewport::viewport_set_prev_camera_data(RID p_viewport, const Rende
 	}
 }
 
-const RendererSceneRender::CameraData *RendererViewport::viewport_get_prev_camera_data(RID p_viewport) {
+const RendererSceneRender::CameraData *RendererViewport::viewport_get_prev_camera_data(RID p_viewport, uint64_t &r_frame) {
 	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL_V(viewport, nullptr);
+	r_frame = viewport->prev_camera_data_frame;
 	return &viewport->prev_camera_data;
 }
 
@@ -1288,14 +1321,34 @@ void RendererViewport::viewport_set_disable_3d(RID p_viewport, bool p_disable) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
+	const bool motion_vectors_before = _viewport_requires_motion_vectors(viewport);
 	viewport->disable_3d = p_disable;
+	const bool motion_vectors_after = _viewport_requires_motion_vectors(viewport);
+	if (motion_vectors_before != motion_vectors_after) {
+		num_viewports_with_motion_vectors += motion_vectors_after ? 1 : -1;
+	}
+}
+
+uint64_t RendererViewport::viewport_get_temporal_history_version(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, 0);
+	return viewport->temporal_history_version;
+}
+
+void RendererViewport::viewport_reset_temporal_upscaler_history(RID p_viewport) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->temporal_history_version++;
 }
 
 void RendererViewport::viewport_attach_camera(RID p_viewport, RID p_camera) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 
-	viewport->camera = p_camera;
+	if (viewport->camera != p_camera) {
+		viewport->camera = p_camera;
+		viewport->temporal_history_version++;
+	}
 }
 
 void RendererViewport::viewport_set_scenario(RID p_viewport, RID p_scenario) {
@@ -1306,7 +1359,10 @@ void RendererViewport::viewport_set_scenario(RID p_viewport, RID p_scenario) {
 		RSG::scene->scenario_remove_viewport_visibility_mask(viewport->scenario, p_viewport);
 	}
 
-	viewport->scenario = p_scenario;
+	if (viewport->scenario != p_scenario) {
+		viewport->scenario = p_scenario;
+		viewport->temporal_history_version++;
+	}
 	if (viewport->use_occlusion_culling) {
 		RendererSceneOcclusionCull::get_singleton()->buffer_set_scenario(p_viewport, p_scenario);
 	}
@@ -1355,6 +1411,9 @@ void RendererViewport::viewport_set_transparent_background(RID p_viewport, bool 
 
 	RSG::texture_storage->render_target_set_transparent(viewport->render_target, p_enabled);
 	viewport->transparent_bg = p_enabled;
+	if (RSE::scaling_3d_mode_uses_temporal_upscaler(viewport->scaling_3d_mode)) {
+		_configure_3d_render_buffers(viewport);
+	}
 }
 
 void RendererViewport::viewport_set_global_canvas_transform(RID p_viewport, const Transform2D &p_transform) {
@@ -1435,7 +1494,7 @@ void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::Viewpor
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
 	if (OS::get_singleton()->get_current_rendering_method() == "gl_compatibility" && p_mode != RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED) {
-		WARN_PRINT_ONCE_ED("Screen-space AA is only available when using the Forward+ or Mobile renderer.");
+		WARN_PRINT_ONCE_ED("Screen-space AA is only available when using the Forward+, Hybrid Deferred or Mobile renderer.");
 		return;
 	}
 
@@ -1449,8 +1508,8 @@ void RendererViewport::viewport_set_screen_space_aa(RID p_viewport, RSE::Viewpor
 void RendererViewport::viewport_set_use_taa(RID p_viewport, bool p_use_taa) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
-	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus") {
-		WARN_PRINT_ONCE_ED("TAA is only available when using the Forward+ renderer.");
+	if (!OS::get_singleton()->is_clustered_rendering_method()) {
+		WARN_PRINT_ONCE_ED("TAA is only available when using the Forward+ or Hybrid Deferred renderer.");
 		return;
 	}
 

@@ -97,6 +97,10 @@ public:
 	virtual ~RenderSceneBuffersConfiguration() {}
 };
 
+namespace RendererRD {
+class TemporalUpscaler;
+}
+
 class RenderSceneBuffers : public RefCounted {
 	GDCLASS(RenderSceneBuffers, RefCounted);
 
@@ -110,6 +114,7 @@ public:
 	virtual void configure(const RenderSceneBuffersConfiguration *p_config) = 0;
 
 	// for those settings that are unlikely to require buffers to be recreated, we'll add setters
+	virtual RendererRD::TemporalUpscaler *get_temporal_upscaler() const { return nullptr; }
 	virtual void set_fsr_sharpness(float p_fsr_sharpness) = 0;
 	virtual void set_texture_mipmap_bias(float p_texture_mipmap_bias) = 0;
 	virtual void set_anisotropic_filtering_level(RSE::ViewportAnisotropicFiltering p_anisotropic_filtering_level) = 0;

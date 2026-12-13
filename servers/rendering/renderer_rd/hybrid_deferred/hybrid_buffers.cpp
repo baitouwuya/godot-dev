@@ -1,0 +1,348 @@
+/**************************************************************************/
+/*  hybrid_buffers.cpp                                                    */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "hybrid_buffers.h"
+
+#include "core/math/math_funcs_binary.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+
+namespace RendererRD {
+
+bool HybridBuffers::supports_samples(RD::TextureSamples p_samples) {
+	if (p_samples == RD::TEXTURE_SAMPLES_1) {
+		return true;
+	}
+	for (RD::DataFormat format : { FORMATS[ALBEDO_METALLIC], FORMATS[NORMALS], FORMATS[EMISSION], FORMATS[METADATA_INDEX], FORMATS[VELOCITY] }) {
+		if (!RD::get_singleton()->texture_supports_sampled_color_samples(format, p_samples)) {
+			return false;
+		}
+	}
+	return p_samples <= RD::TEXTURE_SAMPLES_8;
+}
+
+RD::FramebufferFormatID HybridBuffers::get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage) {
+	Vector<RD::AttachmentFormat> attachments;
+	RD::AttachmentFormat attachment;
+	attachment.samples = p_samples;
+	attachment.usage_flags = MRT_USAGE;
+	for (RD::DataFormat format : FORMATS) {
+		attachment.format = format;
+		attachments.push_back(attachment);
+	}
+	const bool msaa = p_samples != RD::TEXTURE_SAMPLES_1;
+	attachment.format = RenderSceneBuffersRD::get_depth_format(false, msaa, p_storage);
+	attachment.usage_flags = RenderSceneBuffersRD::get_depth_usage_bits(false, msaa, p_storage);
+	attachments.push_back(attachment);
+	return RD::get_singleton()->framebuffer_format_create(attachments, p_views);
+}
+
+void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
+	free_data();
+	ERR_FAIL_NULL(p_buffers);
+	if (p_buffers->get_render_target().is_null()) {
+		return; // Reflection probes have no viewport depth target.
+	}
+	if (!supports_samples(p_buffers->get_texture_samples())) {
+		WARN_PRINT_ONCE("Hybrid Deferred: exact sampled MRT sample count unavailable; keeping this viewport on clustered forward shading.");
+		return;
+	}
+	world_cache.instantiate();
+	buffers = p_buffers;
+	views.resize(buffers->get_view_count());
+	const StringName labels[MRT_COUNT] = { SNAME("albedo_metallic"), SNAME("normals"), SNAME("surface"), SNAME("emission"), SNAME("metadata_index"), SNAME("velocity") };
+	for (uint32_t i = 0; i < MRT_COUNT; i++) {
+		// Match the prepass depth sample count. Never average integer IDs via a hardware resolve.
+		layered_mrt[i] = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, labels[i], FORMATS[i], MRT_USAGE, buffers->get_texture_samples());
+		if (layered_mrt[i].is_null()) {
+			free_data();
+			return;
+		}
+		for (uint32_t v = 0; v < views.size(); v++) {
+			views[v].mrt[i] = buffers->get_texture_slice(RB_SCOPE_HYBRID_DEFERRED, labels[i], v, 0);
+			if (views[v].mrt[i].is_null()) {
+				free_data();
+				return;
+			}
+		}
+	}
+	if (buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1) {
+		auto scratch = [this](const StringName &p_name, RD::DataFormat p_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
+			return buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, p_format, MRT_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
+		};
+		lighting.diffuse_transmittance = scratch(SNAME("diffuse_transmittance"));
+		lighting.specular_metallic = scratch(SNAME("specular_metallic"));
+		lighting.motion_coverage = scratch(SNAME("motion_coverage"));
+		lighting.scene_radiance = scratch(SNAME("scene_radiance"), RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
+		if (lighting.diffuse_transmittance.is_null() || lighting.specular_metallic.is_null() || lighting.motion_coverage.is_null() || lighting.scene_radiance.is_null()) {
+			free_data();
+			return;
+		}
+	}
+	empty_geometry = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("empty_geometry"), RD::DATA_FORMAT_R32G32B32A32_UINT, HISTORY_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(1, 1), 1);
+	// A valid descriptor even for a sky-only view.
+	if (empty_geometry.is_null() || !upload_metadata()) {
+		free_data();
+	}
+}
+
+bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
+	View &view = views[p_view];
+	const Size2i size = buffers->get_internal_size();
+	const uint32_t target_scale = p_half_resolution && size.x >= 2 && size.y >= 2 ? 2 : 1;
+	const Size2i target_signal_size = target_scale == 2 ? Size2i((size.x + 1) / 2, (size.y + 1) / 2) : size;
+	if (view.allocated && view.signal_scale == target_scale && view.signal_size == target_signal_size) {
+		return true;
+	}
+	const Size2i probe_tiles = (size + Size2i(15, 15)) / 16;
+	const Size2i signal_groups = (target_signal_size + Size2i(7, 7)) / 8;
+	const String prefix = "radiance_eye_" + itos(p_view) + "_";
+	const String sig_prefix = prefix + (target_scale == 2 ? "h_" : "f_");
+	const auto texture = [&](const String &p_prefix, const String &p_name, RD::DataFormat p_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT, Size2i p_size = Size2i(), uint32_t p_layers = 1, uint32_t p_mips = 1, uint32_t p_usage = HISTORY_USAGE) {
+		const StringName name = p_prefix + p_name;
+		return buffers->has_texture(RB_SCOPE_HYBRID_DEFERRED, name) ? buffers->get_texture(RB_SCOPE_HYBRID_DEFERRED, name) :
+				buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, name, p_format, p_usage, RD::TEXTURE_SAMPLES_1, p_size, p_layers, p_mips);
+	};
+	if (!view.allocated) {
+		const uint32_t mip_count = Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RF) + 1;
+		view.hiz = texture(prefix, "hiz", RD::DATA_FORMAT_R32_SFLOAT, size, 1, mip_count);
+		if (view.hiz.is_null()) {
+			return false;
+		}
+		view.hiz_mips.resize(mip_count);
+		for (uint32_t mip = 0; mip < mip_count; ++mip) {
+			view.hiz_mips[mip] = buffers->get_texture_slice(RB_SCOPE_HYBRID_DEFERRED, StringName(prefix + "hiz"), 0, mip);
+			if (view.hiz_mips[mip].is_null()) {
+				return false;
+			}
+		}
+		const bool msaa = buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1;
+		// Mono single-sample already has a 2D velocity SRV. MSAA needs the
+		// selected sample index, and XR inputs are array SRVs even per eye.
+		view.motion = msaa || views.size() > 1 ? texture(prefix, "motion") : layered_mrt[VELOCITY];
+		// One resolved grid followed by a ring of unfiltered quadrature batches.
+		// Keep eight array layers (two anchors x four coefficients) on all devices.
+		constexpr int probe_batches = 8;
+		const Size2i atlas(probe_tiles.x * (1 + probe_batches), probe_tiles.y);
+		view.probe_sh[0] = texture(prefix, "probe_sh_batches", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
+		view.probe_sh[1] = texture(prefix, "probe_sh_1", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, probe_tiles, 8);
+		if (view.frame_uniforms.is_null()) {
+			view.frame_uniforms = RD::get_singleton()->uniform_buffer_create(sizeof(HybridGPU::RadianceGIUniforms));
+		}
+		if (view.probe_list.is_null()) {
+			const uint32_t max_probes = MAX(1u, uint32_t(probe_tiles.x * probe_tiles.y * 2));
+			view.probe_list = RD::get_singleton()->storage_buffer_create(max_probes * sizeof(uint32_t));
+		}
+		if (view.probe_indirect.is_null()) {
+			view.probe_indirect = RD::get_singleton()->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		}
+		if (view.motion.is_null() || view.probe_sh[0].is_null() || view.probe_sh[1].is_null() ||
+				view.frame_uniforms.is_null() || view.probe_list.is_null() || view.probe_indirect.is_null()) {
+			return false;
+		}
+		view.probe_tiles = probe_tiles;
+		for (uint32_t i = 0; i < 2; ++i) {
+			History &history = view.history[i];
+			const String index = itos(i);
+			// Single-sample writes the original packed capture format directly.
+			// Only the masked MSAA resolve needs storage image support.
+			history.radiance = msaa ? texture(prefix, "scene_" + index) :
+					texture(prefix, "scene_" + index, RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, size, 1, 1, MRT_USAGE);
+			history.geometry = texture(prefix, "geometry_" + index, RD::DATA_FORMAT_R32G32B32A32_UINT);
+			history.placement = texture(prefix, "placement_" + index, RD::DATA_FORMAT_R32_UINT, probe_tiles, 2);
+			if (history.radiance.is_null() || history.geometry.is_null() || history.placement.is_null()) {
+				return false;
+			}
+		}
+	}
+	if (view.reflection_tiles.is_valid()) {
+		RD::get_singleton()->free_rid(view.reflection_tiles);
+		view.reflection_tiles = RID();
+	}
+	const uint32_t max_refl_tiles = MAX(1u, uint32_t(signal_groups.x * signal_groups.y));
+	view.reflection_tiles = RD::get_singleton()->storage_buffer_create(max_refl_tiles * sizeof(uint32_t));
+	if (view.reflection_indirect.is_null()) {
+		view.reflection_indirect = RD::get_singleton()->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	}
+	view.hit_distance = texture(sig_prefix, "hit_distance", RD::DATA_FORMAT_R32_SFLOAT, target_signal_size);
+	view.wavelet = texture(sig_prefix, "wavelet", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
+	if (view.wavelet.is_null() || view.hit_distance.is_null() || view.reflection_tiles.is_null() || view.reflection_indirect.is_null()) {
+		return false;
+	}
+	for (uint32_t i = 0; i < 2; ++i) {
+		History &history = view.history[i];
+		const String index = itos(i);
+		view.raw[i] = texture(sig_prefix, "raw_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
+		for (uint32_t j = 0; j < 2; ++j) {
+			const String suffix = index + "_" + itos(j);
+			history.signal[j] = texture(sig_prefix, "signal_" + suffix, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
+			history.moments[j] = texture(sig_prefix, "moments_" + suffix, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
+			if (history.signal[j].is_null() || history.moments[j].is_null()) {
+				return false;
+			}
+		}
+		if (view.raw[i].is_null()) {
+			return false;
+		}
+	}
+	if (view.allocated && view.signal_scale != target_scale) {
+		view.history_valid = false;
+	}
+	view.signal_scale = target_scale;
+	view.signal_size = target_signal_size;
+	view.allocated = true;
+	return true;
+}
+
+RID HybridBuffers::get_radiance_diffuse(uint32_t p_view) const {
+	return p_view < views.size() && views[p_view].history_valid ? views[p_view].filtered[0] : RID();
+}
+
+RID HybridBuffers::get_radiance_specular(uint32_t p_view) const {
+	return p_view < views.size() && views[p_view].history_valid ? views[p_view].filtered[1] : RID();
+}
+
+RID HybridBuffers::get_radiance_hiz(uint32_t p_view) const {
+	return p_view < views.size() && views[p_view].history_valid ? views[p_view].hiz : RID();
+}
+
+RID HybridBuffers::get_radiance_confidence(uint32_t p_view, bool p_specular) const {
+	return p_view < views.size() && views[p_view].history_valid ? views[p_view].history[views[p_view].read_index].moments[p_specular] : RID();
+}
+
+void HybridBuffers::free_data() {
+	world_cache.unref();
+	if (metadata.is_valid()) {
+		RD::get_singleton()->free_rid(metadata);
+		metadata = RID();
+	}
+	metadata_staging.reset();
+	metadata_capacity = 0;
+	metadata_count = 0;
+	for (const View &view : views) {
+		for (RID id : { view.frame_uniforms, view.probe_list, view.probe_indirect, view.reflection_tiles, view.reflection_indirect }) {
+			if (id.is_valid()) {
+				RD::get_singleton()->free_rid(id);
+			}
+		}
+	}
+	views.clear();
+	lighting = {};
+	empty_geometry = RID();
+	for (RID &attachment : layered_mrt) {
+		attachment = RID();
+	}
+	if (buffers) {
+		// Releases slices and invalidates all dependent FramebufferCacheRD entries.
+		buffers->clear_context(RB_SCOPE_HYBRID_DEFERRED);
+		buffers = nullptr;
+	}
+}
+
+// Query depth at draw time: an XR swapchain can replace the depth override.
+RID HybridBuffers::get_framebuffer() const {
+	ERR_FAIL_NULL_V(buffers, RID());
+	const RID depth = buffers->get_texture_samples() == RD::TEXTURE_SAMPLES_1 ? buffers->get_depth_texture() : buffers->get_depth_msaa();
+	if (depth.is_null()) {
+		return RID();
+	}
+	const RD::TextureFormat format = RD::get_singleton()->texture_get_format(depth);
+	const Size2i size = buffers->get_internal_size();
+	if (!(format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) || !(format.usage_bits & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+			format.samples != buffers->get_texture_samples() || format.array_layers != views.size() || format.width != uint32_t(size.x) || format.height != uint32_t(size.y)) {
+		// A swapchain depth override may be attachment-only. Do not bind it as an SRV.
+		return RID();
+	}
+	if (buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(views.size(), layered_mrt[ALBEDO_METALLIC], layered_mrt[NORMALS],
+				layered_mrt[SURFACE], layered_mrt[EMISSION], layered_mrt[METADATA_INDEX], layered_mrt[VELOCITY], depth, buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE));
+	}
+	return _get_framebuffer(views.size(), layered_mrt, depth);
+}
+
+RID HybridBuffers::get_view_framebuffer(uint32_t p_view) const {
+	ERR_FAIL_UNSIGNED_INDEX_V(p_view, views.size(), RID());
+	const RID *mrt = views[p_view].mrt;
+	const RID depth = buffers->get_texture_samples() == RD::TEXTURE_SAMPLES_1 ? buffers->get_depth_texture(p_view) : buffers->get_depth_msaa(p_view);
+	return _get_framebuffer(1, mrt, depth);
+}
+
+RID HybridBuffers::_get_framebuffer(uint32_t p_views, const RID *p_mrt, RID p_depth) {
+	ERR_FAIL_COND_V(p_depth.is_null(), RID());
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(p_views,
+			p_mrt[ALBEDO_METALLIC], p_mrt[NORMALS], p_mrt[SURFACE],
+			p_mrt[EMISSION], p_mrt[METADATA_INDEX], p_mrt[VELOCITY], p_depth);
+}
+
+void HybridBuffers::commit_history(uint32_t p_view) {
+	ERR_FAIL_UNSIGNED_INDEX(p_view, views.size());
+	views[p_view].read_index ^= 1;
+	views[p_view].history_valid = true;
+}
+
+void HybridBuffers::invalidate_history() {
+	for (View &view : views) {
+		view.history_valid = false;
+		view.read_index = 0;
+	}
+}
+
+HybridGPU::Metadata *HybridBuffers::begin_metadata(uint32_t p_count) {
+	metadata_count = 0;
+	metadata_staging.resize_uninitialized(p_count);
+	return metadata_staging.ptr();
+}
+
+bool HybridBuffers::upload_metadata() {
+	metadata_count = 0;
+	ERR_FAIL_NULL_V(buffers, false);
+	ERR_FAIL_COND_V(metadata_staging.size() > UINT32_MAX / sizeof(HybridGPU::Metadata), false);
+	const uint32_t count = metadata_staging.size();
+	RD *rd = RD::get_singleton();
+	if (metadata.is_null() || count > metadata_capacity) {
+		// Grow geometrically, but never overflow the RD byte-size argument.
+		const uint32_t max_count = UINT32_MAX / sizeof(HybridGPU::Metadata);
+		const uint32_t capacity = MIN(max_count, Math::nearest_power_of_2_templated(MAX(1u, count)));
+		RID replacement = rd->storage_buffer_create(capacity * sizeof(HybridGPU::Metadata));
+		ERR_FAIL_COND_V(replacement.is_null(), false);
+		if (metadata.is_valid()) {
+			rd->free_rid(metadata);
+		}
+		metadata = replacement;
+		metadata_capacity = capacity;
+	}
+	if (count && rd->buffer_update(metadata, 0, count * sizeof(HybridGPU::Metadata), metadata_staging.ptr()) != OK) {
+		return false;
+	}
+	metadata_count = count;
+	return true;
+}
+
+} // namespace RendererRD

@@ -43,6 +43,11 @@ private:
 	static Mutex singleton_mutex;
 
 public:
+	enum GBufferGroup {
+		GBUFFER_GROUP_BASE,
+		GBUFFER_GROUP_MULTIVIEW,
+	};
+
 	enum ShaderGroup {
 		SHADER_GROUP_BASE, // Always compiled at the beginning.
 		SHADER_GROUP_ADVANCED,
@@ -85,6 +90,8 @@ public:
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW,
 		PIPELINE_VERSION_COLOR_PASS,
+		PIPELINE_VERSION_GBUFFER,
+		PIPELINE_VERSION_CACHE_CAPTURE,
 		PIPELINE_VERSION_MAX
 	};
 
@@ -96,6 +103,7 @@ public:
 		PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS = 1 << 4,
 		PIPELINE_COLOR_PASS_FLAG_OPTIONS = 5,
 		PIPELINE_COLOR_PASS_FLAG_COMBINATIONS = 1 << PIPELINE_COLOR_PASS_FLAG_OPTIONS,
+		PIPELINE_COLOR_PASS_FLAG_ROUTE_MASK = 1 << PIPELINE_COLOR_PASS_FLAG_OPTIONS, // Pipeline state only.
 	};
 
 	struct ShaderSpecialization {
@@ -128,6 +136,7 @@ public:
 				uint32_t multimesh_has_custom_data : 1;
 				uint32_t fog_use_legacy_blending : 1;
 				uint32_t cluster_has_area_light : 1;
+				uint32_t hybrid_route_mask : 1;
 			};
 		};
 
@@ -143,6 +152,10 @@ public:
 			};
 		};
 	};
+
+	static_assert(sizeof(ShaderSpecialization) == 12 && sizeof(UbershaderConstants) == 4);
+	static_assert(offsetof(ShaderSpecialization, packed_0) == 0 && offsetof(ShaderSpecialization, packed_1) == 4);
+	static_assert(offsetof(ShaderSpecialization, packed_2) == 8 && offsetof(UbershaderConstants, packed_0) == 0);
 
 	struct ShaderData : public RendererRD::MaterialStorage::ShaderData {
 		enum DepthDraw {
@@ -189,8 +202,8 @@ public:
 		};
 
 		struct PipelineKey {
-			RD::VertexFormatID vertex_format_id;
-			RD::FramebufferFormatID framebuffer_format_id;
+			RD::VertexFormatID vertex_format_id = 0;
+			RD::FramebufferFormatID framebuffer_format_id = 0;
 			RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
 			RSE::PrimitiveType primitive_type = RSE::PRIMITIVE_MAX;
 			PipelineVersion version = PipelineVersion::PIPELINE_VERSION_MAX;
@@ -199,9 +212,23 @@ public:
 			uint32_t wireframe = false;
 			uint32_t ubershader = false;
 
+			bool uses_motion_vectors() const {
+				return version == PIPELINE_VERSION_GBUFFER || (color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS);
+			}
+
+			constexpr bool operator==(const PipelineKey &p_other) const {
+				return vertex_format_id == p_other.vertex_format_id && framebuffer_format_id == p_other.framebuffer_format_id &&
+						cull_mode == p_other.cull_mode && primitive_type == p_other.primitive_type &&
+						version == p_other.version && color_pass_flags == p_other.color_pass_flags &&
+						shader_specialization.packed_0 == p_other.shader_specialization.packed_0 &&
+						shader_specialization.packed_1 == p_other.shader_specialization.packed_1 &&
+						shader_specialization.packed_2 == p_other.shader_specialization.packed_2 &&
+						wireframe == p_other.wireframe && ubershader == p_other.ubershader;
+			}
+
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(vertex_format_id);
-				h = hash_murmur3_one_32(framebuffer_format_id, h);
+				h = hash_murmur3_one_64(framebuffer_format_id, h);
 				h = hash_murmur3_one_32(cull_mode, h);
 				h = hash_murmur3_one_32(primitive_type, h);
 				h = hash_murmur3_one_32(version, h);
@@ -215,12 +242,41 @@ public:
 			}
 		};
 
+		static_assert(sizeof(RD::VertexFormatID) == 8 && sizeof(RD::FramebufferFormatID) == 8);
 		void _create_pipeline(PipelineKey p_pipeline_key);
-		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey), PipelineKey> pipeline_hash_map;
 
+		enum DeferredRejection : uint32_t {
+			DEFERRED_ELIGIBLE = 0,
+			REJECT_INVALID_SHADER = 1 << 0,
+			REJECT_CUSTOM_LIGHT = 1 << 1,
+			REJECT_VERTEX_LIGHTING = 1 << 2,
+			REJECT_CUSTOM_POSITION = 1 << 3,
+			REJECT_SCREEN_READ = 1 << 4,
+			REJECT_LIGHTING_OVERRIDE = 1 << 5,
+			REJECT_SPECIAL_BRDF = 1 << 6,
+			REJECT_SUBSURFACE = 1 << 7,
+			REJECT_TRANSPARENCY = 1 << 8,
+			REJECT_STENCIL = 1 << 9,
+			REJECT_RASTER_MODE = 1 << 10,
+			// The remaining reasons belong to a draw, not the shared shader.
+			REJECT_ORDERED_PASS = 1 << 11,
+			REJECT_LIGHTMAP = 1 << 12,
+			REJECT_VOXEL_GI = 1 << 13,
+		};
+		uint32_t deferred_rejections = REJECT_INVALID_SHADER;
 		RID version;
+		RID gbuffer_version;
+		bool has_gbuffer() const { return deferred_rejections == DEFERRED_ELIGIBLE && gbuffer_version.is_valid(); }
 
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+		// One mask cache, two independent ShaderRD variant namespaces.
+		static constexpr uint16_t GBUFFER_BASE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+		static constexpr uint16_t GBUFFER_UBER = 1;
+		static constexpr uint16_t GBUFFER_MULTIVIEW = 2;
+		static constexpr uint16_t GBUFFER_COUNT = 4;
+		static constexpr uint16_t CAPTURE_BASE = GBUFFER_BASE + GBUFFER_COUNT;
+		static constexpr uint16_t VERTEX_INPUT_MASKS_SIZE = CAPTURE_BASE + 2;
+		static_assert(GBUFFER_BASE == 50 && (GBUFFER_UBER | GBUFFER_MULTIVIEW) + 1 == GBUFFER_COUNT);
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
@@ -300,12 +356,14 @@ public:
 			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
 		}
 
-		virtual void set_code(const String &p_Code);
+		void set_code(const String &p_code) override;
 
-		virtual bool is_animated() const;
-		virtual bool casts_shadows() const;
-		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const;
-		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
+		bool is_animated() const override;
+		bool casts_shadows() const override;
+		RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const override;
+		Pair<ShaderRD *, RID> get_native_shader_and_version() const override;
+		Vector<Pair<ShaderRD *, RID>> get_native_shader_versions() const override;
+		void _free_gbuffer_version();
 		uint16_t _get_shader_version(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const;
 		RID _get_shader_variant(uint16_t p_shader_version) const;
 		void _clear_vertex_input_mask_cache();
@@ -316,7 +374,7 @@ public:
 
 		SelfList<ShaderData> shader_list_element;
 		ShaderData();
-		virtual ~ShaderData();
+		~ShaderData() override;
 	};
 
 	SelfList<ShaderData>::List shader_list;
@@ -329,6 +387,7 @@ public:
 	struct MaterialData : public RendererRD::MaterialStorage::MaterialData {
 		ShaderData *shader_data = nullptr;
 		RID uniform_set;
+		uint64_t cache_revision = 0;
 		uint64_t last_pass = 0;
 		uint32_t index = 0;
 		RID next_pass;
@@ -345,6 +404,9 @@ public:
 	}
 
 	SceneForwardClusteredShaderRD shader;
+	SceneForwardClusteredShaderRD gbuffer_shader;
+	bool hybrid_enabled = false;
+	bool force_vertex_shading = false;
 	ShaderCompiler compiler;
 	bool emulate_point_size = false;
 
@@ -356,6 +418,7 @@ public:
 	RID debug_shadow_splits_material;
 	RID default_shader_rd;
 	RID default_shader_sdfgi_rd;
+	RID default_shader_capture_rd;
 
 	RID default_vec4_xform_buffer;
 	RID default_vec4_xform_uniform_set;
@@ -378,7 +441,7 @@ public:
 	SceneShaderForwardClustered();
 	~SceneShaderForwardClustered();
 
-	void init(const String p_defines);
+	void init(const String &p_defines, bool p_hybrid_enabled, bool p_force_vertex_shading);
 	void set_default_specialization(const ShaderSpecialization &p_specialization);
 	void enable_multiview_shader_group();
 	void enable_advanced_shader_group(bool p_needs_multiview = false);

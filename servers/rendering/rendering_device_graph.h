@@ -176,6 +176,7 @@ public:
 		RESOURCE_USAGE_GENERAL,
 		RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ,
 		RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE,
+		RESOURCE_USAGE_EXTERNAL_COMMON_READ,
 		RESOURCE_USAGE_MAX
 	};
 
@@ -250,7 +251,14 @@ public:
 		// Created internally by RenderingDeviceGraph.
 		LocalVector<RDD::CommandBufferID> buffers;
 		LocalVector<RDD::SemaphoreID> semaphores;
+		LocalVector<RDD::CommandBufferID> submission_tail;
 		uint32_t buffers_used = 0;
+
+		LocalVector<RDD::CommandBufferID> external_buffers;
+		uint32_t external_buffers_used = 0;
+
+		void append_for_submission(RDD *p_driver, RDD::CommandBufferID p_buffer);
+		RDD::CommandBufferID begin_continuation(RDD *p_driver);
 	};
 
 	struct WorkaroundsState {
@@ -389,6 +397,7 @@ private:
 	struct RecordedDriverCallbackCommand : RecordedCommand {
 		RDD::DriverCallback callback;
 		void *userdata = nullptr;
+		RDD::CommandBufferID external_buffer;
 	};
 
 	struct RecordedRaytracingListCommand : RecordedCommand {
@@ -896,7 +905,7 @@ public:
 	void add_buffer_copy(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, RDD::BufferCopyRegion p_region);
 	void add_buffer_get_data(RDD::BufferID p_src, ResourceTracker *p_src_tracker, RDD::BufferID p_dst, RDD::BufferCopyRegion p_region);
 	void add_buffer_update(RDD::BufferID p_dst, ResourceTracker *p_dst_tracker, VectorView<RecordedBufferCopy> p_buffer_copies);
-	void add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages);
+	void add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<ResourceUsage> p_usages, BitField<RDD::PipelineStageBits> p_stages = {}, RDD::CommandBufferID p_external_buffer = {});
 	void add_raytracing_list_begin();
 	void add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID p_pipeline);
 	void add_raytracing_list_bind_uniform_set(RDD::ShaderID p_shader, RDD::UniformSetID p_uniform_set, uint32_t set_index);

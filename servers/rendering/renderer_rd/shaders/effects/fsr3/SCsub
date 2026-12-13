@@ -1,0 +1,14 @@
+#!/usr/bin/env python
+
+Import("env")
+
+if "RD_GLSL" in env["BUILDERS"] and env["platform"] != "web" and (env["vulkan"] or env["d3d12"]):
+    vendor = "#thirdparty/amd-fsr3"
+    gpu = vendor + "/include/FidelityFX/gpu"
+    includes = [str(f) for f in Glob(vendor + "/shaders/*.glsl")]
+    for directory in (gpu, gpu + "/fsr1", gpu + "/fsr3upscaler", gpu + "/spd"):
+        includes += [str(f) for f in Glob(directory + "/*.h")]
+    includes += ["../motion_vector_inc.glsl", "#glsl_builders.py"]
+    for shader in Glob("*.glsl"):
+        env.Depends(str(shader) + ".gen.h", includes)
+        env.RD_GLSL(shader)

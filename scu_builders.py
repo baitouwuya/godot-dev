@@ -420,7 +420,7 @@ def generate_scu_files(max_includes_per_scu, mcp_runtime_enabled=True):
     process_folder(["servers/rendering/dummy/storage"])
     process_folder(["servers/rendering/storage"])
     process_folder(["servers/rendering/renderer_rd"])
-    process_folder(["servers/rendering/renderer_rd/effects"])
+    process_folder(["servers/rendering/renderer_rd/effects"], excluded_file_prefixes=("fsr3.cpp", "fsr3_ffx_api.cpp"))
     process_folder(["servers/rendering/renderer_rd/environment"])
     process_folder(["servers/rendering/renderer_rd/storage_rd"])
     process_folder(["servers/rendering/renderer_rd/forward_clustered"])

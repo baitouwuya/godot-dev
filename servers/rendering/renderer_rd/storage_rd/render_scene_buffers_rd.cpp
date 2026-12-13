@@ -34,10 +34,14 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
 #include "servers/rendering/rendering_server_enums.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 RenderSceneBuffersRD::RenderSceneBuffersRD() {
 }
@@ -108,7 +112,9 @@ void RenderSceneBuffersRD::free_named_texture(NamedTexture &p_named_texture) {
 void RenderSceneBuffersRD::update_samplers() {
 	float computed_mipmap_bias = texture_mipmap_bias;
 
-	if (use_taa || (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL)) {
+	if (temporal_upscaler) {
+		computed_mipmap_bias += temporal_upscaler->get_mipmap_bias(internal_size.x, target_size.x);
+	} else if (use_taa || (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL)) {
 		// Use negative mipmap LOD bias when TAA or FSR2 is enabled to compensate for loss of sharpness.
 		// This restores sharpness in still images to be roughly at the same level as without TAA,
 		// but moving scenes will still be blurrier.
@@ -165,6 +171,17 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	view_count = p_config->get_view_count();
 
 	scaling_3d_mode = p_config->get_scaling_3d_mode();
+	temporal_upscaler = nullptr;
+	if (RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode)) {
+		const auto *scene = RSG::rasterizer->get_scene();
+		temporal_upscaler = scene->get_temporal_upscaler(scaling_3d_mode);
+		const auto capabilities = temporal_upscaler ? temporal_upscaler->get_capabilities() : RendererRD::TemporalUpscalerCapabilities();
+		if (!can_be_storage || !capabilities.supports_size(internal_size, target_size) || !capabilities.supports_viewport(render_target.is_valid() && texture_storage->render_target_get_transparent(render_target))) {
+			WARN_PRINT_ONCE("The render buffers do not support the requested temporal upscaler. Using bilinear 3D scaling.");
+			scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+			temporal_upscaler = nullptr;
+		}
+	}
 	if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && !RendererRD::FSR2Effect::is_supported()) {
 		WARN_PRINT_ONCE("FSR2 is not supported by this rendering device. Using bilinear 3D scaling.");
 		scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
@@ -175,7 +192,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	fsr_sharpness = p_config->get_fsr_sharpness();
 	texture_mipmap_bias = p_config->get_texture_mipmap_bias();
 	anisotropic_filtering_level = p_config->get_anisotropic_filtering_level();
-	use_taa = p_config->get_use_taa();
+	use_taa = p_config->get_use_taa() && !temporal_upscaler;
 	use_debanding = p_config->get_use_debanding();
 
 	ERR_FAIL_COND_MSG(view_count == 0, "Must have at least 1 view");
@@ -189,7 +206,11 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), get_color_usage_bits(resolve_target, false, can_be_storage));
+	uint32_t color_usage = get_color_usage_bits(resolve_target, false, can_be_storage);
+	if (temporal_upscaler) {
+		color_usage |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	}
+	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), color_usage);
 
 	// TODO: Detect when it is safe to use RD::TEXTURE_USAGE_TRANSIENT_BIT for RB_TEX_DEPTH, RB_TEX_COLOR_MSAA and/or RB_TEX_DEPTH_MSAA.
 	// (it means we cannot sample from it, we cannot copy from/to it) to save VRAM (and maybe performance too).
@@ -226,6 +247,7 @@ void RenderSceneBuffersRD::configure_for_reflections(const Size2i p_reflection_s
 	internal_size = p_reflection_size;
 	render_target = RID();
 	scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
+	temporal_upscaler = nullptr;
 	fsr_sharpness = 0.0;
 	msaa_3d = RSE::VIEWPORT_MSAA_DISABLED;
 	screen_space_aa = RSE::VIEWPORT_SCREEN_SPACE_AA_DISABLED;
@@ -516,16 +538,13 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 }
 
 // Allocate shared buffers
-void RenderSceneBuffersRD::allocate_blur_textures() {
-	if (has_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0)) {
-		// already allocated...
-		return;
-	}
-
-	Size2i blur_size = internal_size;
-	if (RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL) {
-		// The blur texture should be as big as the target size when using an upscaler.
-		blur_size = target_size;
+StringName RenderSceneBuffersRD::allocate_blur_textures(Size2i p_size) {
+	const Size2i default_size = RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ? target_size : internal_size;
+	const Size2i blur_size = p_size == Size2i() ? default_size : p_size;
+	// Retain a separate internal-resolution chain for a modular upscaler's fallback frames.
+	const StringName scope = blur_size == default_size ? RB_SCOPE_BUFFERS : SNAME("temporal_fallback_blur");
+	if (has_texture(scope, RB_TEX_BLUR_0)) {
+		return scope;
 	}
 
 	uint32_t mipmaps_required = Image::get_image_required_mipmaps(blur_size.x, blur_size.y, Image::FORMAT_RGBAH);
@@ -537,8 +556,8 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 		usage_bits += RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
-	create_texture(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
+	create_texture(scope, RB_TEX_BLUR_0, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, blur_size, view_count, mipmaps_required);
+	create_texture(scope, RB_TEX_BLUR_1, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(blur_size.x >> 1, blur_size.y >> 1), view_count, mipmaps_required - 1);
 
 	// TODO redo this:
 	if (!can_be_storage) {
@@ -556,11 +575,11 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 			// associated blur texture
 			RID texture;
 			if (i == 1) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 0);
+				texture = get_texture_slice(scope, RB_TEX_BLUR_0, 0, 0);
 			} else if (i == 2) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0, 0);
+				texture = get_texture_slice(scope, RB_TEX_BLUR_1, 0, 0);
 			} else if (i == 3) {
-				texture = get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_0, 0, 1);
+				texture = get_texture_slice(scope, RB_TEX_BLUR_0, 0, 1);
 			}
 
 			// create weight texture
@@ -581,6 +600,7 @@ void RenderSceneBuffersRD::allocate_blur_textures() {
 			}
 		}
 	}
+	return scope;
 }
 
 // Data buffers
@@ -726,7 +746,9 @@ RID RenderSceneBuffersRD::get_depth_msaa_subsampled() {
 void RenderSceneBuffersRD::ensure_upscaled() {
 	if (!has_upscaled_texture()) {
 		uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | (can_be_storage ? RD::TEXTURE_USAGE_STORAGE_BIT : 0) | RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
-		usage_bits |= RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		if (!temporal_upscaler || RD::get_singleton()->get_driver_trait(RDD::API_TRAIT_SUPPORTS_INPUT_ATTACHMENTS)) {
+			usage_bits |= RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		}
 		create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_UPSCALED, get_base_data_format(), usage_bits, RD::TEXTURE_SAMPLES_1, target_size);
 	}
 }

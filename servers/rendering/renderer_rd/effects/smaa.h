@@ -104,8 +104,8 @@ public:
 	SMAA();
 	~SMAA();
 
-	void allocate_render_targets(Ref<RenderSceneBuffersRD> p_render_buffers);
-	void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, RID p_dst_framebuffer, bool p_use_debanding);
+	void allocate_render_targets(Ref<RenderSceneBuffersRD> p_render_buffers, const StringName &p_scope, Size2i p_size);
+	void process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_color, RID p_dst_framebuffer, bool p_use_debanding, Size2i p_size);
 };
 
 } // namespace RendererRD

@@ -76,6 +76,7 @@ public:
 
 		RendererSceneRender::CameraData prev_camera_data;
 		uint64_t prev_camera_data_frame = 0;
+		uint64_t temporal_history_version = 0;
 
 		bool use_occlusion_culling = false;
 		bool occlusion_buffer_dirty = false;
@@ -249,7 +250,7 @@ public:
 	RID viewport_get_occluder_debug_texture(RID p_viewport) const;
 
 	void viewport_set_prev_camera_data(RID p_viewport, const RendererSceneRender::CameraData *p_camera_data);
-	const RendererSceneRender::CameraData *viewport_get_prev_camera_data(RID p_viewport);
+	const RendererSceneRender::CameraData *viewport_get_prev_camera_data(RID p_viewport, uint64_t &r_frame);
 
 	void viewport_set_disable_2d(RID p_viewport, bool p_disable);
 	void viewport_set_environment_mode(RID p_viewport, RSE::ViewportEnvironmentMode p_mode);
@@ -257,6 +258,8 @@ public:
 
 	bool viewport_is_environment_disabled(Viewport *viewport);
 
+	uint64_t viewport_get_temporal_history_version(RID p_viewport) const;
+	void viewport_reset_temporal_upscaler_history(RID p_viewport);
 	void viewport_attach_camera(RID p_viewport, RID p_camera);
 	void viewport_set_scenario(RID p_viewport, RID p_scenario);
 	void viewport_attach_canvas(RID p_viewport, RID p_canvas);

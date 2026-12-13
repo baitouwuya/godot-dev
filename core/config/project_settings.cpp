@@ -106,6 +106,9 @@ const PackedStringArray ProjectSettings::_get_supported_features() {
 
 #ifdef RD_ENABLED
 	features.append("Forward Plus");
+#if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED) || defined(METAL_ENABLED)
+	features.append("Hybrid Deferred");
+#endif
 	features.append("Mobile");
 #endif
 
@@ -1224,12 +1227,15 @@ Error ProjectSettings::save_custom(const String &p_path, const CustomMap &p_cust
 	if (project_features.is_empty()) {
 		project_features = ProjectSettings::get_required_features();
 	}
-	// Check the rendering API.
-	const String rendering_api = has_setting("rendering/renderer/rendering_method") ? (String)get_setting("rendering/renderer/rendering_method") : String();
-	if (!rendering_api.is_empty()) {
-		// Add the rendering API as a project feature if it doesn't already exist.
-		if (!project_features.has(rendering_api)) {
-			project_features.append(rendering_api);
+	// Project features use display labels, not the method IDs stored in project.godot.
+	const String rendering_api = get_setting("rendering/renderer/rendering_method", String());
+	if (rendering_api == OS::RENDERING_METHOD_HYBRID_DEFERRED || project_features.has("Hybrid Deferred")) {
+		project_features.erase("Forward Plus");
+		project_features.erase("Mobile");
+		project_features.erase("GL Compatibility");
+		project_features.erase("Hybrid Deferred");
+		if (!rendering_api.is_empty()) {
+			project_features.append(rendering_api == "gl_compatibility" ? String("GL Compatibility") : rendering_api.capitalize());
 		}
 	}
 	// Check for the existence of a csproj file.
@@ -1802,6 +1808,14 @@ ProjectSettings::ProjectSettings() {
 			String("Please include this when reporting the bug to the project developer."));
 	GLOBAL_DEF("debug/settings/crash_handler/message.editor",
 			String("Please include this when reporting the bug on: https://github.com/godotengine/godot/issues"));
+	GLOBAL_DEF_RST("rendering/hybrid_deferred/radiance_gi/enabled", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/hybrid_deferred/radiance_gi/quality", PROPERTY_HINT_ENUM, "Low,Medium,High"), 2);
+	GLOBAL_DEF("rendering/hybrid_deferred/radiance_gi/half_resolution", true);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/hybrid_deferred/radiance_gi/indirect_energy", PROPERTY_HINT_RANGE, "0,4,0.01"), 1.65);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/hybrid_deferred/radiance_gi/bounce_intensity", PROPERTY_HINT_RANGE, "0,0.95,0.01"), 0.88);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/hybrid_deferred/radiance_gi/max_trace_distance", PROPERTY_HINT_RANGE, "0.5,256,0.1,suffix:m"), 48.0);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/hybrid_deferred/radiance_gi/denoiser_passes", PROPERTY_HINT_RANGE, "0,5,1"), 2);
+
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/occlusion_culling/bvh_build_quality", PROPERTY_HINT_ENUM, "Low,Medium,High"), 2);
 	GLOBAL_DEF_RST("rendering/occlusion_culling/jitter_projection", true);
 
@@ -1820,6 +1834,7 @@ ProjectSettings::ProjectSettings() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "gui/common/show_focus_state_on_pointer_event", PROPERTY_HINT_ENUM, "Never,Text Input Controls,Always"), 1);
 	GLOBAL_DEF_BASIC("gui/fonts/dynamic_fonts/use_oversampling", true);
 
+	GLOBAL_DEF_RST("rendering/scaling_3d/fsr3_use_ffx_api", true);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/rendering_device/vsync/frame_queue_size", PROPERTY_HINT_RANGE, "2,3,1"), 2);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/rendering_device/vsync/swapchain_image_count", PROPERTY_HINT_RANGE, "2,4,1"), 3);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/rendering_device/staging_buffer/block_size_kb", PROPERTY_HINT_RANGE, "4,2048,1,or_greater"), 256);

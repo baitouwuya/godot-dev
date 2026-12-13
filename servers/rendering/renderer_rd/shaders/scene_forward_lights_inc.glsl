@@ -4,6 +4,15 @@
 
 #include "area_lights_inc.glsl"
 
+#ifdef DEFERRED_DIRECT
+// Fragment-local state read only by the built-in deferred BRDF and shadow bias.
+vec3 deferred_geometric_normal;
+bool deferred_burley;
+#define SHADOW_BIAS_NORMAL deferred_geometric_normal
+#else
+#define SHADOW_BIAS_NORMAL normal
+#endif
+
 #ifdef RENDER_DRIVER_WEBGPU
 #define SHADOW_DEPTH_SAMPLER SAMPLER_NEAREST_CLAMP
 #else
@@ -236,6 +245,11 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			diffuse_brdf_NL = smoothstep(-roughness, max(roughness, half(0.01)), NdotL) * half(1.0 / M_PI);
 
 #elif defined(DIFFUSE_BURLEY)
+#ifdef DEFERRED_DIRECT
+			if (!deferred_burley) {
+				diffuse_brdf_NL = cNdotL * half(1.0 / M_PI);
+			} else
+#endif
 			{
 				half FD90_minus_1 = half(2.0) * cLdotH * cLdotH * roughness - half(0.5);
 				half FdV = half(1.0) + FD90_minus_1 * SchlickFresnel(cNdotV);
@@ -520,7 +534,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		float shadow_len = length(local_vert); //need to remember shadow len from here
 		vec3 shadow_dir = normalize(local_vert);
 
-		vec3 local_normal = normalize(mat3(omni_lights.data[idx].shadow_matrix) * vec3(normal));
+		vec3 local_normal = normalize(mat3(omni_lights.data[idx].shadow_matrix) * vec3(SHADOW_BIAS_NORMAL));
 		vec3 normal_bias = local_normal * omni_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(local_normal, shadow_dir)));
 
 		if (sc_use_light_soft_shadows() && omni_lights.data[idx].soft_shadow_size > 0.0) {
@@ -816,7 +830,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
 	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
-		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
+		vec3 normal_bias = vec3(SHADOW_BIAS_NORMAL) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(SHADOW_BIAS_NORMAL, light_rel_vec_norm)));
 
 		//there is a shadowmap
 		vec4 v = vec4(vertex + normal_bias, 1.0);
@@ -1025,7 +1039,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		float shadow_len = length(local_vert); //need to remember shadow len from here
 		vec3 shadow_dir = normalize(local_vert);
 
-		vec3 local_normal = normalize(mat3(area_lights.data[idx].shadow_matrix) * vec3(normal));
+		vec3 local_normal = normalize(mat3(area_lights.data[idx].shadow_matrix) * vec3(SHADOW_BIAS_NORMAL));
 		vec3 normal_bias = local_normal * area_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(local_normal, shadow_dir)));
 
 		float inv_center_range = area_lights.data[idx].cone_attenuation;
@@ -1457,3 +1471,5 @@ half blur_shadow(half shadow) {
 	return shadow;
 #endif
 }
+
+#undef SHADOW_BIAS_NORMAL

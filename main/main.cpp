@@ -651,8 +651,11 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("", "Lower values make sound playback more reactive but increase CPU usage, and may result in audio cracking if the CPU can't keep up.\n");
 
 	print_help_option("--rendering-method <renderer>", "Renderer name. Requires driver support.\n");
+#if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED) || defined(METAL_ENABLED)
+	print_help_option("", "Experimental: hybrid_deferred requires Vulkan, D3D12 or Metal.\n");
+#endif
 	print_help_option("--rendering-driver <driver>", "Rendering driver (depends on display driver).\n");
-	print_help_option("--gpu-index <device_index>", "Use a specific GPU (only available on the Forward+/Mobile renderers; run with --verbose to get a list of available devices).\n");
+	print_help_option("--gpu-index <device_index>", "Use a specific GPU (only available on RenderingDevice renderers; run with --verbose to get a list of available devices).\n");
 	print_help_option("--text-driver <driver>", "Text driver (used for font rendering, bidirectional support and shaping).\n");
 	print_help_option("--tablet-driver <driver>", "Pen tablet input driver.\n");
 	print_help_option("--headless", "Enable headless mode (--display-driver headless --audio-driver Dummy). Useful for servers and with --script.\n");
@@ -1443,6 +1446,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		} else if (arg == "--rendering-method") {
 			if (N) {
 				rendering_method = N->get();
+				rendering_method_source = OS::RENDERING_SOURCE_COMMANDLINE;
 				N = N->next();
 			} else {
 				OS::get_singleton()->print("Missing renderer name argument, aborting.\n");
@@ -2780,31 +2784,28 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	}
 #endif
 
-	if (!rendering_method.is_empty()) {
-		if (rendering_method != "forward_plus" &&
-				rendering_method != "mobile" &&
-				rendering_method != "gl_compatibility" &&
-				rendering_method != "dummy") {
-			OS::get_singleton()->print("Unknown rendering method '%s', aborting.\nValid options are ",
-					rendering_method.utf8().get_data());
+#if defined(VULKAN_ENABLED) || defined(D3D12_ENABLED) || defined(METAL_ENABLED)
+	renderer_hints += ",hybrid_deferred";
+#endif
 
-			Vector<String> rendering_method_hints = renderer_hints.split(",");
-			rendering_method_hints.push_back("dummy");
-			for (int i = 0; i < rendering_method_hints.size(); i++) {
-				if (i == rendering_method_hints.size() - 1) {
-					OS::get_singleton()->print(" and ");
-				} else if (i != 0) {
-					OS::get_singleton()->print(", ");
-				}
-				OS::get_singleton()->print("'%s'", rendering_method_hints[i].utf8().get_data());
-			}
-
-			OS::get_singleton()->print(".\n");
-			goto error;
-		}
-	}
 	if (renderer_hints.is_empty()) {
 		renderer_hints = "dummy";
+	}
+
+	default_renderer = renderer_hints.get_slicec(',', 0);
+	{
+		ProjectSettings *settings = ProjectSettings::get_singleton();
+		String default_web_renderer = settings->get_setting("rendering/renderer/rendering_method", "gl_compatibility");
+		if (default_web_renderer == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+#if defined(WEBGPU_ENABLED) && !defined(GLES3_ENABLED)
+			default_web_renderer = "mobile";
+#else
+			default_web_renderer = "gl_compatibility";
+#endif
+		}
+		GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method", PROPERTY_HINT_ENUM, renderer_hints), default_renderer);
+		GLOBAL_DEF_RST_BASIC("rendering/renderer/rendering_method.mobile", default_renderer_mobile);
+		GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method.web", PROPERTY_HINT_ENUM, "forward_plus,mobile,gl_compatibility"), default_web_renderer);
 	}
 
 	if (!rendering_driver.is_empty()) {
@@ -2853,24 +2854,69 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 
 			goto error;
 		}
+	}
 
-		// Set a default renderer if none selected. Try to choose one that matches the driver.
-		if (rendering_method.is_empty()) {
-			if (rendering_driver == "dummy") {
-				rendering_method = "dummy";
-			} else if (rendering_driver == "opengl3" || rendering_driver == "opengl3_angle" || rendering_driver == "opengl3_es") {
-				rendering_method = "gl_compatibility";
-			} else {
-				rendering_method = "forward_plus";
-			}
+	if (rendering_method.is_empty()) {
+		const String project_method = GLOBAL_GET("rendering/renderer/rendering_method");
+		// Don't let a driver-only override silently replace a hybrid project with Forward+.
+		if (rendering_driver.is_empty() || project_method == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+			rendering_method = project_method;
+			rendering_method_source = OS::RENDERING_SOURCE_PROJECT_SETTING;
+		} else if (rendering_driver == "dummy") {
+			rendering_method = "dummy";
+		} else if (rendering_driver == "opengl3" || rendering_driver == "opengl3_angle" || rendering_driver == "opengl3_es") {
+			rendering_method = "gl_compatibility";
+		} else {
+			rendering_method = "forward_plus";
 		}
+	}
 
+	{
+		Vector<String> rendering_method_hints = renderer_hints.split(",", false);
+		if (!rendering_method_hints.has("dummy")) {
+			rendering_method_hints.push_back("dummy");
+		}
+		if (!rendering_method_hints.has(rendering_method)) {
+			OS::get_singleton()->print("Unknown rendering method '%s', aborting.\nValid options are ",
+					rendering_method.utf8().get_data());
+
+			for (int i = 0; i < rendering_method_hints.size(); i++) {
+				if (i > 0 && i == rendering_method_hints.size() - 1) {
+					OS::get_singleton()->print(" and ");
+				} else if (i != 0) {
+					OS::get_singleton()->print(", ");
+				}
+				OS::get_singleton()->print("'%s'", rendering_method_hints[i].utf8().get_data());
+			}
+
+			OS::get_singleton()->print(".\n");
+			goto error;
+		}
+	}
+
+	if (rendering_driver.is_empty()) {
+		if (rendering_method == "dummy") {
+			rendering_driver = "dummy";
+		} else if (rendering_method == "gl_compatibility") {
+			rendering_driver = GLOBAL_GET("rendering/gl_compatibility/driver");
+			rendering_driver_source = OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
+		} else {
+			rendering_driver = GLOBAL_GET("rendering/rendering_device/driver");
+			rendering_driver_source = OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
+		}
+	}
+
+	// always convert to lower case for consistency in the code
+	rendering_driver = rendering_driver.to_lower();
+
+	if (rendering_driver_source == OS::RENDERING_SOURCE_COMMANDLINE || rendering_method == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
 		// Now validate whether the selected driver matches with the renderer.
-		bool valid_combination = false;
 		Vector<String> available_drivers;
-		if (rendering_method == "forward_plus" || rendering_method == "mobile") {
+		if (OS::is_clustered_rendering_method(rendering_method) || rendering_method == "mobile") {
 #ifdef WEBGPU_ENABLED
-			available_drivers.push_back("webgpu");
+			if (rendering_method != OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+				available_drivers.push_back("webgpu");
+			}
 #endif
 #ifdef VULKAN_ENABLED
 			available_drivers.push_back("vulkan");
@@ -2897,14 +2943,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			goto error;
 		}
 
-		for (int i = 0; i < available_drivers.size(); i++) {
-			if (rendering_driver == available_drivers[i]) {
-				valid_combination = true;
-				break;
-			}
-		}
-
-		if (!valid_combination) {
+		if (!available_drivers.has(rendering_driver)) {
 			OS::get_singleton()->print("Invalid renderer/driver combination '%s' and '%s', aborting. %s only supports the following drivers ", rendering_method.utf8().get_data(), rendering_driver.utf8().get_data(), rendering_method.utf8().get_data());
 
 			for (int d = 0; d < available_drivers.size(); d++) {
@@ -2916,36 +2955,6 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 			goto error;
 		}
 	}
-
-	default_renderer = renderer_hints.get_slicec(',', 0);
-	{
-		ProjectSettings *settings = ProjectSettings::get_singleton();
-		const String default_web_renderer = settings->get_setting("rendering/renderer/rendering_method", "gl_compatibility");
-		GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method", PROPERTY_HINT_ENUM, renderer_hints), default_renderer);
-		GLOBAL_DEF_RST_BASIC("rendering/renderer/rendering_method.mobile", default_renderer_mobile);
-		GLOBAL_DEF_RST_BASIC(PropertyInfo(Variant::STRING, "rendering/renderer/rendering_method.web", PROPERTY_HINT_ENUM, "forward_plus,mobile,gl_compatibility"), default_web_renderer);
-	}
-
-	// Default to ProjectSettings default if nothing set on the command line.
-	if (rendering_method.is_empty()) {
-		rendering_method = GLOBAL_GET("rendering/renderer/rendering_method");
-		rendering_method_source = OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
-	}
-
-	if (rendering_driver.is_empty()) {
-		if (rendering_method == "dummy") {
-			rendering_driver = "dummy";
-		} else if (rendering_method == "gl_compatibility") {
-			rendering_driver = GLOBAL_GET("rendering/gl_compatibility/driver");
-			rendering_driver_source = OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
-		} else {
-			rendering_driver = GLOBAL_GET("rendering/rendering_device/driver");
-			rendering_driver_source = OS::RenderingSource::RENDERING_SOURCE_PROJECT_SETTING;
-		}
-	}
-
-	// always convert to lower case for consistency in the code
-	rendering_driver = rendering_driver.to_lower();
 
 	OS::get_singleton()->set_current_rendering_driver_name(rendering_driver, rendering_driver_source);
 	OS::get_singleton()->set_current_rendering_method(rendering_method, rendering_method_source);
@@ -3809,6 +3818,13 @@ Error Main::_setup2_display() {
 		}
 
 		OS::get_singleton()->benchmark_end_measure("Servers", "Display");
+	}
+
+	// Headless display servers select the dummy compositor without creating an RD.
+	if (OS::get_singleton()->is_hybrid_deferred() && display_server->get_name() == NULL_DISPLAY_DRIVER) {
+		WARN_PRINT("Hybrid Deferred requires a RenderingDevice. Using the dummy renderer for headless display.");
+		OS::get_singleton()->set_current_rendering_method("dummy", OS::RENDERING_SOURCE_FALLBACK);
+		OS::get_singleton()->set_current_rendering_driver_name("dummy", OS::RENDERING_SOURCE_FALLBACK);
 	}
 
 	// Max FPS needs to be set after the DisplayServer is created.

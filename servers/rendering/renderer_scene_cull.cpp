@@ -30,6 +30,8 @@
 
 #include "renderer_scene_cull.h"
 
+#include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
+
 #include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
@@ -981,6 +983,7 @@ void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float
 	ERR_FAIL_NULL(instance);
 
 	instance->transparency = p_transparency;
+	instance->version++;
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
 		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
@@ -1572,6 +1575,7 @@ void RendererSceneCull::instance_geometry_set_shader_parameter(RID p_instance, c
 	ERR_FAIL_NULL(instance);
 
 	instance->instance_uniforms.set(instance->self, p_parameter, p_value);
+	instance->version++; // Instance uniforms can change emission without a BVH update.
 }
 
 Variant RendererSceneCull::instance_geometry_get_shader_parameter(RID p_instance, const StringName &p_parameter) const {
@@ -2678,8 +2682,18 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	ERR_FAIL_NULL(camera);
 
 	Vector2 jitter;
+	Vector2 temporal_jitter_pixels;
 	float taa_frame_count = 0.0f;
-	if (p_jitter_phase_count > 0) {
+	const auto *temporal_upscaler = p_render_buffers->get_temporal_upscaler();
+	const bool temporal_upscaling = temporal_upscaler && p_jitter_phase_count > 0 &&
+			(camera->type != Camera::ORTHOGONAL || p_xr_interface.is_valid() || temporal_upscaler->get_capabilities().supports_orthographic_cameras);
+	if (temporal_upscaling) {
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		// Projection correction adds jitter in NDC after the Y flip.
+		temporal_jitter_pixels = temporal_upscaler->get_jitter_offset(frame, p_jitter_phase_count);
+		jitter = RendererRD::jitter_pixels_to_ndc(temporal_jitter_pixels, Size2i(p_viewport_size));
+		taa_frame_count = float(frame % p_jitter_phase_count);
+	} else if (!temporal_upscaler && p_jitter_phase_count > 0) {
 		uint32_t current_jitter_count = camera_jitter_array.size();
 		if (p_jitter_phase_count != current_jitter_count) {
 			// Resize the jitter array and fill it with the pre-computed Halton sequence.
@@ -2771,6 +2785,10 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 			camera_data.set_camera(transforms[0], projections[0], false, camera->vaspect, jitter, p_jitter_phase_count, camera->visible_layers);
 		} else if (view_count == 2) {
 			camera_data.set_multiview_camera(view_count, transforms, projections, false, camera->vaspect, camera->visible_layers);
+			if (temporal_upscaling) {
+				camera_data.taa_jitter = jitter;
+				camera_data.taa_frame_count = taa_frame_count;
+			}
 		} else {
 			// this won't be called (see fail check above) but keeping this comment to indicate we may support more then 2 views in the future...
 		}
@@ -2784,6 +2802,13 @@ void RendererSceneCull::render_camera(const Ref<RenderSceneBuffers> &p_render_bu
 	// For now just cull on the first camera
 	RendererSceneOcclusionCull::get_singleton()->buffer_update(p_viewport, camera_data.main_transform, camera_data.main_projection, camera_data.is_orthogonal);
 
+	camera_data.camera = p_camera;
+	camera_data.scenario = p_scenario;
+	camera_data.temporal_upscaling = temporal_upscaling;
+	camera_data.temporal_jitter_pixels = temporal_jitter_pixels;
+	if (temporal_upscaling) {
+		camera_data.temporal_history_version = RSG::viewport->viewport_get_temporal_history_version(p_viewport);
+	}
 	_render_scene(&camera_data, p_render_buffers, environment, camera->attributes, compositor, camera->visible_layers, p_scenario, p_viewport, p_shadow_atlas, RID(), -1, p_screen_mesh_lod_threshold, p_window_output_max_value, true, r_render_info);
 #endif
 }
@@ -3298,6 +3323,81 @@ void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Ve
 	RSG::particles_storage->particles_set_view_axis(p_particles, p_axis, p_up_axis);
 }
 
+void RendererSceneCull::_gather_world_chunk(uint32_t p_index, WorldGather *p_gather) {
+	WorldGather::Chunk &chunk = p_gather->chunks[p_index];
+	const auto &data = p_gather->scenario->instance_data;
+	const uint64_t count = data.size();
+	const uint32_t end = count * (p_index + 1) / p_gather->chunks.size();
+	for (uint32_t i = count * p_index / p_gather->chunks.size(); i < end; i++) {
+		const InstanceData &entry = data[i];
+		const uint32_t type = entry.flags & InstanceData::FLAG_BASE_TYPE_MASK;
+		if (!(entry.layer_mask & p_gather->layers) || (type != RSE::INSTANCE_LIGHT && !((1u << type) & RSE::INSTANCE_GEOMETRY_MASK))) {
+			continue;
+		}
+		const Instance &instance = *entry.instance;
+		if (!instance.visible) {
+			continue;
+		}
+		for (const AABB &region : *p_gather->regions) {
+			if (!region.intersects_inclusive(instance.transformed_aabb)) {
+				continue;
+			}
+			if (type == RSE::INSTANCE_LIGHT) {
+				chunk.result.lights.push_back(RID::from_uint64(entry.instance_data_rid));
+			} else if (entry.instance_geometry && !(entry.flags & InstanceData::FLAG_CAST_SHADOWS_ONLY)) {
+				const auto *geom = static_cast<const InstanceGeometryData *>(instance.base_data);
+				const bool deforming = instance.mesh_instance.is_valid() || instance.dynamic_gi || instance.redraw_if_visible || geom->material_is_animated || type != RSE::INSTANCE_MESH;
+				chunk.result.geometry.push_back({ instance.self, entry.instance_geometry, instance.transformed_aabb, instance.version, entry.layer_mask, deforming });
+				if (instance.mesh_instance.is_valid()) {
+					chunk.meshes.push_back(instance.mesh_instance);
+				}
+			}
+			break; // Nested regions must not duplicate geometry or lights.
+		}
+	}
+}
+
+void RendererSceneCull::_gather_world(const Ref<RenderSceneBuffers> &p_buffers, Scenario *p_scenario, const Vector3 &p_camera, uint32_t p_layers) {
+	LocalVector<AABB> regions;
+	if (!scene_render->prepare_world_region_query(p_buffers, p_scenario->self, p_camera, regions)) {
+		return;
+	}
+	WorldGather gather = { p_scenario, &regions, p_layers, {} };
+	gather.chunks.resize(p_scenario->instance_data.size() > thread_cull_threshold ? scene_cull_result_threads.size() : 1);
+	if (gather.chunks.size() > 1) {
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		auto task = pool->add_template_group_task(this, &RendererSceneCull::_gather_world_chunk, &gather, gather.chunks.size(), -1, true, SNAME("WorldRegionGather"));
+		pool->wait_for_group_task_completion(task);
+	} else {
+		_gather_world_chunk(0, &gather);
+	}
+	RendererSceneRender::WorldRegionResult result;
+	// Directionals have no finite BVH bounds. Do not apply the camera's directional cap.
+	for (Instance *light : p_scenario->directional_lights) {
+		if (light->visible && (light->layer_mask & p_layers) && light->base_data && RSG::light_storage->light_directional_get_sky_mode(light->base) != RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
+			result.lights.push_back(static_cast<InstanceLightData *>(light->base_data)->instance);
+		}
+	}
+	bool update_meshes = false;
+	// Contiguous ranges merged in index order, not worker completion order.
+	for (const WorldGather::Chunk &chunk : gather.chunks) {
+		for (const auto &geometry : chunk.result.geometry) {
+			result.geometry.push_back(geometry);
+		}
+		for (RID light : chunk.result.lights) {
+			result.lights.push_back(light);
+		}
+		for (RID mesh : chunk.meshes) {
+			RSG::mesh_storage->mesh_instance_check_for_update(mesh);
+			update_meshes = true;
+		}
+	}
+	if (update_meshes) {
+		RSG::mesh_storage->update_mesh_instances();
+	}
+	scene_render->submit_world_regions(p_buffers, std::move(result));
+}
+
 void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows, RenderingServerTypes::RenderInfo *r_render_info) {
 	Instance *render_reflection_probe = instance_owner.get_or_null(p_reflection_probe); //if null, not rendering to it
 
@@ -3724,7 +3824,18 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	const RendererSceneRender::CameraData *prev_camera_data = p_camera_data;
 	if (p_viewport.is_valid()) {
 		occluders_tex = RSG::viewport->viewport_get_occluder_debug_texture(p_viewport);
-		prev_camera_data = RSG::viewport->viewport_get_prev_camera_data(p_viewport);
+		uint64_t prev_frame = 0;
+		prev_camera_data = RSG::viewport->viewport_get_prev_camera_data(p_viewport, prev_frame);
+		const uint64_t frame = RSG::rasterizer->get_frame_number();
+		if (p_camera_data->temporal_upscaling && (prev_frame >= frame || frame - prev_frame != 1 || !prev_camera_data->temporal_upscaling || p_camera_data->camera != prev_camera_data->camera ||
+				p_camera_data->scenario != prev_camera_data->scenario || p_camera_data->temporal_history_version != prev_camera_data->temporal_history_version ||
+				p_camera_data->view_count != prev_camera_data->view_count)) {
+			prev_camera_data = p_camera_data;
+		}
+	}
+
+	if (p_reflection_probe.is_null()) {
+		_gather_world(p_render_buffers, scenario, camera_position, p_visible_layers);
 	}
 
 	RENDER_TIMESTAMP("Render 3D Scene");

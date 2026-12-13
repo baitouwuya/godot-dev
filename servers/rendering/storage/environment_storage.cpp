@@ -454,8 +454,8 @@ void RendererEnvironmentStorage::environment_set_volumetric_fog(RID p_env, bool 
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 #ifdef DEBUG_ENABLED
-	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus" && p_enable) {
-		WARN_PRINT_ONCE_ED("Volumetric fog is only available when using the Forward+ renderer.");
+	if (!OS::get_singleton()->is_clustered_rendering_method() && p_enable) {
+		WARN_PRINT_ONCE_ED("Volumetric fog is only available when using the Forward+ or Hybrid Deferred renderer.");
 	}
 #endif
 	env->volumetric_fog_enabled = p_enable;
@@ -649,8 +649,8 @@ void RendererEnvironmentStorage::environment_set_ssr(RID p_env, bool p_enable, i
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 #ifdef DEBUG_ENABLED
-	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus" && p_enable) {
-		WARN_PRINT_ONCE_ED("Screen-space reflections (SSR) are only available when using the Forward+ renderer.");
+	if (!OS::get_singleton()->is_clustered_rendering_method() && p_enable) {
+		WARN_PRINT_ONCE_ED("Screen-space reflections (SSR) are only available when using the Forward+ or Hybrid Deferred renderer.");
 	}
 #endif
 	env->ssr_enabled = p_enable;
@@ -697,7 +697,7 @@ void RendererEnvironmentStorage::environment_set_ssao(RID p_env, bool p_enable, 
 	ERR_FAIL_NULL(env);
 #ifdef DEBUG_ENABLED
 	if (OS::get_singleton()->get_current_rendering_method() == "mobile" && p_enable) {
-		WARN_PRINT_ONCE_ED("Screen-space ambient occlusion (SSAO) is only available when using the Forward+ or Compatibility renderers.");
+		WARN_PRINT_ONCE_ED("Screen-space ambient occlusion (SSAO) is only available when using the Forward+, Hybrid Deferred or Compatibility renderers.");
 	}
 #endif
 	env->ssao_enabled = p_enable;
@@ -771,8 +771,8 @@ void RendererEnvironmentStorage::environment_set_ssil(RID p_env, bool p_enable, 
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 #ifdef DEBUG_ENABLED
-	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus" && p_enable) {
-		WARN_PRINT_ONCE_ED("Screen-space indirect lighting (SSIL) is only available when using the Forward+ renderer.");
+	if (!OS::get_singleton()->is_clustered_rendering_method() && p_enable) {
+		WARN_PRINT_ONCE_ED("Screen-space indirect lighting (SSIL) is only available when using the Forward+ or Hybrid Deferred renderer.");
 	}
 #endif
 	env->ssil_enabled = p_enable;
@@ -818,8 +818,8 @@ void RendererEnvironmentStorage::environment_set_sdfgi(RID p_env, bool p_enable,
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL(env);
 #ifdef DEBUG_ENABLED
-	if (OS::get_singleton()->get_current_rendering_method() != "forward_plus" && p_enable) {
-		WARN_PRINT_ONCE_ED("SDFGI is only available when using the Forward+ renderer.");
+	if (!OS::get_singleton()->is_clustered_rendering_method() && p_enable) {
+		WARN_PRINT_ONCE_ED("SDFGI is only available when using the Forward+ or Hybrid Deferred renderer.");
 	}
 #endif
 	env->sdfgi_enabled = p_enable;

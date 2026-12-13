@@ -1,0 +1,10 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+
+if "RD_GLSL" in env["BUILDERS"]:
+    local_includes = Glob("*_inc.glsl")
+    includes = local_includes + Glob("../*_inc.glsl") + Glob("../forward_clustered/*_inc.glsl")
+    for shader in ("deferred_direct.glsl", "deferred_composite.glsl", "gbuffer_resolve.glsl", "hybrid_debug.glsl", "cache_reduce.glsl", "cache_occupancy.glsl", "cache_relight.glsl", "cache_bounce.glsl", "cache_commit.glsl", "radiance_hiz.glsl", "probe_place.glsl", "probe_trace.glsl", "probe_filter.glsl", "probe_integrate.glsl", "reflection_classify.glsl", "reflection_trace.glsl", "temporal_filter.glsl", "atrous_filter.glsl"):
+        env.Depends(env.RD_GLSL(shader), includes + ["#glsl_builders.py"])

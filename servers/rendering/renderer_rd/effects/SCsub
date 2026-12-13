@@ -70,11 +70,31 @@ if env["platform"] != "web":
     env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
     env.servers_sources += thirdparty_obj
 
+# Keep the FSR 3 headers and C symbols isolated from the older FSR 2 SDK.
+if env["platform"] != "web" and (env["vulkan"] or env["d3d12"]):
+    fsr3_dir = "#thirdparty/amd-fsr3/"
+    env_fsr3 = env_effects.Clone()
+    env_fsr3.Prepend(CPPPATH=[fsr3_dir + "include", fsr3_dir])
+    env_fsr3_vendor = env_fsr3.Clone()
+    env_fsr3_vendor.disable_warnings()
+    env_fsr3_vendor.Append(CPPDEFINES=[("ffxAssertReport", "godot_fsr3AssertReport"), ("ffxAssertSetPrintingCallback", "godot_fsr3AssertSetPrintingCallback")])
+    fsr3_sources = ["ffx_assert.cpp", "ffx_message.cpp", "ffx_object_management.cpp", "ffx_fsr3upscaler.cpp"]
+    env_fsr3_vendor.add_source_files(env.servers_sources, [fsr3_dir + f for f in fsr3_sources])
+    env_fsr3.add_source_files(env.servers_sources, "fsr3.cpp")
+    if env["platform"] == "windows" and env["arch"] == "x86_64":
+        env_ffx_api = env.Clone()
+        env_ffx_api.Prepend(CPPPATH=["#thirdparty", "#thirdparty/vulkan/include"])
+        env_ffx_api.AppendUnique(CPPDEFINES=["_WINDOWS"])
+        if env["tests"]:
+            env_ffx_api.AppendUnique(CPPDEFINES=["TESTS_ENABLED"])
+        env_ffx_api.add_source_files(env.servers_sources, "fsr3_ffx_api.cpp")
+
 # Godot source files
 
 module_obj = []
 
-env_effects.add_source_files(module_obj, "*.cpp")
+if not methods.add_source_files_scu(env_effects, module_obj, "*.cpp"):
+    env_effects.add_source_files(module_obj, [f for f in Glob("*.cpp") if f.name not in ("fsr3.cpp", "fsr3_ffx_api.cpp")])
 env.servers_sources += module_obj
 
 # Needed to force rebuilding the module files when the thirdparty library is updated.

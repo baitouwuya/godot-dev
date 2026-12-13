@@ -39,6 +39,7 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_shader_container.h"
 #include "servers/rendering/shader_include_db.h"
@@ -1187,7 +1188,17 @@ Error RenderingDevice::buffer_update(RID p_buffer, uint32_t p_offset, uint32_t p
 	return _buffer_update(buffer, p_buffer, p_offset, p_size, p_data);
 }
 
-Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources) {
+Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources, BitField<RDD::PipelineStageBits> p_stages) {
+	return _driver_callback_add(p_callback, nullptr, p_userdata, p_resources, p_stages, {});
+}
+
+Error RenderingDevice::driver_callback_add(RDD::ExternalDriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources, BitField<RDD::PipelineStageBits> p_stages, const Ref<RefCounted> &p_lifetime) {
+	ERR_FAIL_COND_V(p_stages.is_empty(), ERR_INVALID_PARAMETER);
+	return _driver_callback_add(nullptr, p_callback, p_userdata, p_resources, p_stages, p_lifetime);
+}
+
+Error RenderingDevice::_driver_callback_add(RDD::DriverCallback p_callback, RDD::ExternalDriverCallback p_external_callback, void *p_userdata, VectorView<CallbackResource> p_resources, BitField<RDD::PipelineStageBits> p_stages, const Ref<RefCounted> &p_lifetime) {
+	ERR_FAIL_COND_V(!p_callback && !p_external_callback, ERR_INVALID_PARAMETER);
 	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
 
 	ERR_FAIL_COND_V_MSG(draw_list.active, ERR_INVALID_PARAMETER,
@@ -1197,47 +1208,69 @@ Error RenderingDevice::driver_callback_add(RDD::DriverCallback p_callback, void 
 	ERR_FAIL_COND_V_MSG(raytracing_list.active, ERR_INVALID_PARAMETER,
 			"Driver callback is forbidden during creation of a raytracing list.");
 
-	thread_local LocalVector<RDG::ResourceTracker *> trackers;
-	thread_local LocalVector<RDG::ResourceUsage> usages;
-
-	uint32_t resource_count = p_resources.size();
-	trackers.resize(resource_count);
-	usages.resize(resource_count);
-
-	if (resource_count > 0) {
-		for (uint32_t i = 0; i < p_resources.size(); i++) {
-			const CallbackResource &cr = p_resources[i];
-			switch (cr.type) {
-				case CALLBACK_RESOURCE_TYPE_BUFFER: {
-					Buffer *buffer = _get_buffer_from_owner(cr.rid);
-					if (!buffer) {
-						ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, vformat("Argument %d is not a valid buffer of any type.", i));
-					}
-					if (_buffer_make_mutable(buffer, cr.rid)) {
-						draw_graph.add_synchronization();
-					}
-					trackers[i] = buffer->draw_tracker;
-					usages[i] = (RDG::ResourceUsage)cr.usage;
-				} break;
-				case CALLBACK_RESOURCE_TYPE_TEXTURE: {
-					Texture *texture = texture_owner.get_or_null(cr.rid);
-					if (!texture) {
-						ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, vformat("Argument %d is not a valid texture.", i));
-					}
-					if (_texture_make_mutable(texture, cr.rid)) {
-						draw_graph.add_synchronization();
-					}
-					trackers[i] = texture->draw_tracker;
-					usages[i] = (RDG::ResourceUsage)cr.usage;
-				} break;
-				default: {
-					CRASH_NOW_MSG("Invalid callback resource type.");
-				} break;
-			}
+	for (uint32_t i = 0; i < p_resources.size(); i++) {
+		const CallbackResource &resource = p_resources[i];
+		ERR_FAIL_INDEX_V(resource.usage, CALLBACK_RESOURCE_USAGE_MAX, ERR_INVALID_PARAMETER);
+		ERR_FAIL_COND_V(p_external_callback && resource.usage == CALLBACK_RESOURCE_USAGE_NONE, ERR_INVALID_PARAMETER);
+		if (resource.type == CALLBACK_RESOURCE_TYPE_BUFFER) {
+			ERR_FAIL_NULL_V(_get_buffer_from_owner(resource.rid), ERR_INVALID_PARAMETER);
+		} else {
+			ERR_FAIL_COND_V(resource.type != CALLBACK_RESOURCE_TYPE_TEXTURE, ERR_INVALID_PARAMETER);
+			ERR_FAIL_NULL_V(texture_owner.get_or_null(resource.rid), ERR_INVALID_PARAMETER);
 		}
 	}
 
-	draw_graph.add_driver_callback(p_callback, p_userdata, trackers, usages);
+	RDD::CommandBufferID external_buffer;
+	if (p_external_callback) {
+		if (!driver->supports_external_command_buffers()) {
+			return ERR_UNAVAILABLE;
+		}
+		Frame &current_frame = frames[frame];
+		RDG::CommandBufferPool &pool = current_frame.command_buffer_pool;
+		if (pool.external_buffers_used == pool.external_buffers.size()) {
+			const RDD::CommandBufferID buffer = driver->command_buffer_create(pool.pool);
+			if (!buffer) {
+				return ERR_CANT_CREATE;
+			}
+			pool.external_buffers.push_back(buffer);
+		}
+		external_buffer = pool.external_buffers[pool.external_buffers_used++];
+		if (!driver->command_buffer_begin(external_buffer)) {
+			return ERR_CANT_CREATE;
+		}
+		const Error result = p_external_callback(driver, external_buffer, p_userdata);
+		const bool closed = driver->command_buffer_end_external(external_buffer);
+		if (p_lifetime.is_valid()) {
+			current_frame.external_callback_lifetimes.push_back(p_lifetime);
+		}
+		if (result != OK || !closed) {
+			return result != OK ? result : FAILED;
+		}
+	}
+
+	thread_local LocalVector<RDG::ResourceTracker *> trackers;
+	thread_local LocalVector<RDG::ResourceUsage> usages;
+	trackers.clear();
+	usages.clear();
+	for (uint32_t i = 0; i < p_resources.size(); i++) {
+		const CallbackResource &resource = p_resources[i];
+		if (resource.type == CALLBACK_RESOURCE_TYPE_BUFFER) {
+			Buffer *buffer = _get_buffer_from_owner(resource.rid);
+			if (_buffer_make_mutable(buffer, resource.rid)) {
+				draw_graph.add_synchronization();
+			}
+			trackers.push_back(buffer->draw_tracker);
+		} else {
+			Texture *texture = texture_owner.get_or_null(resource.rid);
+			if (_texture_make_mutable(texture, resource.rid)) {
+				draw_graph.add_synchronization();
+			}
+			trackers.push_back(texture->draw_tracker);
+		}
+		usages.push_back(RDG::ResourceUsage(resource.usage));
+	}
+
+	draw_graph.add_driver_callback(p_callback, p_userdata, trackers, usages, p_stages, external_buffer);
 
 	return OK;
 }
@@ -1724,6 +1757,8 @@ RID RenderingDevice::texture_create(const TextureFormat &p_format, const Texture
 	// Create.
 
 	Texture texture;
+	texture.native_identity_view = p_view.swizzle_r == TEXTURE_SWIZZLE_R && p_view.swizzle_g == TEXTURE_SWIZZLE_G &&
+			p_view.swizzle_b == TEXTURE_SWIZZLE_B && p_view.swizzle_a == TEXTURE_SWIZZLE_A && tv.format == format.format;
 	format.usage_bits |= forced_usage_bits;
 	texture.driver_id = driver->texture_create(format, tv);
 	ERR_FAIL_COND_V(!texture.driver_id, RID());
@@ -1823,6 +1858,8 @@ RID RenderingDevice::texture_create_shared(const TextureView &p_view, RID p_with
 	tv.swizzle_g = p_view.swizzle_g;
 	tv.swizzle_b = p_view.swizzle_b;
 	tv.swizzle_a = p_view.swizzle_a;
+	texture.native_identity_view = p_view.swizzle_r == TEXTURE_SWIZZLE_R && p_view.swizzle_g == TEXTURE_SWIZZLE_G &&
+			p_view.swizzle_b == TEXTURE_SWIZZLE_B && p_view.swizzle_a == TEXTURE_SWIZZLE_A;
 
 	if (create_shared) {
 		texture.driver_id = driver->texture_create_shared(texture.driver_id, tv);
@@ -1989,6 +2026,8 @@ RID RenderingDevice::texture_create_shared_from_slice(const TextureView &p_view,
 	tv.swizzle_g = p_view.swizzle_g;
 	tv.swizzle_b = p_view.swizzle_b;
 	tv.swizzle_a = p_view.swizzle_a;
+	texture.native_identity_view = p_view.swizzle_r == TEXTURE_SWIZZLE_R && p_view.swizzle_g == TEXTURE_SWIZZLE_G &&
+			p_view.swizzle_b == TEXTURE_SWIZZLE_B && p_view.swizzle_a == TEXTURE_SWIZZLE_A;
 
 	if (p_slice_type == TEXTURE_SLICE_CUBEMAP) {
 		ERR_FAIL_COND_V_MSG(p_layer >= src_texture->layers, RID(),
@@ -2966,6 +3005,36 @@ RD::TextureFormat RenderingDevice::texture_get_format(RID p_texture) {
 	tf.is_discardable = tex->is_discardable;
 
 	return tf;
+}
+
+bool RenderingDevice::texture_is_whole_native_resource(RID p_texture) {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	const Texture *texture = texture_owner.get_or_null(p_texture);
+	if (!texture || texture->shared_fallback || !texture->native_identity_view) {
+		return false;
+	}
+	if (texture->owner.is_null()) {
+		return true;
+	}
+	const Texture *owner = texture_owner.get_or_null(texture->owner);
+	return owner && !owner->shared_fallback && owner->native_identity_view && texture->format == owner->format &&
+			texture->type == owner->type && texture->base_layer == 0 && texture->base_mipmap == 0 &&
+			texture->layers == owner->layers && texture->mipmaps == owner->mipmaps;
+}
+
+bool RenderingDevice::supports_external_command_buffers() const {
+	ERR_RENDER_THREAD_GUARD_V(false);
+	return driver->supports_external_command_buffers();
+}
+
+uint64_t RenderingDevice::get_device_proc_address_function() const {
+	ERR_RENDER_THREAD_GUARD_V(0);
+	return driver->get_device_proc_address_function();
+}
+
+RDD::NativeComputeFeatures RenderingDevice::get_native_compute_features() const {
+	ERR_RENDER_THREAD_GUARD_V(RDD::NativeComputeFeatures());
+	return driver->get_native_compute_features();
 }
 
 Size2i RenderingDevice::texture_size(RID p_texture) {
@@ -7961,6 +8030,7 @@ bool RenderingDevice::can_sync() {
 }
 
 void RenderingDevice::_free_pending_resources(int p_frame) {
+	frames[p_frame].external_callback_lifetimes.clear();
 	// Free in dependency usage order, so nothing weird happens.
 	// Pipelines.
 	while (frames[p_frame].render_pipelines_to_dispose_of.front()) {
@@ -8194,10 +8264,7 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 	// there'll be more.
 	uint32_t command_buffer_count = 1;
 	RDG::CommandBufferPool &buffer_pool = frames[frame].command_buffer_pool;
-	if (buffer_pool.buffers_used > 0) {
-		command_buffer_count += buffer_pool.buffers_used;
-		buffer_pool.buffers_used = 0;
-	}
+	command_buffer_count += buffer_pool.submission_tail.size();
 
 	thread_local LocalVector<RDD::SwapChainID> swap_chains;
 	swap_chains.clear();
@@ -8213,7 +8280,7 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 		RDD::SemaphoreID signal_semaphore;
 		RDD::FenceID signal_fence;
 		if (i > 0) {
-			command_buffer = buffer_pool.buffers[i - 1];
+			command_buffer = buffer_pool.submission_tail[i - 1];
 		} else {
 			command_buffer = frames[frame].command_buffer;
 		}
@@ -8241,6 +8308,9 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 		wait_semaphores[0] = signal_semaphore;
 	}
 
+	buffer_pool.submission_tail.clear();
+	buffer_pool.buffers_used = 0;
+	buffer_pool.external_buffers_used = 0;
 	frames[frame].semaphores_to_wait_on.clear();
 }
 
@@ -8454,19 +8524,6 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 		split_swapchain_into_its_own_cmd_buffer = false;
 	}
 
-	if (is_main_instance) {
-		// Only the singleton instance with a display should print this information.
-		String rendering_method;
-		if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
-			rendering_method = "Forward Mobile";
-		} else {
-			rendering_method = "Forward+";
-		}
-
-		// Output our device version.
-		Engine::get_singleton()->print_header(vformat("%s %s - %s - Using Device #%d: %s - %s", get_device_api_name(), get_device_api_version(), rendering_method, device_index, _get_device_vendor_name(device), device.name));
-	}
-
 	// Pick the main queue family. It is worth noting we explicitly do not request the transfer bit, as apparently the specification defines
 	// that the existence of either the graphics or compute bit implies that the queue can also do transfer operations, but it is optional
 	// to indicate whether it supports them or not with the dedicated transfer bit if either is set.
@@ -8657,6 +8714,21 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	draw_list = DrawList();
 	compute_list = ComputeList();
 	raytracing_list = RaytracingList();
+
+	if (is_main_instance) {
+		RendererCompositorRD::preflight_rendering_method(*this);
+		String rendering_method;
+		if (OS::get_singleton()->is_hybrid_deferred()) {
+			rendering_method = "Hybrid Deferred";
+		} else if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
+			rendering_method = "Forward Mobile";
+		} else {
+			rendering_method = "Forward+";
+		}
+
+		// Output our device version.
+		Engine::get_singleton()->print_header(vformat("%s %s - %s - Using Device #%d: %s - %s", get_device_api_name(), get_device_api_version(), rendering_method, device_index, _get_device_vendor_name(device), device.name));
+	}
 
 	bool project_pipeline_cache_enable = GLOBAL_GET("rendering/rendering_device/pipeline_cache/enable");
 	if (is_main_instance && project_pipeline_cache_enable) {
@@ -9027,7 +9099,7 @@ void RenderingDevice::finalize() {
 		driver->fence_free(frames[i].fence);
 
 		RDG::CommandBufferPool &buffer_pool = frames[i].command_buffer_pool;
-		for (uint32_t j = 0; j < buffer_pool.buffers.size(); j++) {
+		for (uint32_t j = 0; j < buffer_pool.semaphores.size(); j++) {
 			driver->semaphore_free(buffer_pool.semaphores[j]);
 		}
 

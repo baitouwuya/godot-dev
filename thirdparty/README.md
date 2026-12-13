@@ -17,6 +17,15 @@ Files extracted from upstream source:
 - `LICENSE-MIT`
 
 
+## amd-ffx-api
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0
+- Version: FidelityFX SDK 2.4.0
+- License: MIT
+
+Only the public C headers needed for optional runtime upscaler dispatch are
+vendored. See `amd-ffx-api/GODOT.md` for the scope and DLL lookup rules.
+
 ## amd-fsr
 
 - Upstream: https://github.com/GPUOpen-Effects/FidelityFX-FSR
@@ -46,6 +55,17 @@ Patches:
 - `0001-build-fixes.patch` ([GH-81197](https://github.com/godotengine/godot/pull/81197))
 - `0002-godot-fsr2-options.patch` ([GH-81197](https://github.com/godotengine/godot/pull/81197))
 
+
+## amd-fsr3
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4
+- Version: FidelityFX SDK 1.1.4, FSR 3 Upscaler 3.1.4
+- License: MIT
+
+The snapshot includes the upscaler component, the shared assertion, message and
+object management code it calls, the Vulkan GLSL entry points, and the
+transitive host and GPU headers. It includes no frame generation or AMD runtime
+backend. See `amd-fsr3/GODOT.md` for the local changes.
 
 ## angle
 

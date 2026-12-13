@@ -1784,6 +1784,19 @@ Vector<uint8_t> RenderingDeviceDriverD3D12::texture_get_data(TextureID p_texture
 	ERR_FAIL_V_MSG(Vector<uint8_t>(), "Cannot get texture data. CPU readable textures are unsupported on D3D12.");
 }
 
+bool RenderingDeviceDriverD3D12::texture_supports_sampled_color_samples(DataFormat p_format, TextureSamples p_samples) {
+	const DXGI_FORMAT format = RD_TO_D3D12_FORMAT[p_format].general_format;
+	D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {};
+	support.Format = format;
+	const UINT required = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+	if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) || (support.Support1 & required) != required ||
+			TEXTURE_SAMPLES_COUNT[p_samples] > _find_max_common_supported_sample_count(format)) {
+		return false;
+	}
+	MutexLock lock(format_sample_counts_mask_cache_mutex);
+	return (format_sample_counts_mask_cache[format] & (1u << p_samples)) != 0;
+}
+
 BitField<RDD::TextureUsageBits> RenderingDeviceDriverD3D12::texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) {
 	if (p_cpu_readable) {
 		// CPU readable textures are unsupported on D3D12.
@@ -2643,14 +2656,28 @@ bool RenderingDeviceDriverD3D12::command_buffer_begin_secondary(CommandBufferID 
 }
 
 void RenderingDeviceDriverD3D12::command_buffer_end(CommandBufferID p_cmd_buffer) {
-	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
-	HRESULT res = cmd_buf_info->cmd_list->Close();
+	ERR_FAIL_COND_MSG(!command_buffer_end_external(p_cmd_buffer), "Failed to close the D3D12 command list.");
+}
 
-	ERR_FAIL_COND_MSG(!SUCCEEDED(res), "Close failed with error " + vformat("0x%08ux", (uint64_t)res) + ".");
+bool RenderingDeviceDriverD3D12::command_buffer_end_external(CommandBufferID p_cmd_buffer) {
+	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
+	const HRESULT result = cmd_buf_info->cmd_list->Close();
+	command_invalidate_external_state(p_cmd_buffer);
+	return SUCCEEDED(result);
+}
+
+uint64_t RenderingDeviceDriverD3D12::command_buffer_get_native_handle(CommandBufferID p_cmd_buffer) const {
+	return uint64_t(reinterpret_cast<const CommandBufferInfo *>(p_cmd_buffer.id)->cmd_list.Get());
+}
+
+void RenderingDeviceDriverD3D12::command_invalidate_external_state(CommandBufferID p_cmd_buffer) {
+	CommandBufferInfo *cmd_buf_info = (CommandBufferInfo *)p_cmd_buffer.id;
 	cmd_buf_info->graphics_pso = nullptr;
-	cmd_buf_info->graphics_root_signature_crc = 0;
+	cmd_buf_info->graphics_root_signature_valid = false;
 	cmd_buf_info->compute_pso = nullptr;
-	cmd_buf_info->compute_root_signature_crc = 0;
+	cmd_buf_info->compute_root_signature_valid = false;
+	cmd_buf_info->nir_graphics_runtime_data_root_param_idx = UINT32_MAX;
+	cmd_buf_info->nir_compute_runtime_data_root_param_idx = UINT32_MAX;
 	cmd_buf_info->pending_dyn_params = true;
 	cmd_buf_info->descriptor_heaps_set = false;
 }
@@ -4804,9 +4831,10 @@ void RenderingDeviceDriverD3D12::command_bind_render_pipeline(CommandBufferID p_
 		cmd_buf_info->nir_compute_runtime_data_root_param_idx = UINT32_MAX;
 	}
 
-	if (cmd_buf_info->graphics_root_signature_crc != shader_info_in->root_signature_crc) {
+	if (!cmd_buf_info->graphics_root_signature_valid || cmd_buf_info->graphics_root_signature_crc != shader_info_in->root_signature_crc) {
 		cmd_buf_info->cmd_list->SetGraphicsRootSignature(shader_info_in->root_signature.Get());
 		cmd_buf_info->graphics_root_signature_crc = shader_info_in->root_signature_crc;
+		cmd_buf_info->graphics_root_signature_valid = true;
 	}
 
 	if (cmd_buf_info->pending_dyn_params || (cmd_buf_info->dyn_params.primitive_topology != render_info.dyn_params.primitive_topology)) {
@@ -5388,9 +5416,10 @@ void RenderingDeviceDriverD3D12::command_bind_compute_pipeline(CommandBufferID p
 		cmd_buf_info->nir_graphics_runtime_data_root_param_idx = UINT32_MAX;
 	}
 
-	if (cmd_buf_info->compute_root_signature_crc != shader_info_in->root_signature_crc) {
+	if (!cmd_buf_info->compute_root_signature_valid || cmd_buf_info->compute_root_signature_crc != shader_info_in->root_signature_crc) {
 		cmd_buf_info->cmd_list->SetComputeRootSignature(shader_info_in->root_signature.Get());
 		cmd_buf_info->compute_root_signature_crc = shader_info_in->root_signature_crc;
+		cmd_buf_info->compute_root_signature_valid = true;
 	}
 }
 
@@ -5808,6 +5837,13 @@ uint64_t RenderingDeviceDriverD3D12::limit_get(Limit p_limit) {
 			return D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION;
 		case LIMIT_MAX_TEXTURE_SIZE_CUBE:
 			return D3D12_REQ_TEXTURECUBE_DIMENSION;
+		case LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS:
+			return D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
+		case LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE:
+		case LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET:
+			return device_limits.max_uavs_across_all_stages;
+		case LIMIT_MAX_COMPUTE_WORKGROUP_INVOCATIONS:
+			return D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP;
 		case LIMIT_MAX_TEXTURES_PER_SHADER_STAGE:
 			return device_limits.max_srvs_per_shader_stage;
 		case LIMIT_MAX_UNIFORM_BUFFER_SIZE:

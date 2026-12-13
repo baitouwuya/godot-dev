@@ -305,6 +305,8 @@ public:
 	virtual void texture_get_copyable_layout(TextureID p_texture, const TextureSubresource &p_subresource, TextureCopyableLayout *r_layout) = 0;
 	// Returns the data of a texture layer for a CPU texture that was created with TEXTURE_USAGE_CPU_READ_BIT.
 	virtual Vector<uint8_t> texture_get_data(TextureID p_texture, uint32_t p_layer) = 0;
+	// Unlike the ordinary usage query this must not silently round the sample count down.
+	virtual bool texture_supports_sampled_color_samples(DataFormat p_format, TextureSamples p_samples) { return p_samples == TEXTURE_SAMPLES_1; }
 	virtual BitField<TextureUsageBits> texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) = 0;
 	virtual bool texture_can_make_shared_with_format(TextureID p_texture, DataFormat p_format, bool &r_raw_reinterpretation) = 0;
 
@@ -473,6 +475,17 @@ public:
 	virtual bool command_buffer_begin(CommandBufferID p_cmd_buffer) = 0;
 	virtual bool command_buffer_begin_secondary(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, uint32_t p_subpass, FramebufferID p_framebuffer) = 0;
 	virtual void command_buffer_end(CommandBufferID p_cmd_buffer) = 0;
+	// Isolated command buffers are submitted only if recording and closing both succeed.
+	virtual bool supports_external_command_buffers() const { return false; }
+	virtual bool command_buffer_end_external(CommandBufferID p_cmd_buffer) { return false; }
+	virtual uint64_t command_buffer_get_native_handle(CommandBufferID p_cmd_buffer) const { return 0; }
+	virtual uint64_t get_device_proc_address_function() const { return 0; }
+	struct NativeComputeFeatures {
+		bool linear_derivative_groups = false;
+		bool cooperative_matrix = false;
+	};
+	virtual NativeComputeFeatures get_native_compute_features() const { return {}; }
+	virtual void command_invalidate_external_state(CommandBufferID p_cmd_buffer) {}
 	virtual void command_buffer_execute_secondary(CommandBufferID p_cmd_buffer, VectorView<CommandBufferID> p_secondary_cmd_buffers) = 0;
 
 	/********************/
@@ -832,6 +845,7 @@ public:
 	/******************/
 
 	typedef void (*DriverCallback)(RenderingDeviceDriver *p_driver, CommandBufferID p_command_buffer, void *p_userdata);
+	typedef Error (*ExternalDriverCallback)(RenderingDeviceDriver *p_driver, CommandBufferID p_command_buffer, void *p_userdata);
 
 	/*****************/
 	/**** QUERIES ****/
@@ -933,6 +947,7 @@ public:
 		API_TRAIT_SUPPORTS_CLAMP_TO_BORDER,
 		API_TRAIT_SUPPORTS_STORAGE_TEXTURE_BARRIERS,
 		API_TRAIT_SUPPORTS_EXTENDED_STORAGE_FORMATS_READ_WRITE,
+		API_TRAIT_SUPPORTS_FRAGMENT_STORAGE_WRITES,
 	};
 
 	enum ShaderChangeInvalidation {

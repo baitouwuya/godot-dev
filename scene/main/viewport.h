@@ -104,7 +104,8 @@ public:
 		SCALING_3D_MODE_METALFX_SPATIAL,
 		SCALING_3D_MODE_METALFX_TEMPORAL,
 		SCALING_3D_MODE_NEAREST,
-		SCALING_3D_MODE_MAX
+		SCALING_3D_MODE_FSR3 = 6,
+		SCALING_3D_MODE_MAX = 7,
 	};
 
 	enum PositionalShadowAtlasQuadrantSubdiv {
@@ -187,6 +188,14 @@ public:
 		DEBUG_DRAW_INTERNAL_BUFFER,
 		DEBUG_DRAW_CLUSTER_AREA_LIGHTS,
 		DEBUG_DRAW_AREA_LIGHT_ATLAS,
+		DEBUG_DRAW_HYBRID_GBUFFER_ALBEDO,
+		DEBUG_DRAW_HYBRID_GBUFFER_NORMALS,
+		DEBUG_DRAW_HYBRID_MATERIAL_ROUTE,
+		DEBUG_DRAW_HYBRID_RADIANCE_HIZ,
+		DEBUG_DRAW_HYBRID_WORLD_CACHE,
+		DEBUG_DRAW_HYBRID_DIFFUSE_GI,
+		DEBUG_DRAW_HYBRID_SPECULAR_REFLECTIONS,
+		DEBUG_DRAW_HYBRID_HISTORY_CONFIDENCE,
 	};
 
 	enum DefaultCanvasItemTextureFilter {
@@ -606,6 +615,8 @@ public:
 
 	void set_scaling_3d_scale(float p_scaling_3d_scale);
 	float get_scaling_3d_scale() const;
+
+	void reset_temporal_upscaler_history();
 
 	void set_fsr_sharpness(float p_fsr_sharpness);
 	float get_fsr_sharpness() const;

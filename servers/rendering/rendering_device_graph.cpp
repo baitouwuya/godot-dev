@@ -86,6 +86,8 @@ String RenderingDeviceGraph::_usage_to_string(ResourceUsage p_usage) {
 			return "Attachment Depth Stencil Read Write";
 		case RESOURCE_USAGE_GENERAL:
 			return "General";
+		case RESOURCE_USAGE_EXTERNAL_COMMON_READ:
+			return "External Common Read";
 		default:
 			ERR_FAIL_V_MSG("Invalid", vformat("Invalid resource usage %d.", p_usage));
 	}
@@ -106,6 +108,7 @@ bool RenderingDeviceGraph::_is_write_usage(ResourceUsage p_usage) {
 		case RESOURCE_USAGE_ATTACHMENT_FRAGMENT_SHADING_RATE_READ:
 		case RESOURCE_USAGE_ATTACHMENT_FRAGMENT_DENSITY_MAP_READ:
 		case RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ:
+		case RESOURCE_USAGE_EXTERNAL_COMMON_READ:
 			return false;
 		case RESOURCE_USAGE_COPY_TO:
 		case RESOURCE_USAGE_RESOLVE_TO:
@@ -147,6 +150,7 @@ RDD::TextureLayout RenderingDeviceGraph::_usage_to_image_layout(ResourceUsage p_
 		case RESOURCE_USAGE_ATTACHMENT_FRAGMENT_DENSITY_MAP_READ:
 			return RDD::TEXTURE_LAYOUT_FRAGMENT_DENSITY_MAP_ATTACHMENT_OPTIMAL;
 		case RESOURCE_USAGE_GENERAL:
+		case RESOURCE_USAGE_EXTERNAL_COMMON_READ:
 			return RDD::TEXTURE_LAYOUT_GENERAL;
 		case RESOURCE_USAGE_NONE:
 			return RDD::TEXTURE_LAYOUT_UNDEFINED;
@@ -198,6 +202,8 @@ RDD::BarrierAccessBits RenderingDeviceGraph::_usage_to_access_bits(ResourceUsage
 			return RDD::BARRIER_ACCESS_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT;
 		case RESOURCE_USAGE_ATTACHMENT_FRAGMENT_DENSITY_MAP_READ:
 			return RDD::BARRIER_ACCESS_FRAGMENT_DENSITY_MAP_ATTACHMENT_READ_BIT;
+		case RESOURCE_USAGE_EXTERNAL_COMMON_READ:
+			return RDD::BARRIER_ACCESS_MEMORY_READ_BIT;
 		case RESOURCE_USAGE_GENERAL:
 			return RDD::BarrierAccessBits(RDD::BARRIER_ACCESS_MEMORY_READ_BIT | RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT);
 		case RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE:
@@ -1073,6 +1079,23 @@ void RenderingDeviceGraph::_wait_for_secondary_command_buffer_tasks() {
 	}
 }
 
+void RenderingDeviceGraph::CommandBufferPool::append_for_submission(RDD *p_driver, RDD::CommandBufferID p_buffer) {
+	if (submission_tail.size() == semaphores.size()) {
+		semaphores.push_back(p_driver->semaphore_create());
+	}
+	submission_tail.push_back(p_buffer);
+}
+
+RDD::CommandBufferID RenderingDeviceGraph::CommandBufferPool::begin_continuation(RDD *p_driver) {
+	if (buffers_used == buffers.size()) {
+		buffers.push_back(p_driver->command_buffer_create(pool));
+	}
+	const RDD::CommandBufferID buffer = buffers[buffers_used++];
+	append_for_submission(p_driver, buffer);
+	p_driver->command_buffer_begin(buffer);
+	return buffer;
+}
+
 void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
@@ -1110,7 +1133,21 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			} break;
 			case RecordedCommand::TYPE_DRIVER_CALLBACK: {
 				const RecordedDriverCallbackCommand *driver_callback_command = reinterpret_cast<const RecordedDriverCallbackCommand *>(command);
-				driver_callback_command->callback(driver, r_command_buffer, driver_callback_command->userdata);
+				if (driver_callback_command->external_buffer) {
+					// The graph owns the barriers, and the opaque SDK owns only this isolated list.
+					_run_label_command_change(r_command_buffer, -1, -1, false, false, nullptr, 0, r_current_label_index, r_current_label_level);
+					r_current_label_index = -1;
+					r_current_label_level = -1;
+					driver->command_buffer_end(r_command_buffer);
+					r_command_buffer_pool.append_for_submission(driver, driver_callback_command->external_buffer);
+					r_command_buffer = r_command_buffer_pool.begin_continuation(driver);
+					_run_label_command_change(r_command_buffer, -1, -1, true, true, nullptr, 0, r_current_label_index, r_current_label_level);
+				} else {
+					driver_callback_command->callback(driver, r_command_buffer, driver_callback_command->userdata);
+					if (!command->self_stages.is_empty()) {
+						driver->command_invalidate_external_state(r_command_buffer);
+					}
+				}
 			} break;
 			case RecordedCommand::TYPE_RAYTRACING_LIST: {
 				const RecordedRaytracingListCommand *raytracing_list_command = reinterpret_cast<const RecordedRaytracingListCommand *>(command);
@@ -1124,17 +1161,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					// Create or reuse a command buffer and finish recording the current one.
 					driver->command_buffer_end(r_command_buffer);
 
-					while (r_command_buffer_pool.buffers_used >= r_command_buffer_pool.buffers.size()) {
-						RDD::CommandBufferID command_buffer = driver->command_buffer_create(r_command_buffer_pool.pool);
-						RDD::SemaphoreID command_semaphore = driver->semaphore_create();
-						r_command_buffer_pool.buffers.push_back(command_buffer);
-						r_command_buffer_pool.semaphores.push_back(command_semaphore);
-					}
-
-					// Start recording on the next usable command buffer from the pool.
-					uint32_t command_buffer_index = r_command_buffer_pool.buffers_used++;
-					r_command_buffer = r_command_buffer_pool.buffers[command_buffer_index];
-					driver->command_buffer_begin(r_command_buffer);
+					r_command_buffer = r_command_buffer_pool.begin_continuation(driver);
 				}
 
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
@@ -1152,17 +1179,7 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 					// Create or reuse a command buffer and finish recording the current one.
 					driver->command_buffer_end(r_command_buffer);
 
-					while (r_command_buffer_pool.buffers_used >= r_command_buffer_pool.buffers.size()) {
-						RDD::CommandBufferID command_buffer = driver->command_buffer_create(r_command_buffer_pool.pool);
-						RDD::SemaphoreID command_semaphore = driver->semaphore_create();
-						r_command_buffer_pool.buffers.push_back(command_buffer);
-						r_command_buffer_pool.semaphores.push_back(command_semaphore);
-					}
-
-					// Start recording on the next usable command buffer from the pool.
-					uint32_t command_buffer_index = r_command_buffer_pool.buffers_used++;
-					r_command_buffer = r_command_buffer_pool.buffers[command_buffer_index];
-					driver->command_buffer_begin(r_command_buffer);
+					r_command_buffer = r_command_buffer_pool.begin_continuation(driver);
 				}
 
 				const VectorView clear_values(draw_list_command->clear_values(), draw_list_command->clear_values_count);
@@ -1919,7 +1936,7 @@ void RenderingDeviceGraph::add_buffer_update(RDD::BufferID p_dst, ResourceTracke
 	_add_command_to_graph(&p_dst_tracker, &buffer_usage, 1, command_index, command);
 }
 
-void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<RenderingDeviceGraph::ResourceUsage> p_usages) {
+void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, void *p_userdata, VectorView<ResourceTracker *> p_trackers, VectorView<RenderingDeviceGraph::ResourceUsage> p_usages, BitField<RDD::PipelineStageBits> p_stages, RDD::CommandBufferID p_external_buffer) {
 	DEV_ASSERT(p_trackers.size() == p_usages.size());
 
 	int32_t command_index;
@@ -1927,6 +1944,8 @@ void RenderingDeviceGraph::add_driver_callback(RDD::DriverCallback p_callback, v
 	command->type = RecordedCommand::TYPE_DRIVER_CALLBACK;
 	command->callback = p_callback;
 	command->userdata = p_userdata;
+	command->self_stages = p_stages;
+	command->external_buffer = p_external_buffer;
 	_add_command_to_graph((ResourceTracker **)p_trackers.ptr(), (ResourceUsage *)p_usages.ptr(), p_trackers.size(), command_index, command);
 }
 

@@ -83,6 +83,10 @@ public:
 		virtual bool casts_shadows() const = 0;
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const = 0;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const = 0;
+		virtual Vector<Pair<ShaderRD *, RID>> get_native_shader_versions() const {
+			const Pair<ShaderRD *, RID> primary = get_native_shader_and_version();
+			return primary.first ? Vector<Pair<ShaderRD *, RID>>{ primary } : Vector<Pair<ShaderRD *, RID>>{};
+		}
 
 		virtual ~ShaderData() {}
 

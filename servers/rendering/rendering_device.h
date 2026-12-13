@@ -307,6 +307,7 @@ public:
 		CALLBACK_RESOURCE_USAGE_GENERAL,
 		CALLBACK_RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ,
 		CALLBACK_RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE,
+		CALLBACK_RESOURCE_USAGE_EXTERNAL_COMMON_READ,
 		CALLBACK_RESOURCE_USAGE_MAX
 	};
 
@@ -316,7 +317,16 @@ public:
 		CallbackResourceUsage usage = CALLBACK_RESOURCE_USAGE_NONE;
 	};
 
-	Error driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources);
+	Error driver_callback_add(RDD::DriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources, BitField<RDD::PipelineStageBits> p_stages = {});
+	// Record eagerly on an isolated primary command buffer. A failed callback is never submitted.
+	// The callback must restore each resource to its declared usage and must not submit or wait.
+	// The optional lifetime is retained until the frame fence completes.
+	Error driver_callback_add(RDD::ExternalDriverCallback p_callback, void *p_userdata, VectorView<CallbackResource> p_resources, BitField<RDD::PipelineStageBits> p_stages, const Ref<RefCounted> &p_lifetime);
+	bool supports_external_command_buffers() const;
+	uint64_t get_device_proc_address_function() const;
+	RDD::NativeComputeFeatures get_native_compute_features() const;
+	// Native image APIs that cannot take a view must not receive partial or reinterpreted textures.
+	bool texture_is_whole_native_resource(RID p_texture);
 
 	/*****************/
 	/**** TEXTURE ****/
@@ -365,6 +375,7 @@ public:
 		bool is_resolve_buffer = false;
 		bool is_discardable = false;
 		bool is_subsampled = false;
+		bool native_identity_view = true;
 		bool has_initial_data = false;
 		bool pending_clear = false;
 
@@ -469,6 +480,11 @@ public:
 	Vector<uint8_t> texture_get_data(RID p_texture, uint32_t p_layer); // CPU textures will return immediately, while GPU textures will most likely force a flush
 	Error texture_get_data_async(RID p_texture, uint32_t p_layer, const Callable &p_callback);
 
+	bool texture_supports_sampled_color_samples(DataFormat p_format, TextureSamples p_samples) const {
+		ERR_FAIL_INDEX_V(p_format, DATA_FORMAT_MAX, false);
+		ERR_FAIL_INDEX_V(p_samples, TEXTURE_SAMPLES_MAX, false);
+		return driver->texture_supports_sampled_color_samples(p_format, p_samples);
+	}
 	bool texture_is_format_supported_for_usage(DataFormat p_format, BitField<TextureUsageBits> p_usage) const;
 	bool texture_is_shared(RID p_texture);
 	bool texture_is_valid(RID p_texture);
@@ -1781,6 +1797,7 @@ private:
 
 	struct Frame {
 		// List in usage order, from last to free to first to free.
+		Vector<Ref<RefCounted>> external_callback_lifetimes;
 		List<Buffer> buffers_to_dispose_of;
 		List<Texture> textures_to_dispose_of;
 		List<Framebuffer> framebuffers_to_dispose_of;
@@ -1865,6 +1882,7 @@ public:
 
 private:
 	void _free_pending_resources(int p_frame);
+	Error _driver_callback_add(RDD::DriverCallback p_callback, RDD::ExternalDriverCallback p_external_callback, void *p_userdata, VectorView<CallbackResource> p_resources, BitField<RDD::PipelineStageBits> p_stages, const Ref<RefCounted> &p_lifetime);
 
 	uint64_t texture_memory = 0;
 	uint64_t buffer_memory = 0;

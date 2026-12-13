@@ -154,6 +154,9 @@ public:
 		return OK;
 	}
 
+	// Resolve the method before the main device reports it or opens its pipeline cache.
+	static void preflight_rendering_method(const RenderingDevice &p_rd);
+
 	static RendererCompositor *_create_current() {
 		return memnew(RendererCompositorRD);
 	}
