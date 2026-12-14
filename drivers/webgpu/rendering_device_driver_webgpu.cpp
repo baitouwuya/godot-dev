@@ -59,10 +59,14 @@ uint64_t RenderingDeviceDriverWebGPU::api_trait_get(ApiTrait p_trait) {
 	switch (p_trait) {
 		case API_TRAIT_ASYNC_GPU_COMPLETION:
 		case API_TRAIT_OWNER_THREAD_GPU_OBJECTS:
+		case API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE:
 			return true;
 		case API_TRAIT_SHADER_CHANGE_INVALIDATION:
 			return SHADER_CHANGE_INVALIDATION_INCOMPATIBLE_SETS_PLUS_CASCADE;
-		case API_TRAIT_CLEARS_WITH_COPY_ENGINE:
+		// Typed clears use render passes, with a copy fallback for zero fills.
+		case API_TRAIT_TEXTURE_CLEARS_WITH_COPY_ENGINE:
+		// WebGPU owns layout transitions. Still honor barriers as pass breaks.
+		case API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS:
 		case API_TRAIT_SECONDARY_VIEWPORT_SCISSOR:
 		case API_TRAIT_SUPPORTS_INPUT_ATTACHMENTS:
 		case API_TRAIT_SUPPORTS_TEXTURE_VIEW_SWIZZLE:
@@ -133,6 +137,8 @@ bool RenderingDeviceDriverWebGPU::has_feature(Features p_feature) {
 		case SUPPORTS_FRAGMENT_SHADER_WITH_ONLY_SIDE_EFFECTS:
 		case SUPPORTS_FRAMEBUFFER_DEPTH_RESOLVE:
 		case SUPPORTS_IMAGE_ATOMIC_32_BIT: return true;
+		case SUPPORTS_RASTERIZATION_RATE_MAP:
+		case SUPPORTS_GPU_MAPPABLE_BUFFER: return false;
 		default: return false;
 	}
 }

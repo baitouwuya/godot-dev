@@ -31,7 +31,7 @@
 #include "mcp_gdscript_semantic_service.h"
 
 #include "core/config/project_settings.h"
-#include "core/object/script_language.h"
+#include "core/object/editor_language.h"
 #include "editor/mcp/providers/mcp_gdscript_result_builder.h"
 #include "editor/mcp/providers/mcp_script_analysis_sync.h"
 #include "editor/mcp/providers/mcp_workspace_edit_transaction.h"
@@ -177,7 +177,7 @@ MCPGDScriptSemanticService::OperationResult MCPGDScriptSemanticService::completi
 	if (!document.session->get_parse_result(document.path)) {
 		return _script_not_found(document.path);
 	}
-	List<ScriptLanguage::CodeCompletionOption> options;
+	List<EditorLanguage::CompletionOption> options;
 	document.workspace->completion(document.session, p_params, &options);
 	const MCPGDScriptResultBuilder result_builder(document.workspace, document.session, document.path);
 	return _success(result_builder.completion(options, p_limit));
@@ -264,7 +264,7 @@ MCPGDScriptSemanticService::OperationResult MCPGDScriptSemanticService::signatur
 		return _script_not_found(document.path);
 	}
 	LSP::SignatureHelp signature;
-	const Error error = document.workspace->resolve_signature(document.session, p_params, signature);
+	const Error error = document.workspace->resolve_signature(document.session, p_params, {}, signature);
 	const MCPGDScriptResultBuilder result_builder(document.workspace, document.session, document.path);
 	return _success(result_builder.signature_help(error == OK ? &signature : nullptr));
 }

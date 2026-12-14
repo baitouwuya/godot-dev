@@ -46,6 +46,8 @@
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/renderer_viewport.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 namespace RendererRD {
 
@@ -223,12 +225,12 @@ static RD::Uniform image(uint32_t p_binding, RID p_rid) {
 	return RD::Uniform(RD::UNIFORM_TYPE_IMAGE, p_binding, p_rid);
 }
 
-bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, uint32_t p_eye, RID p_depth) {
+bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, uint32_t p_eye, RID p_depth, RID p_normal_roughness) {
 	RadianceCache *cache = p_buffers.get_world_cache();
 	const Size2i size = p_data.render_buffers->get_internal_size();
 	// Avoid quarter-pixel starvation when an upscaler (e.g. FSR2 at 720p) already reduced internal resolution.
 	const bool half_res = is_half_resolution() && size.x > 1280 && size.y > 800;
-	if (!kernels || !is_enabled() || !cache || cache->get_radiance().is_null() || !p_buffers.allocate_radiance(p_eye, half_res)) {
+	if (!kernels || !is_enabled() || p_normal_roughness.is_null() || !cache || cache->get_radiance().is_null() || !p_buffers.allocate_radiance(p_eye, half_res)) {
 		return false;
 	}
 	HybridBuffers::View &eye = p_buffers.views[p_eye];
@@ -251,7 +253,14 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	for (uint32_t column = 0; column < 4; ++column) {
 		same_projection = same_projection && eye.previous_unjittered.columns[column].is_equal_approx(unjittered.columns[column]);
 	}
-	const bool history_valid = eye.history_valid && eye.last_frame + 1 == frame && eye.previous_region == region && same_projection &&
+	// The culler aliases the previous camera to the current one on a temporal reset.
+	const auto *current_camera = p_data.camera_data;
+	const auto *previous_camera = p_data.prev_camera_data;
+	const bool same_camera = current_camera && previous_camera && current_camera != previous_camera &&
+			current_camera->camera == previous_camera->camera && current_camera->scenario == previous_camera->scenario &&
+			current_camera->view_count == previous_camera->view_count && current_camera->temporal_history_version == previous_camera->temporal_history_version;
+	const bool history_valid = same_camera && eye.history_valid && cache->accepts_history_from(eye.last_frame) &&
+			eye.last_frame + 1 == frame && eye.previous_region == region && same_projection &&
 			camera.origin.distance_to(eye.previous_camera.origin) < MIN(max_distance * 0.25f, 3.0f) && camera.basis.get_column(2).dot(eye.previous_camera.basis.get_column(2)) > 0.85f &&
 			camera.basis.get_column(1).dot(eye.previous_camera.basis.get_column(1)) > 0.85f;
 	HybridGPU::RadianceGIUniforms uniforms = {};
@@ -271,7 +280,7 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	uniforms.jitter[3] = eye.previous_jitter.y;
 	uniforms.settings[0] = max_distance;
 	uniforms.settings[1] = eye.previous_exposure;
-	uniforms.settings[2] = history_valid ? exposure / eye.previous_exposure : 1.0f;
+	uniforms.settings[2] = history_valid && exposure != eye.previous_exposure ? exposure / eye.previous_exposure : 1.0f;
 	uniforms.settings[3] = float(eye.signal_scale);
 	uniforms.state[0] = p_buffers.get_metadata_count();
 	uniforms.state[1] = history_valid;
@@ -288,9 +297,9 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const uint32_t source_push[] = { 0, p_eye };
 	const RD::Uniform ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, eye.frame_uniforms);
 	Kernels &k = *kernels;
-	RD::get_singleton()->capture_timestamp("Hybrid GI Hi-Z");
+	RSG::viewport->capture_pass_timestamp("Hybrid GI Hi-Z");
 	LocalVector<RD::Uniform> base_uniforms = { ubo, texture(1, p_depth), texture(2, mrt(HybridBuffers::NORMALS)), texture(3, mrt(HybridBuffers::SURFACE)), texture(4, mrt(HybridBuffers::METADATA_INDEX)),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers.get_metadata_buffer()), image(7, eye.hiz_mips[0]), image(8, current.geometry) };
+		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers.get_metadata_buffer()), image(7, eye.hiz_mips[0]), image(8, current.geometry), texture(10, p_normal_roughness) };
 	if (source_variant != 0) {
 		base_uniforms.push_back(texture(5, mrt(HybridBuffers::VELOCITY)));
 		base_uniforms.push_back(image(9, eye.motion));
@@ -332,32 +341,32 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const RID trace_set = cache_set(trace_pass);
 	const RID reflection_set = cache_set(Kernels::REFLECT + source_variant);
 	const auto storage = [](uint32_t p_binding, RID p_rid) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid); };
-	RD::get_singleton()->capture_timestamp("Hybrid GI Probe Place+Trace");
+	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Place+Trace");
 	if (trace_set.is_null() || reflection_set.is_null() ||
 			!k.dispatch(Kernels::PLACE, eye.probe_tiles, { ubo, texture(1, current.geometry), image(2, current.placement), storage(3, eye.probe_list), storage(4, eye.probe_indirect) }) ||
 			!k.dispatch_indirect(trace_pass, eye.probe_indirect, { ubo, depth, geometry, velocity, previous_geometry, previous_radiance,
 					texture(6, current.placement), image(7, eye.probe_sh[0]), storage(8, eye.probe_list), texture(9, previous.placement) }, nullptr, 0, trace_set)) {
 		return false;
 	}
-	RD::get_singleton()->capture_timestamp("Hybrid GI Probe Filter+Integrate");
+	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Filter+Integrate");
 	const RID receivers = cache_set(Kernels::INTEGRATE);
 	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[0]), image(4, eye.probe_sh[1]), texture(5, eye.hiz) }, nullptr, 0, RID(), 2) ||
-			!k.dispatch(Kernels::INTEGRATE, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[1]), texture(4, eye.hiz), image(5, eye.raw[0]) }, nullptr, 0, receivers)) {
+			!k.dispatch(Kernels::INTEGRATE, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[1]), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.wavelet) }, nullptr, 0, receivers)) {
 		return false;
 	}
 	const int passes = CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/denoiser_passes")), 0, 5);
+	// Integration writes the broad directional estimate to the wavelet scratch.
+	// Consume it before either denoiser starts ping-ponging that allocation.
+	RSG::viewport->capture_pass_timestamp("Hybrid GI Reflections");
+	const RID final_specular = passes ? eye.raw[1] : current.signal[1];
+	if (!k.dispatch(Kernels::CLASSIFY, signal_groups, { ubo, texture(1, current.geometry), texture(2, eye.wavelet), image(3, final_specular), image(4, current.moments[1]), storage(5, eye.reflection_tiles), storage(6, eye.reflection_indirect) }) ||
+			!k.dispatch_indirect(Kernels::REFLECT + source_variant, eye.reflection_indirect,
+					{ ubo, depth, geometry, velocity, previous_geometry, previous_radiance, texture(6, mrt(HybridBuffers::NORMALS)), image(7, eye.raw[1]), image(8, eye.hit_distance), texture(9, eye.wavelet), storage(10, eye.reflection_tiles) },
+					multiview ? source_push : nullptr, multiview ? sizeof(source_push) : 0, reflection_set)) {
+		return false;
+	}
 	for (uint32_t signal = 0; signal < 2; ++signal) {
-		if (signal == 1) {
-			RD::get_singleton()->capture_timestamp("Hybrid GI Reflections");
-			const RID final_specular = passes ? eye.raw[1] : current.signal[1];
-			if (!k.dispatch(Kernels::CLASSIFY, signal_groups, { ubo, texture(1, current.geometry), texture(2, eye.filtered[0]), image(3, final_specular), image(4, current.moments[1]), storage(5, eye.reflection_tiles), storage(6, eye.reflection_indirect) }) ||
-					!k.dispatch_indirect(Kernels::REFLECT + source_variant, eye.reflection_indirect,
-							{ ubo, depth, geometry, velocity, previous_geometry, previous_radiance, texture(6, mrt(HybridBuffers::NORMALS)), image(7, eye.raw[1]), image(8, eye.hit_distance), texture(9, eye.filtered[0]), storage(10, eye.reflection_tiles) },
-							multiview ? source_push : nullptr, multiview ? sizeof(source_push) : 0, reflection_set)) {
-				return false;
-			}
-		}
-		RD::get_singleton()->capture_timestamp(signal == 0 ? "Hybrid GI Denoise Diffuse" : "Hybrid GI Denoise Specular");
+		RSG::viewport->capture_pass_timestamp(signal == 0 ? "Hybrid GI Denoise Diffuse" : "Hybrid GI Denoise Specular");
 		const RD::Uniform g = texture(1, current.geometry);
 		const RD::Uniform m = texture(2, eye.motion);
 		const RD::Uniform old_g = texture(3, previous.geometry);

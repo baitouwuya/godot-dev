@@ -59,6 +59,9 @@ namespace RendererRD {
 
 namespace {
 
+// RenderingDevice passes callback usages to the graph by ordinal.
+static_assert(ENUM_MEMBERS_EQUAL(RD::CALLBACK_RESOURCE_USAGE_EXTERNAL_COMMON_READ, RDG::RESOURCE_USAGE_EXTERNAL_COMMON_READ));
+
 constexpr uint64_t MAX_PROVIDER_COUNT = 64;
 constexpr uint32_t MAX_QUEUED_FRAMES = 4; // v2.4.0 ffx_internal_types.h, backing descriptor ring.
 

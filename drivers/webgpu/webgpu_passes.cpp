@@ -401,6 +401,24 @@ void CommandRecording::outside_pass() {
 
 } // namespace godot::webgpu
 
+void RenderingDeviceDriverWebGPU::command_begin_compute_pass(CommandBufferID p_cmd_buffer) {
+	auto &cmd = recording(*state, p_cmd_buffer);
+	DEV_ASSERT(!cmd.layout && !cmd.compute);
+	cmd.open_compute();
+}
+
+void RenderingDeviceDriverWebGPU::command_end_compute_pass(CommandBufferID p_cmd_buffer) {
+	recording(*state, p_cmd_buffer).end_compute();
+}
+
+void RenderingDeviceDriverWebGPU::command_group_begin(CommandBufferID p_cmd_buffer) {
+	recording(*state, p_cmd_buffer).outside_pass();
+}
+
+void RenderingDeviceDriverWebGPU::command_group_end(CommandBufferID p_cmd_buffer) {
+	recording(*state, p_cmd_buffer).outside_pass();
+}
+
 void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_buffer, RenderPassID p_pass, FramebufferID p_framebuffer,
 		CommandBufferType p_type, const Rect2i &p_area, VectorView<RenderPassClearValue> p_values) {
 	auto &cmd = recording(*state, p_buffer);

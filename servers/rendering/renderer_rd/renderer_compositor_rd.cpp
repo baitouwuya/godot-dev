@@ -35,10 +35,15 @@
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
 #include "servers/display/display_server.h"
-#include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
-#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
-#include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_deferred_rd.h"
 #include "servers/rendering/rendering_server_types.h"
+
+#ifdef FORWARD_RD_ENABLED
+#include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
+#include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_deferred_rd.h"
+#endif
+#ifdef MOBILE_RD_ENABLED
+#include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
+#endif
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
 	Error err = RD::get_singleton()->screen_prepare_for_drawing(p_screen);
@@ -62,6 +67,8 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
 		ERR_CONTINUE(rd_texture.is_null());
 
+		BlitMode mode = p_render_targets[i].lens_distortion.apply ? BLIT_MODE_LENS : (p_render_targets[i].multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
+
 		HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
 		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
 			Vector<RD::Uniform> uniforms;
@@ -71,13 +78,12 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 			u.append_id(blit.sampler);
 			u.append_id(rd_texture);
 			uniforms.push_back(u);
-			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, BLIT_MODE_NORMAL), 0);
+			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, mode), 0);
 
 			it = render_target_descriptors.insert(rd_texture, uniform_set);
 		}
 
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
-		BlitMode mode = p_render_targets[i].lens_distortion.apply ? BLIT_MODE_LENS : (p_render_targets[i].multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
 
 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
@@ -320,31 +326,38 @@ RendererCompositorRD *RendererCompositorRD::singleton = nullptr;
 void RendererCompositorRD::preflight_rendering_method(const RenderingDevice &p_rd) {
 	OS *os = OS::get_singleton();
 	const String method = os->get_current_rendering_method();
+#ifdef MOBILE_RD_ENABLED
 	if (method == "mobile") {
 		return;
 	}
+#endif
 
+	String reason = "the requested renderer is not available in this build";
+	String fallback;
+#ifdef MOBILE_RD_ENABLED
+	fallback = "mobile";
+#endif
+#ifdef FORWARD_RD_ENABLED
 	const uint64_t textures = p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
-	String reason;
 	if (textures < 48) {
 		reason = vformat("clustered rendering requires 48 textures per stage, found %d", textures);
-	} else if (os->is_hybrid_deferred()) {
+	} else if (method == "forward_plus") {
+		return;
+	} else if (os->is_hybrid_deferred() && OS::is_hybrid_deferred_build_enabled()) {
 		reason = RendererRD::HybridDeferredRD::get_unsupported_reason(p_rd);
-	} else if (!OS::is_clustered_rendering_method(method)) {
-		ERR_PRINT(vformat("Cannot instantiate RenderingDevice-based renderer '%s'. Falling back to Forward+.", method));
-		os->set_current_rendering_method("forward_plus", OS::RENDERING_SOURCE_FALLBACK);
-	}
-
-	if (!reason.is_empty()) {
-		// Forward+ also needs storage-capable render buffers. Mobile does not.
-		const String message = vformat("Cannot use '%s': %s. Falling back to Mobile.", method, reason);
-		if (os->is_hybrid_deferred()) {
-			ERR_PRINT(message);
-		} else {
-			WARN_PRINT(message);
+		if (reason.is_empty()) {
+			return;
 		}
-		os->set_current_rendering_method("mobile", OS::RENDERING_SOURCE_FALLBACK);
+		if (fallback.is_empty()) {
+			fallback = "forward_plus";
+		}
+	} else {
+		fallback = "forward_plus";
 	}
+#endif
+	ERR_FAIL_COND_MSG(fallback.is_empty(), vformat("Cannot use '%s': %s. No compatible RD renderer is compiled.", method, reason));
+	WARN_PRINT(vformat("Cannot use '%s': %s. Falling back to '%s'.", method, reason, fallback));
+	os->set_current_rendering_method(fallback, OS::RENDERING_SOURCE_FALLBACK);
 }
 
 RendererCompositorRD::RendererCompositorRD() {
@@ -405,16 +418,22 @@ RendererCompositorRD::RendererCompositorRD() {
 	canvas = memnew(RendererCanvasRenderRD());
 	texture_storage->_tex_blit_shader_initialize();
 
-	// The main device completed preflight before any renderer or shader was constructed.
+	// Preflight chose the method before building shaders or naming the pipeline cache.
 	using namespace RendererSceneRenderImplementation;
-	if (OS::get_singleton()->is_clustered_rendering_method()) {
+#ifdef FORWARD_RD_ENABLED
+	if (OS::get_singleton()->is_clustered_rendering_method() && RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= 48) {
 		using Mode = RenderForwardClustered::RenderingMode;
 		const Mode mode = OS::get_singleton()->is_hybrid_deferred() ? Mode::HYBRID_DEFERRED : Mode::FORWARD_PLUS;
 		scene = memnew(RenderForwardClustered(mode));
-	} else {
+	}
+#endif
+#ifdef MOBILE_RD_ENABLED
+	if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
 		scene = memnew(RenderForwardMobile());
 	}
+#endif
 
+	ERR_FAIL_NULL_MSG(scene, "No RendererSceneRenderRDs available.");
 	scene->init();
 }
 

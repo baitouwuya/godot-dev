@@ -38,35 +38,31 @@ layout(location = 0) out vec4 color;
 #if !defined(DEBUG_EMPTY) || defined(USE_MULTIVIEW)
 layout(push_constant, std430) uniform DebugPush {
 	vec4 source_region;
-	uint eye;
+	uint view_index;
 	uint option;
 	uint pad_cache;
 	uint pad;
 } params;
 #endif
 
+// Use the same whole-array descriptors as deferred lighting. GI history stays per eye.
+#include "gbuffer_read_inc.glsl"
 #ifdef MULTISAMPLED
-#define DEBUG_TEXTURE texture2DMS
-#define DEBUG_UINT_TEXTURE utexture2DMS
-#define IMAGE_SIZE(image) textureSize(image)
+#define IMAGE_SIZE(image) textureSize(image).xy
 #define SAMPLE_COUNT(image) textureSamples(image)
-#define FETCH(image, pixel, sample_index) texelFetch(image, pixel, sample_index)
 #else
-#define DEBUG_TEXTURE texture2D
-#define DEBUG_UINT_TEXTURE utexture2D
-#define IMAGE_SIZE(image) textureSize(image, 0)
+#define IMAGE_SIZE(image) textureSize(image, 0).xy
 #define SAMPLE_COUNT(image) 1
-#define FETCH(image, pixel, sample_index) texelFetch(image, pixel, 0)
 #endif
 
 #if defined(DEBUG_GBUFFER)
-layout(set = 0, binding = 0) uniform DEBUG_TEXTURE gbuffer;
-layout(set = 0, binding = 1) uniform DEBUG_UINT_TEXTURE metadata;
+layout(set = 0, binding = 0) uniform GBUFFER_TEXTURE gbuffer;
+layout(set = 0, binding = 1) uniform GBUFFER_UINT metadata;
 #elif defined(DEBUG_ROUTE)
-layout(set = 0, binding = 0) uniform DEBUG_TEXTURE scene_depth;
-layout(set = 0, binding = 1) uniform DEBUG_TEXTURE transparent_coverage;
+layout(set = 0, binding = 0) uniform GBUFFER_TEXTURE scene_depth;
+layout(set = 0, binding = 1) uniform GBUFFER_TEXTURE transparent_coverage;
 #ifdef HAS_GBUFFER
-layout(set = 0, binding = 2) uniform DEBUG_UINT_TEXTURE metadata;
+layout(set = 0, binding = 2) uniform GBUFFER_UINT metadata;
 #endif
 #elif defined(DEBUG_CACHE)
 layout(set = 0, binding = 0) uniform texture3D cache_radiance;
@@ -91,7 +87,7 @@ vec3 display_radiance(vec3 radiance) {
 
 void main() {
 #ifdef USE_MULTIVIEW
-	if (view_index != params.eye) {
+	if (view_index != params.view_index) {
 		discard;
 	}
 #endif
@@ -103,8 +99,8 @@ void main() {
 	ivec2 pixel = pixel_at(source_uv, IMAGE_SIZE(gbuffer));
 	int samples = SAMPLE_COUNT(gbuffer);
 	for (int i = 0; i < samples; i++) {
-		if (FETCH(metadata, pixel, i).r != 0u) {
-			vec4 value = FETCH(gbuffer, pixel, i);
+		if (texelFetch(metadata, FETCH_COORD, i).r != 0u) {
+			vec4 value = texelFetch(gbuffer, FETCH_COORD, i);
 			result += params.option != 0u ? oct_to_vec3(value.xy * 2.0 - 1.0) * 0.5 + 0.5 : clamp(value.rgb, 0.0, 1.0);
 		}
 	}
@@ -113,13 +109,13 @@ void main() {
 	ivec2 pixel = pixel_at(source_uv, IMAGE_SIZE(scene_depth));
 	int samples = SAMPLE_COUNT(scene_depth);
 	for (int i = 0; i < samples; i++) {
-		if (FETCH(transparent_coverage, pixel, i).r > 0.0) {
+		if (texelFetch(transparent_coverage, FETCH_COORD, i).r > 0.0) {
 			result += vec3(1.0, 0.12, 0.8);
 #ifdef HAS_GBUFFER
-		} else if (FETCH(metadata, pixel, i).r != 0u) {
+		} else if (texelFetch(metadata, FETCH_COORD, i).r != 0u) {
 			result += vec3(0.1, 0.85, 0.35);
 #endif
-		} else if (FETCH(scene_depth, pixel, i).r > 0.0) {
+		} else if (texelFetch(scene_depth, FETCH_COORD, i).r > 0.0) {
 			result += vec3(1.0, 0.62, 0.1);
 		}
 	}

@@ -5,9 +5,13 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace godot::webgpu_shader_plan_cache {
+
+// Same fourcc as RenderingShaderContainerWebGPU::_format(), independent of GDWGCACH's wire version.
+inline constexpr std::string_view CONTAINER_TAG = "WGP2";
 
 // The key is derived from the normalized CompileKey and the source SPIR-V.
 // An empty key means that the source contained an invalid or duplicate stage.

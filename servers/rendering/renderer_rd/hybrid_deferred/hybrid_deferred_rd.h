@@ -60,7 +60,9 @@ public:
 		RID pass_set;
 		uint32_t sc_packed_0;
 		uint32_t sc_packed_1;
-		ViewInput views[2] = {};
+		RID normal_roughness;
+		uint32_t empty_cluster_flags = 0;
+		ViewInput views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	};
 
 	static String get_unsupported_reason(const RenderingDevice &p_rd);
@@ -68,6 +70,7 @@ public:
 	void init(RenderingDevice &p_rd, String &r_scene_defines);
 	void free();
 	RadianceCache *get_world_cache(const Ref<RenderSceneBuffers> &p_buffers) const;
+	void append_cache_uniforms(LocalVector<RD::Uniform> &r_uniforms, const RenderDataRD *p_render_data, RID p_empty_frame, RID p_empty_surface, const HybridBuffers *p_receivers) const;
 	void update_and_relight(RadianceCache &p_cache, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
 	void configure_render_buffers(RenderSceneBuffersRD &p_buffers);
 	bool supports_samples(RD::TextureSamples p_samples) const { return supported_sample_mask & (1u << p_samples); }

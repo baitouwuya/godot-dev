@@ -33,13 +33,12 @@ void main() {
 #define DIFFUSE_BURLEY
 #define ViewIndex params.view_index
 #include "../half_inc.glsl"
-// The builder expands each include once per stage. Load the plane decoder
-// before the clustered include can encounter it in the capture-only branch.
+// Cache traversal and clustered ambient sampling share the plane decoder.
 #include "../oct_inc.glsl"
 #include "cache_plane_inc.glsl"
 #include "../forward_clustered/scene_forward_clustered_inc.glsl"
-#include "../scene_forward_lights_inc.glsl"
 #include "../scene_forward_gi_inc.glsl"
+#include "../scene_forward_lights_inc.glsl"
 // The inverse view is stored as a transposed affine 3x4. Use the same world
 // space for height fog and world-cache lookups; no extra eye offset.
 vec3 deferred_world_position(vec3 view_position) {
@@ -72,6 +71,7 @@ layout(location = 2) out vec4 scene_radiance;
 
 #include "gbuffer_read_inc.glsl"
 #include "gi_surface_inc.glsl"
+#include "gi_resolve_inc.glsl"
 #ifdef WRITE_RADIANCE
 #include "cache_trace_inc.glsl"
 #include "cache_receiver_inc.glsl"
@@ -167,15 +167,14 @@ void main() {
 	vec3 feedback_indirect = vec3(0.0);
 	vec4 gi_diffuse = vec4(0.0);
 	vec4 gi_specular = vec4(0.0);
-	if ((params.flags & 1u) != 0u) {
+	if ((params.flags & LIGHTING_RADIANCE) != 0u) {
 		ivec2 full_size = textureSize(radiance_geometry, 0);
 		ivec2 sig_size = textureSize(radiance_diffuse, 0);
 		Metadata selected = metadata.data[instance_index];
 		uvec2 expected_id = uvec2(selected.instance_id_low, selected.instance_id_high);
-		bool broad = roughness >= GI_ROUGH_REFLECTION_END;
 		bool full_rate = all(equal(sig_size, full_size));
 		bool exact_receiver = false;
-		bool spec_supported = broad;
+		bool spec_supported = false;
 #ifndef MULTISAMPLED
 		// The same single-sample G-buffer generated this exact signal texel.
 		// Only interpolated pixels need to fetch and validate neighboring IDs.
@@ -184,10 +183,8 @@ void main() {
 			exact_receiver = depth > 0.0 && any(notEqual(expected_id, uvec2(0)));
 			if (exact_receiver) {
 				gi_diffuse = texelFetch(radiance_diffuse, exact, 0);
-				if (!broad) {
-					gi_specular = texelFetch(radiance_specular, exact, 0);
-					spec_supported = true;
-				}
+				gi_specular = texelFetch(radiance_specular, exact, 0);
+				spec_supported = true;
 			}
 #else
 		if (full_rate) {
@@ -203,106 +200,31 @@ void main() {
 			exact_receiver = matches;
 			if (matches) {
 				gi_diffuse = texelFetch(radiance_diffuse, pixel, 0);
-				if (!broad && gi_same_lobe(roughness, gi_roughness(chosen))) {
+				if (gi_same_lobe(roughness, gi_roughness(chosen))) {
 					gi_specular = texelFetch(radiance_specular, pixel, 0);
 					spec_supported = true;
 				}
 			}
 #endif
 		} else {
-			// Signal texel i was traced at full texel 2*i. Test both tangent
-			// planes in metres, not relative errors in nonlinear reverse depth.
-			ivec2 base_sig = pixel / 2;
-			vec2 blend_uv = vec2(pixel & 1) * 0.5;
 			vec3 world_normal = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
-			float tolerance = max(0.005, 2.0 * abs(inv_proj[1][1]) * viewport_pixel.y / h.w);
-			vec4 diff_sum = vec4(0.0);
-			vec4 spec_sum = vec4(0.0);
-			float diff_weight = 0.0;
-			float spec_weight = 0.0;
-			vec3 seam_diff_sum = vec3(0.0);
-			float seam_diff_weight = 0.0;
-			float seam_radius = 4.0 * abs(inv_proj[1][1]) * viewport_pixel.y / h.w;
-			for (int dy = 0; dy <= 1; ++dy) {
-				for (int dx = 0; dx <= 1; ++dx) {
-					float bw = (dx == 0 ? 1.0 - blend_uv.x : blend_uv.x) * (dy == 0 ? 1.0 - blend_uv.y : blend_uv.y);
-					if (bw == 0.0) {
-						continue;
-					}
-					ivec2 tap_sig = min(base_sig + ivec2(dx, dy), sig_size - 1);
-					ivec2 tap_full = tap_sig * 2;
-					uvec4 tap_geo = texelFetch(radiance_geometry, tap_full, 0);
-					if (!gi_valid(tap_geo) || (any(notEqual(tap_geo.xy, expected_id)) &&
-							(gi_dynamic(tap_geo) || (selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u))) {
-						continue;
-					}
-					vec3 tap_n = gi_normal(tap_geo);
-					float alignment = dot(world_normal, tap_n);
-					vec2 tap_uv = viewport_uv + vec2(tap_full - pixel) * viewport_pixel;
-					vec4 tap_h = inv_proj * vec4(tap_uv * 2.0 - 1.0, gi_depth(tap_geo), 1.0);
-					vec3 tap_view = tap_h.xyz / max(tap_h.w, 1e-8);
-					vec3 delta = vec4(tap_view - vertex, 0.0) * scene_data.inv_view_matrix;
-					float error = max(abs(dot(world_normal, delta)), abs(dot(tap_n, delta)));
-					vec4 td = texelFetch(radiance_diffuse, tap_sig, 0);
-					float sw = bw * td.a * gi_seam_weight(delta, world_normal, tap_n, tolerance, seam_radius);
-					seam_diff_sum += td.rgb * sw;
-					seam_diff_weight += sw;
-					if (any(notEqual(tap_geo.xy, expected_id)) || alignment <= 0.85 || error >= tolerance) {
-						continue;
-					}
-					float w = bw * smoothstep(0.85, 1.0, alignment) * (1.0 - smoothstep(0.0, tolerance, error));
-					diff_sum += vec4(td.rgb * td.a, td.a) * w;
-					diff_weight += w;
-					if (!broad && gi_same_lobe(roughness, gi_roughness(tap_geo))) {
-						spec_sum += texelFetch(radiance_specular, tap_sig, 0) * w;
-						spec_weight += w;
-					}
-				}
-			}
-			// As in probe integration, keep a fully supported nearest tap
-			// authoritative and blend weak support before normalizing it.
-			float nearest_weight = (1.0 - blend_uv.x) * (1.0 - blend_uv.y);
-			float residual = 1.0 - smoothstep(0.0, nearest_weight, diff_sum.a);
-			float support = diff_sum.a + residual * seam_diff_weight;
-			if (support > 0.0) {
-				float coverage = diff_sum.a > 0.0 ? diff_sum.a / diff_weight : 1.0;
-				gi_diffuse = vec4((diff_sum.rgb + residual * seam_diff_sum) / support, coverage);
-			}
-			if (spec_weight > 0.0) {
-				gi_specular = spec_sum / spec_weight;
-				spec_supported = true;
-			}
+			gi_gather_half(radiance_diffuse, radiance_specular, radiance_geometry, pixel, sig_size, expected_id,
+					(selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u, world_normal, vertex, viewport_uv, viewport_pixel,
+					inv_proj, h.w, roughness, gi_diffuse, gi_specular, spec_supported);
 		}
 #ifdef WRITE_RADIANCE
-		if ((gi_diffuse.a < 1.0 || !spec_supported) && hybrid_cache.ambient_scale > 0.0) {
+		// Integration already tried both the four-ray fallback and the face
+		// cache for an exact receiver. Repeating them cannot add support.
+		// Keep full-res deferred shading free of per-pixel DDA raymarching
+		// (trace_missing_lobes) to avoid warp stalls and VGPR spilling; use O(1)
+		// face-cache irradiance for diffuse seams and full-res env IBL for
+		// unsupported specular seams.
+		if (!exact_receiver && gi_diffuse.a <= 0.0 && hybrid_cache.ambient_scale > 0.0) {
 			vec3 world = deferred_world_position(vertex);
 			vec3 receiver_n = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
-			float missing_diffuse = 1.0 - gi_diffuse.a;
-			// Bilateral reconstruction already normalized its supported taps.
-			// Exact receivers already consulted the cache during integration.
-			if (gi_diffuse.a <= 0.0 && !exact_receiver) {
-				gi_diffuse = hybrid_receiver_irradiance(world, receiver_n);
-			}
-			if (gi_diffuse.a <= 0.0 || !spec_supported) {
-				vec3 reflected = vec4(reflect(-view, normal), 0.0) * scene_data.inv_view_matrix;
-				trace_missing_lobes(world, receiver_n, reflected, params.max_trace_distance,
-						gi_diffuse.a <= 0.0, !spec_supported, gi_diffuse, gi_specular);
-			}
-			gi_diffuse.a = 1.0;
-			if (!broad && roughness > GI_ROUGH_REFLECTION_START) {
-				float fraction = smoothstep(GI_ROUGH_REFLECTION_START, GI_ROUGH_REFLECTION_END, roughness);
-				if (!spec_supported) {
-					gi_specular = mix(gi_specular, gi_diffuse, fraction);
-				} else {
-					// Complete only the missing broad part, not genuine glossy misses.
-					gi_specular += gi_diffuse * min(1.0 - gi_specular.a, fraction * missing_diffuse);
-				}
-			}
+			gi_diffuse = hybrid_receiver_irradiance(world, receiver_n);
 		}
 #endif
-		if (broad) {
-			gi_specular = vec4(gi_diffuse.rgb * gi_diffuse.a, gi_diffuse.a);
-		}
 	}
 #include "../clustered_lighting_inc.glsl"
 
@@ -311,10 +233,10 @@ void main() {
 	vec3 emission = FETCH(rt_emission).rgb;
 	vec3 reflected = (direct_specular_light * ao + indirect_specular_light) * fog.a;
 #if defined(MULTISAMPLED) || defined(WRITE_RADIANCE)
-	// Reproject only view-independent outgoing radiance. A specular lobe
-	// seen by the camera is not the radiance leaving in a probe ray's direction.
-	vec3 feedback = (diffuse_light * ao + feedback_indirect * hybrid_cache.bounce_intensity) *
-			albedo * (1.0 - metallic) + emission;
+	// Match cache transport, without camera specular, fog or display gain.
+	vec3 reflectance = gi_transport_reflectance(albedo, metallic, specular, roughness);
+	vec3 recursive = gi_recursive_reflectance(reflectance, hybrid_cache.bounce_intensity);
+	vec3 feedback = diffuse_light * ao * reflectance + feedback_indirect * recursive + emission;
 	// Finite maxima of R11G11B10F (also the MSAA capture source).
 	scene_radiance = vec4(clamp(feedback, vec3(0.0), vec3(65024.0, 65024.0, 64512.0)), 1.0);
 #endif

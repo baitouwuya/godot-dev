@@ -87,5 +87,5 @@ class RenderingShaderContainerFormatWebGPU final : public RenderingShaderContain
 public:
 	Ref<RenderingShaderContainer> create_container() const override;
 	ShaderLanguageVersion get_shader_language_version() const override { return SHADER_LANGUAGE_VULKAN_VERSION_1_1; }
-	ShaderSpirvVersion get_shader_spirv_version() const override { return SHADER_SPIRV_VERSION_1_3; }
+	ShaderSpirvVersion get_shader_spirv_version(ShaderStage) const override { return SHADER_SPIRV_VERSION_1_3; }
 };

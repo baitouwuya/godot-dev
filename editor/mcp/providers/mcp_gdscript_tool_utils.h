@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "core/object/script_language.h"
+#include "core/object/editor_language.h"
 #include "core/variant/dictionary.h"
 
 namespace MCPGDScriptToolUtils {
@@ -55,6 +55,6 @@ bool get_string_argument(const Dictionary &p_arguments, const String &p_name, St
 bool get_position_argument(const Dictionary &p_arguments, const String &p_name, int &r_value, String &r_error);
 bool get_completion_limit(const Dictionary &p_arguments, int &r_value, String &r_error);
 
-int completion_kind(ScriptLanguage::CodeCompletionKind p_kind);
+int completion_kind(EditorLanguage::CompletionKind p_kind);
 
 } // namespace MCPGDScriptToolUtils

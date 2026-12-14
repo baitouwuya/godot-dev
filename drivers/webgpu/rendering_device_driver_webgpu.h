@@ -210,6 +210,7 @@ public:
 	uint64_t buffer_get_device_address(BufferID) override { return 0; }
 
 	TextureID texture_create(const TextureFormat &p_format, const TextureView &p_view) override;
+	TextureSamples texture_get_nearest_supported_samples(const TextureFormat &p_format) override;
 	TextureID texture_create_from_extension(uint64_t p_native_texture, TextureType p_type, DataFormat p_format, uint32_t p_array_layers, bool p_depth_stencil, uint32_t p_mipmaps) override;
 	TextureID texture_create_shared(TextureID p_original_texture, const TextureView &p_view) override;
 	TextureID texture_create_shared_from_slice(TextureID p_original_texture, const TextureView &p_view, TextureSliceType p_slice_type, uint32_t p_layer, uint32_t p_layers, uint32_t p_mipmap, uint32_t p_mipmaps) override;
@@ -331,6 +332,11 @@ public:
 	void command_render_bind_index_buffer(CommandBufferID p_cmd_buffer, BufferID p_buffer, IndexBufferFormat p_format, uint64_t p_offset) override;
 	void command_render_set_blend_constants(CommandBufferID p_cmd_buffer, const Color &p_constants) override;
 	void command_render_set_line_width(CommandBufferID p_cmd_buffer, float p_width) override;
+	void command_begin_compute_pass(CommandBufferID p_cmd_buffer) override;
+	void command_end_compute_pass(CommandBufferID p_cmd_buffer) override;
+	void command_group_begin(CommandBufferID p_cmd_buffer) override;
+	void command_group_end(CommandBufferID p_cmd_buffer) override;
+
 	void command_bind_compute_pipeline(CommandBufferID p_cmd_buffer, PipelineID p_pipeline) override;
 	void command_bind_compute_uniform_sets(CommandBufferID p_cmd_buffer, VectorView<UniformSetID> p_uniform_sets, ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override;
 	void command_compute_dispatch(CommandBufferID p_cmd_buffer, uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override;

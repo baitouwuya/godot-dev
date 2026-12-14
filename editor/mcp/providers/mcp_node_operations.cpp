@@ -156,7 +156,7 @@ Error attach_script(Node *p_scene_root, Node *p_node, const Ref<Script> &p_scrip
 	if (!MCPSceneUtils::is_node_editable(p_scene_root, p_node)) {
 		return _fail("Node is not editable in the current scene.", r_error, ERR_UNAUTHORIZED);
 	}
-	if (p_script.is_null() || !p_script->is_valid() || p_script->is_abstract()) {
+	if (p_script.is_null() || !p_script->is_script_valid() || p_script->is_abstract()) {
 		return _fail("Script is invalid or abstract.", r_error, ERR_INVALID_DATA);
 	}
 	const StringName base_type = p_script->get_instance_base_type();

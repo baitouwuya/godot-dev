@@ -83,7 +83,7 @@ struct DeviceState::Completion::Timed {
 		}
 	}
 
-	static void work_done(WGPUQueueWorkDoneStatus p_status, void *p_userdata, void *p_slot) {
+	static void work_done(WGPUQueueWorkDoneStatus p_status, WGPUStringView, void *p_userdata, void *p_slot) {
 		std::unique_ptr<Timed> ticket(static_cast<Timed *>(p_userdata));
 		ticket->completion.state->assert_owner();
 		Stamp *slot = static_cast<Stamp *>(p_slot);
@@ -123,6 +123,7 @@ DeviceLease DeviceState::acquire() {
 	ERR_FAIL_COND_V(!state->instance || !state->device, {});
 	state->queue.reset(wgpuDeviceGetQueue(state->device.get()));
 	ERR_FAIL_COND_V(!state->queue, {});
+	state->limits.nextInChain = &state->compatibility_limits.chain;
 	ERR_FAIL_COND_V(wgpuDeviceGetLimits(state->device.get(), &state->limits) != WGPUStatus_Success, {});
 	WGPUSupportedFeatures supported{};
 	wgpuDeviceGetFeatures(state->device.get(), &supported);
@@ -200,7 +201,7 @@ SubmitSerial DeviceState::submit(const std::vector<WGPUCommandBuffer> &p_command
 	return serial;
 }
 
-void DeviceState::work_done(WGPUQueueWorkDoneStatus p_status, void *p_userdata, void *) {
+void DeviceState::work_done(WGPUQueueWorkDoneStatus p_status, WGPUStringView, void *p_userdata, void *) {
 	std::unique_ptr<Completion> completion(static_cast<Completion *>(p_userdata));
 	completion->finish(p_status);
 }

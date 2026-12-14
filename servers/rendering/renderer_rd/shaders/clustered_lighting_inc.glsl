@@ -8,10 +8,13 @@
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #ifndef AMBIENT_LIGHT_DISABLED
-	// Uncovered light belongs to clustered IBL, including on forward-only
-	// materials. The cache's bake-to-current ratio applies to traced rays,
-	// not to the existing ambient and specular environment lobes.
-	float sky_scale = scene_data.IBL_exposure_normalization * scene_data.ambient_light_color_energy.a;
+	float sky_scale = scene_data.IBL_exposure_normalization;
+#if defined(DEFERRED_DIRECT) || defined(USE_HYBRID_RECEIVER)
+	// A small directional aperture for enclosed receivers. Use the actual
+	// diffuse sky, never a constant color, a local probe or fog inscattering.
+	float sky_aperture = 0.05 * smoothstep(0.45, 0.95, gi_coverage(gi_diffuse)) * min(1.0, hybrid_cache.ambient_scale);
+	vec3 hemisphere_sky = vec3(0.0);
+#endif
 // Use bent normal for indirect lighting where possible
 #ifdef BENT_NORMAL_MAP_USED
 	vec3 indirect_normal = bent_normal_vector;
@@ -56,6 +59,8 @@
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 		indirect_specular_light *= sky_scale;
 		indirect_specular_light *= horizon * horizon;
+	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
+		indirect_specular_light = scene_data.reflection_color.rgb;
 	}
 
 #if defined(CUSTOM_RADIANCE_USED)
@@ -75,7 +80,7 @@
 #ifdef DEFERRED_DIRECT
 			// No sky lookup is needed when the occluded estimate replaces it.
 			// Keep the octmap gradients above the per-pixel branch.
-			if (gi_diffuse.a == 0.0 || hybrid_cache.ambient_scale < 1.0) {
+			if (gi_diffuse.a == 0.0 || hybrid_cache.ambient_scale < 1.0 || sky_aperture > 0.0) {
 #endif
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 			vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
@@ -86,6 +91,9 @@
 			vec3 cubemap_ambient = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), ambient_uv, roughness_lod).rgb;
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 			ambient_light = mix(ambient_light, cubemap_ambient * sky_scale, scene_data.ambient_color_sky_mix);
+#if defined(DEFERRED_DIRECT) || defined(USE_HYBRID_RECEIVER)
+			hemisphere_sky = cubemap_ambient * sky_scale * scene_data.ambient_color_sky_mix;
+#endif
 #ifdef DEFERRED_DIRECT
 			}
 #endif
@@ -123,6 +131,8 @@
 
 #endif //USE_RADIANCE_OCTMAP_ARRAY
 		cc_specular_light += clearcoat_light * sky_scale;
+	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_REFLECTION_COLOR)) {
+		cc_specular_light = scene_data.reflection_color.rgb;
 	}
 #endif // LIGHT_CLEARCOAT_USED
 #endif // !AMBIENT_LIGHT_DISABLED
@@ -160,7 +170,7 @@
 								 c[3] * lightmap_captures.data[index].sh[6].rgb * (3.0 * wnormal.z * wnormal.z - 1.0) +
 								 c[2] * lightmap_captures.data[index].sh[7].rgb * wnormal.x * wnormal.z +
 								 c[4] * lightmap_captures.data[index].sh[8].rgb * (wnormal.x * wnormal.x - wnormal.y * wnormal.y)) *
-				scene_data.IBL_exposure_normalization;
+				scene_data.ambient_light_color_energy.a; // SH capture normalization.
 
 	} else if (bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP)) { // has actual lightmap
 		bool uses_sh = bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_SH_LIGHTMAP);
@@ -178,10 +188,10 @@
 			vec3 lm_light_l1p1;
 
 			if (sc_use_lightmap_bicubic_filter()) {
-				lm_light_l0 = textureArray_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 0.0), lightmaps.data[ofs].light_texture_size).rgb;
-				lm_light_l1n1 = (textureArray_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 1.0), lightmaps.data[ofs].light_texture_size).rgb - vec3(0.5)) * 2.0;
-				lm_light_l1_0 = (textureArray_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 2.0), lightmaps.data[ofs].light_texture_size).rgb - vec3(0.5)) * 2.0;
-				lm_light_l1p1 = (textureArray_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 3.0), lightmaps.data[ofs].light_texture_size).rgb - vec3(0.5)) * 2.0;
+				lm_light_l0 = texture_array_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 0.0), lightmaps.data[ofs].light_texture_size).rgb;
+				lm_light_l1n1 = (texture_array_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 1.0), lightmaps.data[ofs].light_texture_size).rgb - vec3(0.5)) * 2.0;
+				lm_light_l1_0 = (texture_array_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 2.0), lightmaps.data[ofs].light_texture_size).rgb - vec3(0.5)) * 2.0;
+				lm_light_l1p1 = (texture_array_bicubic(lightmap_textures[ofs], uvw + vec3(0.0, 0.0, 3.0), lightmaps.data[ofs].light_texture_size).rgb - vec3(0.5)) * 2.0;
 			} else {
 				lm_light_l0 = textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw + vec3(0.0, 0.0, 0.0), 0.0).rgb;
 				lm_light_l1n1 = (textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw + vec3(0.0, 0.0, 1.0), 0.0).rgb - vec3(0.5)) * 2.0;
@@ -189,17 +199,77 @@
 				lm_light_l1p1 = (textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw + vec3(0.0, 0.0, 3.0), 0.0).rgb - vec3(0.5)) * 2.0;
 			}
 
-			vec3 n = normalize(lightmaps.data[ofs].normal_xform * indirect_normal);
+			mat3 normal_xform = mat3(lightmaps.data[ofs].normal_xform_and_specular_intensity);
+			vec3 n = normalize(normal_xform * indirect_normal);
 			float en = lightmaps.data[ofs].exposure_normalization;
 
-			ambient_light += lm_light_l0 * en;
-			ambient_light += lm_light_l1n1 * n.y * (lm_light_l0 * en * 4.0);
-			ambient_light += lm_light_l1_0 * n.z * (lm_light_l0 * en * 4.0);
-			ambient_light += lm_light_l1p1 * n.x * (lm_light_l0 * en * 4.0);
+			vec3 sh_light = lm_light_l0;
+			sh_light += lm_light_l0 * lm_light_l1n1 * n.y * 4.0;
+			sh_light += lm_light_l0 * lm_light_l1_0 * n.z * 4.0;
+			sh_light += lm_light_l0 * lm_light_l1p1 * n.x * 4.0;
+			sh_light *= lightmaps.data[ofs].exposure_normalization;
+			ambient_light += sh_light;
+
+			if (sc_use_lightmap_specular()) {
+				// fake specular light to create some direct light specular lobes for directional lightmaps.
+				// https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/gdc2018-precomputedgiobalilluminationinfrostbite.pdf (slides 66-71)
+				const vec3 luminance_weights = vec3(0.2126, 0.7152, 0.0722);
+				vec3 l1 = vec3(
+						dot(lm_light_l0 * lm_light_l1p1, luminance_weights),
+						dot(lm_light_l0 * lm_light_l1n1, luminance_weights),
+						dot(lm_light_l0 * lm_light_l1_0, luminance_weights));
+				float l1_len = length(l1);
+				float l0_luminance = dot(lm_light_l0, luminance_weights);
+
+				if (l1_len > 1e-5 && l0_luminance > 1e-5) {
+					vec3 lightmap_direction = l1 / l1_len;
+					vec3 L_view = normalize(lightmap_direction * normal_xform);
+					float NdotL = max(dot(normal, L_view), 0.0);
+
+					if (NdotL > 1e-4) {
+						vec3 specular_lightmap_normal = normalize(normal_xform * normal);
+						vec3 specular_irradiance = lm_light_l0;
+						specular_irradiance += lm_light_l0 * lm_light_l1n1 * specular_lightmap_normal.y * 4.0;
+						specular_irradiance += lm_light_l0 * lm_light_l1_0 * specular_lightmap_normal.z * 4.0;
+						specular_irradiance += lm_light_l0 * lm_light_l1p1 * specular_lightmap_normal.x * 4.0;
+						specular_irradiance *= lightmaps.data[ofs].exposure_normalization;
+						vec3 specular_light_color = max(specular_irradiance, vec3(0.0)) / max(NdotL, 0.1);
+
+						vec3 f0 = F0(metallic, specular, albedo);
+
+						vec3 diffuse_light_discarded = diffuse_light;
+						float directionality = clamp(l1_len / l0_luminance, 0.0, 1.0);
+						float specular_intensity = directionality * lightmaps.data[ofs].normal_xform_and_specular_intensity[0][3] * 2.0;
+
+						light_compute(normal, L_view, view, 0.0, specular_light_color, true, 1.0, f0, roughness, metallic, specular_intensity, albedo, alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+								backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+								transmittance_color,
+								transmittance_depth,
+								transmittance_boost,
+								0.0,
+#endif
+#ifdef LIGHT_RIM_USED
+								rim, rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+								clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+								binormal,
+								tangent, anisotropy,
+#endif
+								diffuse_light_discarded,
+								direct_specular_light);
+					}
+				}
+			}
 
 		} else {
 			if (sc_use_lightmap_bicubic_filter()) {
-				ambient_light += textureArray_bicubic(lightmap_textures[ofs], uvw, lightmaps.data[ofs].light_texture_size).rgb * lightmaps.data[ofs].exposure_normalization;
+				ambient_light += texture_array_bicubic(lightmap_textures[ofs], uvw, lightmaps.data[ofs].light_texture_size).rgb * lightmaps.data[ofs].exposure_normalization;
 			} else {
 				ambient_light += textureLod(sampler2DArray(lightmap_textures[ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).rgb * lightmaps.data[ofs].exposure_normalization;
 			}
@@ -362,24 +432,35 @@
 	}
 #endif // !USE_LIGHTMAP
 
+#if (defined(DEFERRED_DIRECT) || defined(USE_HYBRID_RECEIVER)) && !defined(SPECULAR_OCCLUSION_DISABLED) && !defined(BENT_NORMAL_MAP_USED)
+	float material_ao = ao;
+#endif
 	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
 #ifdef USE_MULTIVIEW
 		float ssao = texture(sampler2DArray(ao_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex)).r;
 #else
 		float ssao = texture(sampler2D(ao_buffer, SAMPLER_LINEAR_CLAMP), screen_uv).r;
 #endif
-#ifdef DEFERRED_DIRECT
-		// RadianceGI already computes macro hemisphere occlusion; applying full-strength
-		// screen-space SSAO on top double-occludes shadowed doorways and moldings. Keep
-		// subtle contact grounding while preserving baked material micro-AO.
+#if defined(DEFERRED_DIRECT) || defined(USE_HYBRID_RECEIVER)
+		// Only the excess blocked solid angle can be a new contact. For
+		// local coverage C and screen visibility S, the remaining aperture
+		// is min(1-C, S). The C already lit by local hits is not black.
+		// Estimate overlap at this receiver, never across a silhouette.
 		if (gi_diffuse.a > 0.0 && hybrid_cache.ambient_scale > 0.0) {
-			ssao = mix(1.0, ssao, 0.25);
+			// The aperture bypasses traced visibility, so gate only that
+			// contribution by the original contact visibility.
+			sky_aperture *= ssao;
+			float covered = gi_coverage(gi_diffuse) * min(1.0, hybrid_cache.ambient_scale);
+			ssao = min(1.0, ssao + covered);
 		}
 #endif
 		ao = min(ao, ssao);
 		ao_light_affect = mix(ao_light_affect, max(ao_light_affect, implementation_data.ssao_light_affect), implementation_data.ssao_ao_affect);
 	}
 
+#ifdef DEFERRED_DIRECT
+	if ((params.flags & LIGHTING_NO_PROBES) == 0u)
+#endif
 	{ // process reflections
 
 		vec4 reflection_accum = vec4(0.0, 0.0, 0.0, 0.0);
@@ -481,27 +562,51 @@
 #endif
 	}
 
-#if defined(DEFERRED_DIRECT)
-	// Deferred has already resolved probe confidence against the world cache.
-	// Only the explicit indirect energy control blends back to clustered IBL.
-	// Preserve the unscaled transport term before AO is remapped for direct
-	// lights. Display gain must not compound at every screen-space bounce.
-	feedback_indirect = gi_diffuse.rgb * gi_diffuse.a * ao;
+#ifdef DEFERRED_DIRECT
+	// Keep unscaled transport for feedback. Forward receivers never feed the
+	// screen-radiance history: they have neither a stable ID nor captured color.
+	feedback_indirect = gi_diffuse.rgb * ao;
+#endif
+#if defined(DEFERRED_DIRECT) || defined(USE_HYBRID_RECEIVER)
+	// Local outgoing radiance is premultiplied by directional coverage.
+	// Leave open directions to the full-resolution material normal, octmap
+	// and clustered probes. Apply occlusion and split-sum DFG only once.
+	float local_coverage = clamp(gi_specular.a, 0.0, 1.0) * min(hybrid_cache.ambient_scale, 1.0);
+	indirect_specular_light = indirect_specular_light * (1.0 - local_coverage) + gi_specular.rgb * hybrid_cache.ambient_scale;
 	if (gi_diffuse.a > 0.0) {
 		ambient_light = ambient_light * max(1.0 - hybrid_cache.ambient_scale, 0.0) + gi_diffuse.rgb * hybrid_cache.ambient_scale;
+		// Fill only the shortfall, before material AO, albedo and split-sum
+		// Fresnel. Keep the fill out of feedback, fog and sharp reflections.
+		ambient_light += max(hemisphere_sky - ambient_light, vec3(0.0)) * sky_aperture;
+		indirect_specular_light += max(hemisphere_sky - indirect_specular_light, vec3(0.0)) *
+				(sky_aperture * local_coverage * gi_broad_weight(roughness));
 	}
-#elif defined(USE_HYBRID_CACHE_AMBIENT) && !defined(USE_LIGHTMAP)
-	if ((CLUSTERED_INSTANCE.flags & (INSTANCE_FLAGS_USE_LIGHTMAP | INSTANCE_FLAGS_USE_SH_LIGHTMAP | INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE | INSTANCE_FLAGS_USE_VOXEL_GI)) == 0u) {
+#ifdef USE_HYBRID_RECEIVER
+	else if (use_receiver) {
 		vec3 world = vec4(vertex, 1.0) * scene_data.inv_view_matrix;
 		vec3 world_normal = normalize(vec4(normal, 0.0) * scene_data.inv_view_matrix);
-		vec4 cache_ambient = hybrid_cache_ambient(world, world_normal);
-		ambient_light = ambient_light * (1.0 - cache_ambient.a * min(hybrid_cache.ambient_scale, 1.0)) + cache_ambient.rgb;
+		vec4 fallback = hybrid_cache_ambient(world, world_normal);
+		ambient_light = ambient_light * (1.0 - fallback.a * min(hybrid_cache.ambient_scale, 1.0)) + fallback.rgb;
 	}
+#endif
 #endif
 
 	//finalize ambient light here
 	{
+#ifdef MULTI_BOUNCE_OCCLUSION_ENABLED
+		// Apply multi-bounce ambient-occlusion approximation to ambient light:
+		// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf#page=78
+		{
+			vec3 a = vec3(2.0404) * albedo - vec3(0.3324);
+			vec3 b = vec3(-4.7951) * albedo + vec3(0.6417);
+			vec3 c = vec3(2.7552) * albedo + vec3(0.6903);
+			vec3 x = vec3(ao);
+			vec3 bounce_occlusion = max(x, ((x * a + b) * x + c) * x);
+			ambient_light *= bounce_occlusion;
+		}
+#else // MULTI_BOUNCE_OCCLUSION_ENABLED
 		ambient_light *= ao;
+#endif // MULTI_BOUNCE_OCCLUSION_ENABLED
 #ifndef SPECULAR_OCCLUSION_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
 		// Apply cone to cone intersection with cosine weighted assumption:
@@ -542,12 +647,12 @@
 		// 10.0 is a magic number, it gives the intended effect in most scenarios.
 		// Low enough for occlusion, high enough for reaction to lights and shadows.
 		specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
-#ifdef DEFERRED_DIRECT
-		// When RadianceGI ray-traced the reflection lobe, (1 - gi_specular.a) already
-		// represents directional sky visibility; applying the diffuse-luma heuristic on
-		// top double-occludes grazing sky sheen on shadowed stone, wood and metal.
-		if (gi_diffuse.a > 0.0 && hybrid_cache.ambient_scale > 0.0) {
-			specular_occlusion = mix(ao, specular_occlusion, smoothstep(GI_ROUGH_REFLECTION_START, GI_ROUGH_REFLECTION_END, roughness));
+#if defined(DEFERRED_DIRECT) || defined(USE_HYBRID_RECEIVER)
+		// A VNDF ray has its own directional visibility. Only the broad
+		// probe approximation shares the diffuse contact footprint. Both
+		// still see the material's authored micro-occlusion.
+		if ((gi_diffuse.a > 0.0 || gi_specular.a > 0.0) && hybrid_cache.ambient_scale > 0.0) {
+			specular_occlusion = mix(material_ao, ao, gi_broad_weight(roughness));
 		}
 #endif
 		indirect_specular_light *= specular_occlusion;
@@ -600,12 +705,6 @@
 	}
 #endif // AMBIENT_LIGHT_DISABLED
 
-#ifdef DEFERRED_DIRECT
-	// Coverage is premultiplied. Local clustered probes/sky own the remainder.
-	indirect_specular_light = indirect_specular_light * (1.0 - gi_specular.a * clamp(hybrid_cache.ambient_scale, 0.0, 1.0)) +
-			gi_specular.rgb * hybrid_cache.ambient_scale * ao;
-#endif
-
 	// convert ao to direct light ao
 	ao = mix(1.0, ao, ao_light_affect);
 
@@ -628,7 +727,7 @@
 #else
 		// Base Layer
 		float NdotV = clamp(dot(normal, view), 0.0001, 1.0);
-		vec2 envBRDF = prefiltered_dfg(roughness, NdotV).xy;
+		vec2 envBRDF = prefiltered_dfg(roughness, NdotV);
 		// Multiscattering
 		energy_compensation = get_energy_compensation(f0, envBRDF.y);
 
@@ -688,7 +787,7 @@
 				const vec3 uvw = vec3(scaled_uv, float(slice));
 
 				if (sc_use_lightmap_bicubic_filter()) {
-					shadowmask = textureArray_bicubic(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], uvw, lightmaps.data[ofs].light_texture_size).x;
+					shadowmask = texture_array_bicubic(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], uvw, lightmaps.data[ofs].light_texture_size).x;
 				} else {
 					shadowmask = textureLod(sampler2DArray(lightmap_textures[MAX_LIGHTMAP_TEXTURES + ofs], SAMPLER_LINEAR_CLAMP), uvw, 0.0).x;
 				}
@@ -723,10 +822,10 @@
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));
 
-#define BIAS_FUNC(m_var, m_idx)                                                                 \
-	m_var.xyz += light_dir * directional_lights.data[i].shadow_bias[m_idx];                     \
+#define BIAS_FUNC(m_var, m_idx) \
+	m_var.xyz += light_dir * directional_lights.data[i].shadow_bias[m_idx]; \
 	vec3 normal_bias = base_normal_bias * directional_lights.data[i].shadow_normal_bias[m_idx]; \
-	normal_bias -= light_dir * dot(light_dir, normal_bias);                                     \
+	normal_bias -= light_dir * dot(light_dir, normal_bias); \
 	m_var.xyz += normal_bias;
 
 					//version with soft shadows, more expensive
@@ -800,7 +899,7 @@
 							blend_count++;
 						}
 
-						if (blend_count < blend_max) {
+						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.w) {
 							vec4 v = vec4(vertex, 1.0);
 
 							BIAS_FUNC(v, 3)
@@ -920,6 +1019,18 @@
 #endif
 
 #undef BIAS_FUNC
+
+					//process sscs
+					if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS) && directional_lights.data[i].sscs_index != 0xFFFFFFFF) {
+#ifdef USE_MULTIVIEW
+						float sscs_layer = float(directional_lights.data[i].sscs_index * 2u + uint(ViewIndex));
+#else
+					float sscs_layer = float(directional_lights.data[i].sscs_index);
+#endif // USE_MULTIVIEW
+						float sscs_shadow = textureLod(sampler2DArray(sscs_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, sscs_layer), 0.0).r;
+
+						shadow = min(shadow, sscs_shadow);
+					}
 				} // shadows
 
 				if (i < 4) {
@@ -1072,7 +1183,10 @@
 	}
 
 #ifndef USE_VERTEX_LIGHTING
-	{ //omni lights
+#ifdef DEFERRED_DIRECT
+	if ((params.flags & LIGHTING_NO_OMNI) == 0u)
+#endif
+	{ // omni lights
 
 		uint cluster_omni_offset = cluster_offset;
 
@@ -1133,7 +1247,10 @@
 		}
 	}
 
-	{ //spot lights
+#ifdef DEFERRED_DIRECT
+	if ((params.flags & LIGHTING_NO_SPOT) == 0u)
+#endif
+	{ // spot lights
 
 		uint cluster_spot_offset = cluster_offset + implementation_data.cluster_type_size;
 

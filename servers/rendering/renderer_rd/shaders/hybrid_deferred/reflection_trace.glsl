@@ -25,7 +25,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 6) uniform GBUFFER_TEXTURE source_normals;
 layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D reflection;
 layout(r32f, set = 0, binding = 8) uniform restrict writeonly image2D hit_distance;
-layout(set = 0, binding = 9) uniform texture2D diffuse_irradiance;
+layout(set = 0, binding = 9) uniform texture2D broad_reflection;
 
 // Heitz GGX VNDF. The split-sum environment BRDF and multiscatter
 // compensation are applied in clustered lighting to the resulting radiance.
@@ -54,9 +54,8 @@ void main() {
 	float distance_to_hit = gi.settings.x;
 	if (gi_valid(surface)) {
 		float roughness = gi_roughness(surface);
-		float broad_weight = smoothstep(GI_ROUGH_REFLECTION_START, GI_ROUGH_REFLECTION_END, roughness);
-		vec4 diffuse = texelFetch(diffuse_irradiance, sig_pixel, 0);
-		vec4 broad = vec4(diffuse.rgb * diffuse.a, diffuse.a);
+		float broad_weight = gi_broad_weight(roughness);
+		vec4 broad = texelFetch(broad_reflection, sig_pixel, 0);
 		if (broad_weight >= 1.0) {
 			imageStore(reflection, sig_pixel, broad);
 			imageStore(hit_distance, sig_pixel, vec4(distance_to_hit));
@@ -66,17 +65,20 @@ void main() {
 		// sample last frame. Trace newly exposed edges instead of extrapolating
 		// from another lobe or returning zero coverage (unoccluded IBL).
 		uint parity = uint(sig_pixel.x + sig_pixel.y) ^ gi.state.z;
-		if (roughness > GI_MIRROR_ROUGHNESS && (parity & 1u) != 0u && gi.state.y != 0u) {
-			vec2 uv = gi_previous_uv(pixel, texelFetch(velocity, pixel, 0).xy);
+		if (roughness > GI_MIRROR_ROUGHNESS && (parity & 1u) != 0u && gi_has_owner(surface) &&
+				!gi_dynamic(surface) && gi.state.y != 0u) {
+			vec2 motion = texelFetch(velocity, pixel, 0).xy;
+			vec2 uv = gi_previous_uv(pixel, motion);
 			ivec2 prev = gi_previous_pixel(uv, scale);
 			ivec2 prev_sig = prev / scale;
-			if (gi_inside(prev) && ((uint(prev_sig.x + prev_sig.y) ^ gi.state.z) & 1u) != 0u) {
+			if (gi_inside(prev) && all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5))) &&
+					((uint(prev_sig.x + prev_sig.y) ^ gi.state.z) & 1u) != 0u) {
 				uvec4 old = texelFetch(previous_geometry, prev, 0);
 				bool depth_motion;
-				if (gi_same_lobe(roughness, gi_roughness(old)) &&
+				if (gi_broad_weight(gi_roughness(old)) < 1.0 && gi_same_lobe(roughness, gi_roughness(old)) &&
 						gi_reprojection_valid(pixel, surface, uv, prev, old, previous_geometry, depth_motion)) {
 					imageStore(reflection, sig_pixel, vec4(0.0));
-					imageStore(hit_distance, sig_pixel, vec4(-1.0));
+					imageStore(hit_distance, sig_pixel, vec4(GI_SKIPPED_RAY));
 					return;
 				}
 			}
@@ -84,28 +86,49 @@ void main() {
 		vec3 p = gi_position(pixel, gi_depth(surface));
 		vec3 view = gi.projection[2][3] == 0.0 ? vec3(0.0, 0.0, 1.0) : normalize(gi.eye_offset.xyz - p);
 		vec3 n, geometric;
+		if (gi_has_owner(surface)) {
 #ifdef MULTISAMPLED
-		gbuffer_unpack_normals(texelFetch(source_normals, FETCH_COORD, int(texelFetch(velocity, pixel, 0).z)), n, geometric);
+			gbuffer_unpack_normals(texelFetch(source_normals, FETCH_COORD, int(texelFetch(velocity, pixel, 0).z)), n, geometric);
 #else
-		gbuffer_unpack_normals(FETCH(source_normals), n, geometric);
+			gbuffer_unpack_normals(FETCH(source_normals), n, geometric);
 #endif
+		} else {
+			// Forward-only pixels have a view-space prepass normal, not RT1.
+			n = transpose(mat3(gi.inverse_view)) * gi_normal(surface);
+			geometric = n;
+		}
 		vec3 direction = reflect(-view, n);
 		if (roughness > GI_MIRROR_ROUGHNESS) {
 			vec3 tx = normalize(cross(abs(n.z) < 0.95 ? vec3(0, 0, 1) : vec3(0, 1, 0), n));
 			mat3 basis = mat3(tx, cross(n, tx), n);
 			uint seed = gi_hash(uint(sig_pixel.x + sig_pixel.y * sig_size.x));
 			vec2 sample_uv = fract(vec2(gi_random(seed), gi_random(seed ^ 0x9e3779b9u)) +
-					float((gi.state.z >> 1u) & 4095u) * vec2(0.754877666, 0.569840296));
+					float(gi_has_owner(surface) ? (gi.state.z >> 1u) & 4095u : 0u) * vec2(0.754877666, 0.569840296));
 			vec3 h = basis * sample_visible_normal(transpose(basis) * view, roughness * roughness, sample_uv);
 			direction = reflect(-view, h);
 		}
-		if (dot(direction, geometric) > 0.0 && dot(direction, n) > 0.0) {
-			vec3 world_direction = mat3(gi.inverse_view) * direction;
-			radiance = hybrid_trace(pixel, p, gi_normal(surface), world_direction, false, distance_to_hit);
-		} else {
-			// The local horizon blocks this direction; it did not escape to IBL.
+		if (dot(direction, n) > 0.0 && dot(direction, geometric) <= 0.0) {
+			// A normal map can point above the shading horizon but into the
+			// receiver itself. That direction genuinely cannot reach the sky.
 			radiance.a = 1.0;
 			distance_to_hit = 0.0;
+		} else if (dot(direction, n) > 0.0) {
+			vec3 world_direction = mat3(gi.inverse_view) * direction;
+			float missing;
+			radiance = hybrid_trace(pixel, surface, p, gi_normal(surface), world_direction, false, distance_to_hit, missing);
+			if (missing > 0.0 && broad.a > 0.0) {
+				// Inpaint unknown hit radiance with the local conditional mean.
+				// Do not change the silhouette or add environment on a blocked ray.
+				radiance.rgb += broad.rgb * (missing / broad.a);
+			} else if (missing > 0.0 && radiance.a <= missing) {
+				// Preserve coverage, but do not accumulate an unmeasured black
+				// hit as true radiance when no local fallback was available.
+				distance_to_hit = GI_UNRESOLVED_RAY;
+			}
+		} else {
+			// A rejected VNDF sample is not a black ray. The split-sum DFG
+			// already integrates the shading horizon.
+			radiance = broad;
 		}
 		radiance = mix(radiance, broad, broad_weight);
 	}

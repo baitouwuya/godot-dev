@@ -19,29 +19,28 @@ layout(set = 0, binding = 1, std140) uniform CacheFrame {
 	float exposure_normalization;
 	float exposure_ratio;
 } cache_frame;
-#else
+#elif !defined(MODE_RESET_RADIANCE)
 #define CACHE_WORK_BINDING 0
 #include "cache_work_inc.glsl"
 #endif
 layout(set = 0, binding = 2, rgba16f) uniform restrict image3D radiance_grid;
-#ifndef MODE_RESCALE
+#if !defined(MODE_RESCALE) && !defined(MODE_RESET_RADIANCE)
 layout(set = 0, binding = 3, std430) restrict readonly buffer Staging {
 	vec4 staged[];
 };
 #endif
 
 void main() {
-#ifdef MODE_RESCALE
+#ifdef MODE_RESET_RADIANCE
+	imageStore(radiance_grid, ivec3(gl_GlobalInvocationID), vec4(0.0));
+#elif defined(MODE_RESCALE)
 	ivec3 p = ivec3(gl_GlobalInvocationID);
 	vec4 retained = imageLoad(radiance_grid, p);
 	imageStore(radiance_grid, p, vec4(clamp(retained.rgb * cache_frame.exposure_ratio, vec3(0.0), vec3(65504.0)), retained.a));
 #else
 	uvec3 g = gl_GlobalInvocationID;
-	uint slot = g.z >> 3u;
-	uint b = jobs[CACHE_RELIGHT_LIST + slot];
-	ivec3 p = ivec3(cache_brick(b)) * 8 + ivec3(g & 7u);
-	p.x += int(g.x >> 3u) * 64;
-	uint index = 2u * (g.x + 16u * g.y + 128u * g.z);
+	ivec3 p = cache_relight_address(g);
+	uint index = 2u * cache_relight_index(g);
 	imageStore(radiance_grid, p, staged[index]);
 	imageStore(radiance_grid, p + ivec3(128, 0, 0), staged[index + 1u]);
 #endif

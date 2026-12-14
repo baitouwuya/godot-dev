@@ -2,49 +2,63 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Custom [Godot Engine](https://godotengine.org) development fork adding an embedded **MCP Host/CLI** and a **WebGPU RenderingDevice backend with HTTP Range asset streaming**.
+Custom [Godot Engine](https://godotengine.org) development fork based on **Godot `4.8-stable`** (`6b1d9928da`), adding an embedded **MCP Host/CLI**, a **WebGPU `RenderingDevice` backend with HTTP Range asset streaming**, and a **Hybrid Deferred (`RadianceGI`) renderer with modular AMD FSR 3.1.4 / `ffx_api` upscaling**.
 
-For upstream engine overview, tutorials, and general compilation guides, see the [official Godot documentation](https://docs.godotengine.org) and [CONTRIBUTING.md](CONTRIBUTING.md).
+Use a matching editor and export templates built from this fork. For upstream engine overview, tutorials, and general compilation guides, see the [official Godot documentation](https://docs.godotengine.org) and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Versions & Build Baseline
 
 | Component | Version / Baseline | Notes |
 | --- | --- | --- |
-| **Upstream Godot** | `4.7.3-rc` | Merged from `upstream/4.7` (`fde53e7e59`) |
-| **Embedded MCP** | Protocol `2025-11-25` (compat `2025-06-18`, `2025-03-26`) · Discovery ext `io.godot/tool-discovery v1` | Server reports `VERSION_FULL_CONFIG`; SCons `mcp=auto\|yes\|no` (excluded from `template_release`) |
-| **WebGPU Backend** | Emscripten `>= 4.0.11` (`--use-port=emdawnwebgpu`, verified on `4.0.11`) | SCons `webgpu=yes`, `webgpu_precompile_shaders=yes`, `dlink_enabled=yes\|no` |
+| **Upstream Godot** | `4.8-stable` | Merged from `4.8-stable` (`6b1d9928da`) |
+| **Embedded MCP** | Protocol `2025-11-25` (compat `2025-06-18`, `2025-03-26`) · Discovery ext `io.godot/tool-discovery v1` | 113 structured tools; server reports `VERSION_FULL_CONFIG`; SCons `mcp=auto\|yes\|no` (excluded from `template_release`) |
+| **WebGPU Backend** | Emscripten `6.0.1+` (`6.0.12+` recommended / required for `dlink_enabled` + `threads`, `--use-port=emdawnwebgpu`) | `WGP2` shader container; SCons `webgpu=yes`, `webgpu_precompile_shaders=yes`, `dlink_enabled=yes\|no` |
 | **WGSL / SPIR-V Toolchain** | SPIRV-Tools `v2026.2` (`3605cce5`) · Dawn Tint (`main` + 6 vendored patches) | Embedded in `drivers/webgpu/` + `thirdparty/{tint,spirv-tools,spirv-headers}` |
+| **Hybrid Deferred & FSR 3** | `hybrid_deferred` (`RadianceGI`) · FidelityFX SDK `v1.1.4` (FSR `3.1.4`, MIT) · `amd-ffx-api` `v2.4.0` (MIT headers) | Built into RD desktop builds (Vulkan + D3D12); optional Windows signed `ffx_api` runtime DLL dispatch |
 
 ## Custom Modules
 
 ### 1. Embedded MCP Host & CLI (`core/mcp/`, `editor/mcp/`, `main/mcp_cli*`)
 - Opt-in persistent editor MCP Host (`--editor --mcp`) with project-lease ownership and safe lifecycle recovery.
 - Headless terminal adapters (`--mcp-discover`, `--mcp-stdio`) with bearer-authenticated loopback forwarding.
-- 111+ structured editor, scene, project, GDScript LSP analysis, and runtime debugger tools with `outputSchema` and safety annotations.
+- 113 structured tools covering editor UI, scene structure, project settings, resources, GDScript LSP semantic analysis, GDExtension builds, and runtime debugging—all with `outputSchema` and safety annotations.
 - Session-negotiated compact progressive tool discovery (`godot.catalog.search`, `godot.catalog.describe`).
 
 **Documentation (Progressive Disclosure):**
-- Start here: [MCP Usage & CLI Guide](editor/mcp/README.md)
+- Start here: [MCP Usage & CLI Guide](editor/mcp/README.md) ([简体中文](editor/mcp/README.zh-CN.md))
 - Deep dives: [Architecture](editor/mcp/ARCHITECTURE.md) · [Progressive Disclosure](editor/mcp/PROGRESSIVE_DISCLOSURE.md) · [Contributing](editor/mcp/CONTRIBUTING.md) · [GDExtension Build Plan](editor/mcp/GDEXTENSION_BUILD_PLAN.md)
 
 ### 2. WebGPU Rendering Backend & Web Streaming (`drivers/webgpu/`, `platform/web/`)
 - Native `RenderingDevice` WebGPU driver supporting **Forward+** and **Mobile** renderers on Web with automatic 3-tier fallback (`WebGPU Forward+ → WebGPU Mobile → WebGL2`).
 - Embedded SPIR-V → Tint WGSL compilation plus optional host-side build-time shader precompilation (`webgpu_precompile_shaders=yes`).
-- GDExtension dynamic linking (`dlink_enabled=yes`) support on WebGPU exports.
+- Godot 4.8 uses the **`WGP2`** shader container—regenerate Vulkan debug captures and project `.wgslcache` bundles rather than reusing 4.7 caches.
+- [Slim build profile](platform/web/slim_webgpu.py) builds WebGPU-only templates without WebGL2 fallback; Web exports also support optional **UASTC + RDO** custom image compression and GDExtension dynamic linking (`dlink_enabled=yes`).
 - HTTP `206` Range `.pck` streaming (zero `MEMFS` duplication), progressive `.ctex`/`.dds` mip-tail streaming, multi-phase HTML5 startup progress shell, and threaded RFC 7233 dev server (`platform/web/serve.py`).
 
 **Documentation (Progressive Disclosure):**
-- Start here: [WebGPU Backend & Streaming Guide](drivers/webgpu/README.md)
-- Deep dive: [Vendored Tint Patches](thirdparty/tint/patches/README.md)
+- Start here: [WebGPU Backend & Streaming Guide](drivers/webgpu/README.md) ([简体中文](drivers/webgpu/README.zh-CN.md))
+- Deep dives: [Slim Profile](platform/web/slim_webgpu.py) · [Vendored Tint Patches](thirdparty/tint/patches/README.md)
+
+### 3. Hybrid Deferred (`RadianceGI`) & Modular AMD FSR 3.1.4 / `ffx_api` (`servers/rendering/renderer_rd/hybrid_deferred/`, `servers/rendering/renderer_rd/effects/fsr3*`)
+- Lumen-inspired **`hybrid_deferred`** rendering method combining a compact G-buffer pass (with automatic Forward+ fallback for complex materials), Hi-Z depth pyramid, 4-cascade world-space radiance cache, screen-space probe GI, glossy reflections, and temporal + À-trous denoising (`rendering/hybrid_deferred/radiance_gi/*`).
+- Modular `RendererRD::TemporalUpscaler` interface exposing `VIEWPORT_SCALING_3D_MODE_FSR3`.
+- Built-in native RD **AMD FSR 3.1.4** upscaler on Vulkan and D3D12 (`thirdparty/amd-fsr3/`), plus optional Windows x86-64 dynamic **`ffx_api` v2.4.0** provider loading (`rendering/scaling_3d/fsr3_use_ffx_api`, `thirdparty/amd-ffx-api/`) with safe fallback to native RD when no external AMD DLLs are present.
+- Covered by unit tests in `tests/servers/rendering/test_hybrid_deferred.cpp` and `tests/servers/rendering/test_fsr3.cpp`.
+
+**Documentation & Integration Notes:**
+- [AMD FSR 3.1.4 Integration Notes](thirdparty/amd-fsr3/GODOT.md) · [AMD `ffx_api` v2.4.0 & DLL Lookup Rules](thirdparty/amd-ffx-api/GODOT.md)
 
 ## Quick Build Reference
 
 ```bash
-# Desktop Editor (with embedded MCP enabled by default via mcp=auto)
+# Desktop Editor (includes Hybrid Deferred, FSR 3.1.4, and embedded MCP via mcp=auto)
 scons platform=windows target=editor
 
-# WebGPU Release Export Template (with precompiled engine shaders)
+# WebGPU Release Export Template (Emscripten 6.0.12+ recommended, with precompiled engine shaders)
 scons platform=web target=template_release threads=no webgpu=yes webgpu_precompile_shaders=yes optimize=speed
+
+# Slim WebGPU-only Release Template (no WebGL2 fallback)
+scons platform=web target=template_release profile=platform/web/slim_webgpu.py optimize=speed
 ```
 
 See the linked module documentation above for full build matrices, CLI options, runtime flags, and test suites.

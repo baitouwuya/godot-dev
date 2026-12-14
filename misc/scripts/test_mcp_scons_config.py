@@ -53,6 +53,10 @@ def _require(condition: bool, message: str, result: CommandResult) -> None:
     raise RuntimeError(f"{message}\ncommand: {command}\noutput:\n{result.output}")
 
 
+def _has_source(output: str, source: str) -> bool:
+    return source in output.replace("\\", "/")
+
+
 def run_checks(root: Path, scons: str, platform: str) -> None:
     with tempfile.TemporaryDirectory(prefix="godot-mcp-scons-config-") as temporary_directory:
         profile = Path(temporary_directory) / "mcp_profile.py"
@@ -66,7 +70,7 @@ def run_checks(root: Path, scons: str, platform: str) -> None:
             profile_disabled,
         )
         _require(
-            RUNTIME_SOURCE not in profile_disabled.output,
+            not _has_source(profile_disabled.output, RUNTIME_SOURCE),
             "The disabled profile scheduled an MCP runtime source.",
             profile_disabled,
         )
@@ -76,7 +80,7 @@ def run_checks(root: Path, scons: str, platform: str) -> None:
             command_line_enabled.returncode == 0, "Command-line MCP override dry run failed.", command_line_enabled
         )
         _require(
-            RUNTIME_SOURCE in command_line_enabled.output,
+            _has_source(command_line_enabled.output, RUNTIME_SOURCE),
             "mcp=yes did not override the disabled profile.",
             command_line_enabled,
         )
@@ -100,7 +104,7 @@ def run_checks(root: Path, scons: str, platform: str) -> None:
         )
         _require(gdscript_disabled.returncode == 0, "GDScript-disabled Editor dry run failed.", gdscript_disabled)
         _require(
-            GDSCRIPT_SEMANTIC_SOURCE not in gdscript_disabled.output,
+            not _has_source(gdscript_disabled.output, GDSCRIPT_SEMANTIC_SOURCE),
             "The GDScript-disabled Editor scheduled the MCP semantic service.",
             gdscript_disabled,
         )

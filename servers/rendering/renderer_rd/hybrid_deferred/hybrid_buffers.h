@@ -84,7 +84,6 @@ public:
 		RID moments[2];
 	};
 	struct View {
-		RID mrt[MRT_COUNT];
 		History history[2];
 		RID hiz;
 		LocalVector<RID> hiz_mips;
@@ -128,7 +127,6 @@ private:
 	uint32_t metadata_count = 0;
 
 	bool allocate_radiance(uint32_t p_view, bool p_half_resolution);
-	static RID _get_framebuffer(uint32_t p_views, const RID *p_mrt, RID p_depth);
 
 public:
 	~HybridBuffers() override { free_data(); }
@@ -141,10 +139,11 @@ public:
 	RID get_framebuffer() const;
 	RID get_mrt(Attachment p_attachment) const { return layered_mrt[p_attachment]; }
 	const LightingTargets &get_lighting() const { return lighting; }
-	RID get_view_framebuffer(uint32_t p_view) const;
+	static RID get_sampled_depth(RenderSceneBuffersRD &p_buffers);
 	const View &get_view(uint32_t p_view) const { return views[p_view]; }
 	RID get_radiance_diffuse(uint32_t p_view) const;
 	RID get_radiance_specular(uint32_t p_view) const;
+	RID get_radiance_geometry(uint32_t p_view) const;
 	RID get_radiance_hiz(uint32_t p_view) const;
 	// RG = log luminance moments, B = accepted history length, A = specular hit distance.
 	RID get_radiance_confidence(uint32_t p_view, bool p_specular = false) const;

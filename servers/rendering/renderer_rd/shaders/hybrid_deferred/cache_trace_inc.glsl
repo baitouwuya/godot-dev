@@ -88,6 +88,16 @@ float cache_bias(int cascade) {
 }
 
 #ifndef CACHE_VISIBILITY_ONLY
+vec4 cache_outgoing(ivec3 address, uvec4 surface) {
+	vec4 value = texelFetch(cache_radiance, address, 0);
+#ifdef CACHE_BOUNCE
+	if (value.a == 0.0) {
+		return cache_direct_seed(address, surface);
+	}
+#endif
+	return value;
+}
+
 vec3 cache_sky_miss(vec3 direction) {
 	vec3 ambient = cache_frame.ambient.rgb;
 	if (cache_frame.ambient.w <= 0.0) {
@@ -109,7 +119,8 @@ vec3 cache_sky_miss(vec3 direction) {
 struct CacheHit {
 	vec3 radiance; // Premultiplied; the caller owns the uncovered environment.
 	float distance;
-	float opacity;
+	float opacity; // Geometric blockage, even without outgoing radiance.
+	float measured; // Subset with a valid lighting sample, including measured black.
 	float pitch; // Footprint of the first hit, not necessarily cascade zero.
 };
 
@@ -146,8 +157,7 @@ float cache_plane_hit(uvec4 surface, vec3 center, vec3 start, vec3 ray, vec3 nor
 	if ((surface.y >> 24u) == 0u) {
 		return 1e30;
 	}
-	// Only opaque depth is represented by Hi-Z. Never carve away a pane,
-	// or the unseen remainder of an overflow cell, with screen evidence.
+	// Only opaque depth is represented by Hi-Z. Never carve away a pane with screen evidence.
 	if ((surface.y >> 24u) == 255u) {
 		entry = max(entry, clear_until);
 		if (entry >= exit) {
@@ -156,7 +166,7 @@ float cache_plane_hit(uvec4 surface, vec3 center, vec3 start, vec3 ray, vec3 nor
 	}
 	uint plane = surface.w >> 16u;
 	if (plane == 0u) {
-		// The overflow summary has no coherent plane. Its material normal
+		// A degenerate capture has no coherent plane. Its material normal
 		// alone cannot establish that an adjacent cell is the receiver.
 		return source_cell ? 1e30 : entry;
 	}
@@ -204,44 +214,60 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 	// entries and fold the finer-boundary test into cascade selection.
 	vec4 entries = vec4(-1.0);
 	for (int c = first; c < 4; ++c) {
+		// A ray starting inside a convex clipmap can only leave it. In
+		// the usual near-camera case no slab intervals need to be solved.
+		vec3 relative = start / cache_pitch(c) - vec3(cache_frame.origin[c].xyz);
+		if (all(greaterThanEqual(relative, vec3(0.0))) && all(lessThan(relative, vec3(64.0)))) {
+			continue;
+		}
 		vec2 span = cache_interval(start, inv_ray, parallel, c);
 		if (span.y > span.x && span.x >= 0.0) {
 			entries[c] = span.x;
 		}
 	}
-	CacheHit result = CacheHit(vec3(0.0), max_distance, 0.0, 0.0);
+	CacheHit result = CacheHit(vec3(0.0), max_distance, 0.0, 0.0, 0.0);
 	float t = 0.0;
-	// A ray can enter a finer volume from outside. Stop a coarse skip at
-	// that boundary and also support rays whose origin is outside all volumes.
+	// Cache only the current absolute brick, never a wrapped torus address.
+	// The next finer entry (including pending-brick exits) expires the mask
+	// even if the ray is still inside the same coarse brick.
+	int c = first;
+	ivec3 resident_brick = ivec3(0);
+	uint brick_occupancy = 0u;
+	float next_entry = 0.0;
 	for (int step_index = 0; step_index < 96 && t < max_distance; ++step_index) {
 		vec3 p = start + t * ray;
-		int c = first;
-		ivec3 cell;
-		ivec3 addr;
-		uint brick_occupancy = 0u;
-		float next_entry = max_distance;
-		for (; c < 4; ++c) {
-			float pitch = cache_pitch(c);
-			cell = ivec3(floor(p / pitch));
-			if (any(greaterThanEqual(uvec3(cell - cache_frame.origin[c].xyz), uvec3(64)))) {
-				if (entries[c] >= t) {
-					next_entry = min(next_entry, entries[c] + 0.0001 * pitch);
+		ivec3 cell = ivec3(floor(p / cache_pitch(c)));
+		if (t >= next_entry || (cell >> 3) != resident_brick) {
+			next_entry = max_distance;
+			for (c = first; c < 4; ++c) {
+				float pitch = cache_pitch(c);
+				cell = ivec3(floor(p / pitch));
+				if (any(greaterThanEqual(uvec3(cell - cache_frame.origin[c].xyz), uvec3(64)))) {
+					if (entries[c] >= t) {
+						next_entry = min(next_entry, entries[c] + 0.0001 * pitch);
+					} else if (c == first) {
+						++first; // Outside and no future entry: retire this cascade.
+					}
+					continue;
 				}
+				brick_occupancy = texelFetch(cache_occupancy, cache_address(cell, c) >> 3, 3).x;
+				if (brick_occupancy <= 255u) {
+					break;
+				}
+				float exit = cache_cell_exit(p, ray, inv_ray, parallel, 8.0 * pitch);
+				next_entry = min(next_entry, t + exit + 0.0001 * pitch);
+			}
+			if (c == 4) {
+				if (next_entry >= max_distance) {
+					break;
+				}
+				t = next_entry;
+				c = first;
 				continue;
 			}
-			addr = cache_address(cell, c);
-			brick_occupancy = texelFetch(cache_occupancy, addr >> 3, 3).x;
-			if (brick_occupancy <= 255u) {
-				break;
-			}
-			// Pending fine brick: use the next resident cascade, but never
-			// let its empty-space skip jump past a resident fine neighbor.
-			next_entry = min(next_entry, t + cache_cell_exit(p, ray, inv_ray, parallel, 8.0 * pitch) + 0.0001 * pitch);
+			resident_brick = cell >> 3;
 		}
-		if (c == 4) {
-			t = next_entry;
-			continue;
-		}
+		ivec3 addr = cache_address(cell, c);
 		int level = brick_occupancy == 0u ? 3 : 2;
 		// The brick already tells us about its 4^3 child; one more
 		// fetch gives both the 2^3 cell and its individual voxel bit.
@@ -275,28 +301,34 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 				uvec4 surface = second ? b : a;
 				float opacity = float(surface.y >> 24u) / 255.0;
 				vec3 radiance = vec3(0.0);
+				float measured = 0.0;
 #ifndef CACHE_VISIBILITY_ONLY
 				vec3 n = cache_face_normal(surface);
-				vec4 value = texelFetch(cache_radiance, second ? other : addr, 0);
 				// Lighting validity is not material opacity: even a black or
 				// not-yet-relit back face blocks the environment.
-				if (value.a > 0.0 && dot(n, ray) < 0.0) {
-					radiance = value.rgb;
+				if (dot(n, ray) < 0.0) {
+					vec4 value = cache_outgoing(second ? other : addr, surface);
+					measured = value.a;
+					radiance = value.rgb * measured;
 					if (c < 3) {
 						vec3 edge = abs(p / cache_pitch(c) - vec3(cache_frame.origin[c].xyz) - 32.0);
 						float fade = smoothstep(28.0, 32.0, max(edge.x, max(edge.y, edge.z)));
 						ivec3 coarse_cell = cell >> 1;
-						if (fade > 0.0 && all(lessThan(uvec3(coarse_cell - cache_frame.origin[c + 1].xyz), uvec3(64)))) {
+						if ((fade > 0.0 || measured == 0.0) && all(lessThan(uvec3(coarse_cell - cache_frame.origin[c + 1].xyz), uvec3(64)))) {
 							ivec3 coarse = cache_address(coarse_cell, c + 1) + ivec3(second ? 64 : 0, 0, 0);
 							uvec4 parent = texelFetch(cache_surface, coarse, 0);
 							uint plane = parent.w >> 16u;
 							// A parallel surface elsewhere in the parent voxel is not
 							// the hit. Require agreement within the two offset quanta.
 							vec3 local_hit = (start + min(hit_a, hit_b) * ray) / (2.0 * pitch) - vec3(coarse_cell) - 0.5;
-							if (plane != 0u && dot(cache_plane_normal(plane), n) > 0.85 &&
-									abs(dot(cache_plane_normal(plane), local_hit) - cache_plane_offset(plane)) <= 0.75 / 32.0) {
-								vec4 coarse_value = texelFetch(cache_radiance, coarse, 0);
-								radiance = mix(radiance, coarse_value.rgb, fade * coarse_value.a);
+							vec3 parent_n = cache_plane_normal(plane);
+							if (plane != 0u && dot(parent_n, ray) < 0.0 && dot(parent_n, n) > 0.85 &&
+									abs(dot(parent_n, local_hit) - cache_plane_offset(plane)) <= 0.75 / 32.0) {
+								vec4 coarse_value = cache_outgoing(coarse, parent);
+								// A compatible resident parent can supply an unlit fine face.
+								float blend = measured > 0.0 ? fade : 1.0;
+								radiance = mix(radiance, coarse_value.rgb, blend * coarse_value.a);
+								measured = max(measured, coarse_value.a);
 							}
 						}
 					}
@@ -305,6 +337,7 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 				float weight = (1.0 - result.opacity) * opacity;
 				result.radiance += radiance * weight;
 				result.opacity += weight;
+				result.measured += measured * weight;
 				if (result.opacity >= 1.0) {
 					return result;
 				}

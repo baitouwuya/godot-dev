@@ -30,6 +30,7 @@
 
 #include "gdscript_workspace.h"
 
+#include "../editor/gdscript_editor_language.h"
 #include "../gdscript.h"
 #include "../gdscript_parser.h"
 #include "../gdscript_tokenizer.h"
@@ -39,6 +40,7 @@
 #include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
+#include "core/object/editor_language.h"
 #include "core/object/script_language.h"
 #include "editor/doc/doc_tools.h"
 #include "editor/doc/editor_help.h"
@@ -60,6 +62,12 @@ void GDScriptWorkspace::_bind_methods() {
 #endif
 }
 
+static void _on_apply_edit_response(const Dictionary &p_result) {
+	if (!bool(p_result.get("applied", false))) {
+		WARN_PRINT(vformat("GDScript LSP: Client did not apply the workspace edit: %s", p_result.get("failureReason", "No reason provided.")));
+	}
+}
+
 void GDScriptWorkspace::apply_new_signal(Object *obj, String function, PackedStringArray args) {
 	Ref<Script> scr = obj->get_script();
 
@@ -67,8 +75,14 @@ void GDScriptWorkspace::apply_new_signal(Object *obj, String function, PackedStr
 		return;
 	}
 
+	GDScriptLanguageProtocol *protocol = GDScriptLanguageProtocol::get_singleton();
+	String source;
+	const int client_id = protocol->get_open_document_client(scr->get_path(), source);
+	if (client_id == LSP_NO_CLIENT) {
+		return;
+	}
+
 	String function_signature = "func " + function;
-	String source = scr->get_source_code();
 
 	if (source.contains(function_signature)) {
 		return;
@@ -109,7 +123,7 @@ void GDScriptWorkspace::apply_new_signal(Object *obj, String function, PackedStr
 	LSP::ApplyWorkspaceEditParams params;
 	params.edit.add_edit(uri, text_edit);
 
-	GDScriptLanguageProtocol::get_singleton()->request_client("workspace/applyEdit", params.to_json());
+	protocol->request_client("workspace/applyEdit", params.to_json(), client_id, callable_mp_static(_on_apply_edit_response));
 }
 
 const LSP::DocumentSymbol *GDScriptWorkspace::get_native_symbol(const String &p_class, const String &p_member) const {
@@ -642,11 +656,11 @@ void GDScriptWorkspace::publish_diagnostics(const String &p_path, const Array &p
 	GDScriptLanguageProtocol::get_singleton()->notify_client("textDocument/publishDiagnostics", params, p_client_id);
 }
 
-void GDScriptWorkspace::completion(const LSP::CompletionParams &p_params, List<ScriptLanguage::CodeCompletionOption> *r_options) {
+void GDScriptWorkspace::completion(const LSP::CompletionParams &p_params, List<EditorLanguage::CompletionOption> *r_options) {
 	completion(GDScriptLanguageProtocol::get_singleton()->get_analysis_session(), p_params, r_options);
 }
 
-void GDScriptWorkspace::completion(const Ref<GDScriptAnalysisSession> &p_session, const LSP::CompletionParams &p_params, List<ScriptLanguage::CodeCompletionOption> *r_options) {
+void GDScriptWorkspace::completion(const Ref<GDScriptAnalysisSession> &p_session, const LSP::CompletionParams &p_params, List<EditorLanguage::CompletionOption> *r_options) {
 	String path = get_file_path(p_params.textDocument.uri);
 	String call_hint;
 	bool forced = false;
@@ -681,7 +695,7 @@ void GDScriptWorkspace::completion(const Ref<GDScriptAnalysisSession> &p_session
 		}
 
 		String code = parser->get_text_for_completion(p_params.position);
-		GDScriptLanguage::get_singleton()->complete_code(code, path, current, r_options, forced, call_hint);
+		GDScriptEditorLanguage::get_singleton()->complete_code(code, path, current, r_options, forced, call_hint);
 	}
 }
 
@@ -714,17 +728,15 @@ const LSP::DocumentSymbol *GDScriptWorkspace::resolve_symbol(const Ref<GDScriptA
 				symbol = get_script_symbol(p_session, class_path);
 
 			} else {
-				ScriptLanguage::LookupResult ret;
+				EditorLanguage::LookupResult ret;
 				// TODO: `lookup_code` should already account for this. We might be able to simplify code here.
 				if (symbol_name == "new" && parser->get_lines()[p_doc_pos.position.line].remove_chars(" \t").contains("new(")) {
 					symbol_name = "_init";
 				}
-				if (OK == GDScriptLanguage::get_singleton()->lookup_code(parser->get_text_for_lookup_symbol(pos, symbol_name, p_func_required), symbol_name, path, nullptr, ret)) {
+				if (OK == GDScriptEditorLanguage::get_singleton()->lookup_code(parser->get_text_for_lookup_symbol(pos, symbol_name, p_func_required), symbol_name, path, nullptr, ret)) {
 					if (ret.location >= 0) {
 						String target_script_path = path;
-						if (ret.script.is_valid()) {
-							target_script_path = ret.script->get_path();
-						} else if (!ret.script_path.is_empty()) {
+						if (!ret.script_path.is_empty()) {
 							target_script_path = ret.script_path;
 						}
 
@@ -808,10 +820,11 @@ Dictionary GDScriptWorkspace::generate_script_api(const Ref<GDScriptAnalysisSess
 }
 
 Error GDScriptWorkspace::resolve_signature(const LSP::TextDocumentPositionParams &p_doc_pos, LSP::SignatureHelp &r_signature) {
-	return resolve_signature(GDScriptLanguageProtocol::get_singleton()->get_analysis_session(), p_doc_pos, r_signature);
+	GDScriptLanguageProtocol *protocol = GDScriptLanguageProtocol::get_singleton();
+	return resolve_signature(protocol->get_analysis_session(), p_doc_pos, protocol->get_client_markdown_allowed_html_tags(), r_signature);
 }
 
-Error GDScriptWorkspace::resolve_signature(const Ref<GDScriptAnalysisSession> &p_session, const LSP::TextDocumentPositionParams &p_doc_pos, LSP::SignatureHelp &r_signature) {
+Error GDScriptWorkspace::resolve_signature(const Ref<GDScriptAnalysisSession> &p_session, const LSP::TextDocumentPositionParams &p_doc_pos, const HashSet<String> &p_allowed_html_tags, LSP::SignatureHelp &r_signature) {
 	const ExtendGDScriptParser *parser = p_session.is_valid() ? p_session->get_parse_result(get_file_path(p_doc_pos.textDocument.uri)) : nullptr;
 	if (parser) {
 		LSP::TextDocumentPositionParams text_pos;
@@ -830,7 +843,7 @@ Error GDScriptWorkspace::resolve_signature(const Ref<GDScriptAnalysisSession> &p
 				if (symbol->kind == LSP::SymbolKind::Method || symbol->kind == LSP::SymbolKind::Function) {
 					LSP::SignatureInformation signature_info;
 					signature_info.label = symbol->detail;
-					signature_info.documentation = symbol->render();
+					signature_info.documentation = symbol->render(p_allowed_html_tags);
 
 					for (int i = 0; i < symbol->children.size(); i++) {
 						const LSP::DocumentSymbol &arg = symbol->children[i];

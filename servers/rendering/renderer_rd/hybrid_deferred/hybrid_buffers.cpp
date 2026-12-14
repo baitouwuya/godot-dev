@@ -81,16 +81,10 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 	for (uint32_t i = 0; i < MRT_COUNT; i++) {
 		// Match the prepass depth sample count. Never average integer IDs via a hardware resolve.
 		layered_mrt[i] = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, labels[i], FORMATS[i], MRT_USAGE, buffers->get_texture_samples());
-		if (layered_mrt[i].is_null()) {
+		// RD can normalize a request to a lower sample count. Never mix it with the prepass depth.
+		if (layered_mrt[i].is_null() || RD::get_singleton()->texture_get_format(layered_mrt[i]).samples != buffers->get_texture_samples()) {
 			free_data();
 			return;
-		}
-		for (uint32_t v = 0; v < views.size(); v++) {
-			views[v].mrt[i] = buffers->get_texture_slice(RB_SCOPE_HYBRID_DEFERRED, labels[i], v, 0);
-			if (views[v].mrt[i].is_null()) {
-				free_data();
-				return;
-			}
 		}
 	}
 	if (buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1) {
@@ -150,9 +144,11 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 		// One resolved grid followed by a ring of unfiltered quadrature batches.
 		// Keep eight array layers (two anchors x four coefficients) on all devices.
 		constexpr int probe_batches = 8;
-		const Size2i atlas(probe_tiles.x * (1 + probe_batches), probe_tiles.y);
+		// Stack the visible environment and the premultiplied local field in Y.
+		const Size2i fields(probe_tiles.x, probe_tiles.y * 2);
+		const Size2i atlas(fields.x * (1 + probe_batches), fields.y);
 		view.probe_sh[0] = texture(prefix, "probe_sh_batches", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
-		view.probe_sh[1] = texture(prefix, "probe_sh_1", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, probe_tiles, 8);
+		view.probe_sh[1] = texture(prefix, "probe_sh_1", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fields, 8);
 		if (view.frame_uniforms.is_null()) {
 			view.frame_uniforms = RD::get_singleton()->uniform_buffer_create(sizeof(HybridGPU::RadianceGIUniforms));
 		}
@@ -229,6 +225,14 @@ RID HybridBuffers::get_radiance_specular(uint32_t p_view) const {
 	return p_view < views.size() && views[p_view].history_valid ? views[p_view].filtered[1] : RID();
 }
 
+RID HybridBuffers::get_radiance_geometry(uint32_t p_view) const {
+	if (p_view >= views.size() || !views[p_view].history_valid) {
+		return RID();
+	}
+	const View &view = views[p_view];
+	return view.history[view.read_index].geometry;
+}
+
 RID HybridBuffers::get_radiance_hiz(uint32_t p_view) const {
 	return p_view < views.size() && views[p_view].history_valid ? views[p_view].hiz : RID();
 }
@@ -260,45 +264,43 @@ void HybridBuffers::free_data() {
 		attachment = RID();
 	}
 	if (buffers) {
-		// Releases slices and invalidates all dependent FramebufferCacheRD entries.
+		// Invalidates all dependent FramebufferCacheRD entries.
 		buffers->clear_context(RB_SCOPE_HYBRID_DEFERRED);
 		buffers = nullptr;
 	}
 }
 
 // Query depth at draw time: an XR swapchain can replace the depth override.
-RID HybridBuffers::get_framebuffer() const {
-	ERR_FAIL_NULL_V(buffers, RID());
-	const RID depth = buffers->get_texture_samples() == RD::TEXTURE_SAMPLES_1 ? buffers->get_depth_texture() : buffers->get_depth_msaa();
+RID HybridBuffers::get_sampled_depth(RenderSceneBuffersRD &p_buffers) {
+	const RD::TextureSamples samples = p_buffers.get_texture_samples();
+	const RID depth = samples == RD::TEXTURE_SAMPLES_1 ? p_buffers.get_depth_texture() : p_buffers.get_depth_msaa();
 	if (depth.is_null()) {
 		return RID();
 	}
 	const RD::TextureFormat format = RD::get_singleton()->texture_get_format(depth);
-	const Size2i size = buffers->get_internal_size();
-	if (!(format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) || !(format.usage_bits & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
-			format.samples != buffers->get_texture_samples() || format.array_layers != views.size() || format.width != uint32_t(size.x) || format.height != uint32_t(size.y)) {
-		// A swapchain depth override may be attachment-only. Do not bind it as an SRV.
+	const Size2i size = p_buffers.get_internal_size();
+	const uint32_t views = p_buffers.get_view_count();
+	// The shader variant reflects the view dimension, not just the layer count.
+	if (format.texture_type != (views > 1 ? RD::TEXTURE_TYPE_2D_ARRAY : RD::TEXTURE_TYPE_2D) ||
+			!(format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) || !(format.usage_bits & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+			format.samples != samples || format.array_layers != views || format.width != uint32_t(size.x) || format.height != uint32_t(size.y)) {
+		return RID();
+	}
+	return depth;
+}
+
+RID HybridBuffers::get_framebuffer() const {
+	ERR_FAIL_NULL_V(buffers, RID());
+	const RID depth = get_sampled_depth(*buffers);
+	if (depth.is_null()) {
 		return RID();
 	}
 	if (buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
 		return FramebufferCacheRD::get_singleton()->get_cache_multiview(views.size(), layered_mrt[ALBEDO_METALLIC], layered_mrt[NORMALS],
 				layered_mrt[SURFACE], layered_mrt[EMISSION], layered_mrt[METADATA_INDEX], layered_mrt[VELOCITY], depth, buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE));
 	}
-	return _get_framebuffer(views.size(), layered_mrt, depth);
-}
-
-RID HybridBuffers::get_view_framebuffer(uint32_t p_view) const {
-	ERR_FAIL_UNSIGNED_INDEX_V(p_view, views.size(), RID());
-	const RID *mrt = views[p_view].mrt;
-	const RID depth = buffers->get_texture_samples() == RD::TEXTURE_SAMPLES_1 ? buffers->get_depth_texture(p_view) : buffers->get_depth_msaa(p_view);
-	return _get_framebuffer(1, mrt, depth);
-}
-
-RID HybridBuffers::_get_framebuffer(uint32_t p_views, const RID *p_mrt, RID p_depth) {
-	ERR_FAIL_COND_V(p_depth.is_null(), RID());
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(p_views,
-			p_mrt[ALBEDO_METALLIC], p_mrt[NORMALS], p_mrt[SURFACE],
-			p_mrt[EMISSION], p_mrt[METADATA_INDEX], p_mrt[VELOCITY], p_depth);
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(views.size(), layered_mrt[ALBEDO_METALLIC], layered_mrt[NORMALS],
+			layered_mrt[SURFACE], layered_mrt[EMISSION], layered_mrt[METADATA_INDEX], layered_mrt[VELOCITY], depth);
 }
 
 void HybridBuffers::commit_history(uint32_t p_view) {

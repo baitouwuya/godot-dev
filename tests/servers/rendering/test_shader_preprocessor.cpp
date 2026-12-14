@@ -121,21 +121,24 @@ hybrid_path
 #endif
 )";
 	ShaderPreprocessor preprocessor;
-	String result;
-	os->set_current_rendering_method(OS::RENDERING_METHOD_HYBRID_DEFERRED, OS::RENDERING_SOURCE_COMMANDLINE);
-	REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
-	CHECK(result.contains("clustered_path"));
-	CHECK(result.contains("hybrid_path"));
-
-	os->set_current_rendering_method("forward_plus", OS::RENDERING_SOURCE_COMMANDLINE);
-	REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
-	CHECK(result.contains("clustered_path"));
-	CHECK_FALSE(result.contains("hybrid_path"));
-
-	os->set_current_rendering_method("mobile", OS::RENDERING_SOURCE_COMMANDLINE);
-	REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
-	CHECK_FALSE(result.contains("clustered_path"));
-	CHECK_FALSE(result.contains("hybrid_path"));
+	const auto check_renderer = [&](const String &p_method, bool p_clustered, bool p_hybrid) {
+		os->set_current_rendering_method(p_method, OS::RENDERING_SOURCE_COMMANDLINE);
+		String result;
+		REQUIRE_EQ(preprocessor.preprocess(code, "file.gdshader", result), OK);
+		CHECK_EQ(result.contains("clustered_path"), p_clustered);
+		CHECK_EQ(result.contains("hybrid_path"), p_hybrid);
+#ifdef TOOLS_ENABLED
+		String editor_result;
+		List<ShaderPreprocessor::Region> regions;
+		REQUIRE_EQ(preprocessor.preprocess_for_editor(code, "file.gdshader", editor_result, nullptr, nullptr, &regions), OK);
+		CHECK_EQ(editor_result, result);
+		CHECK_FALSE(regions.is_empty());
+#endif
+	};
+	check_renderer(OS::RENDERING_METHOD_HYBRID_DEFERRED, true, true);
+	check_renderer("forward_plus", true, false);
+	check_renderer("mobile", false, false);
+	check_renderer("gl_compatibility", false, false);
 }
 
 TEST_CASE("[ShaderPreprocessor] Simple defines") {
@@ -322,6 +325,54 @@ TEST_CASE("[ShaderPreprocessor] Concatenation sorting network") {
 			"  if(test0 > test1) { tmp = test1; test1 = test0; test0 = tmp; }\n"
 			"  if(test2 > test3) { tmp = test3; test3 = test2; test2 = tmp; }\n"
 			"  if(test1 > test2) { tmp = test2; test2 = test1; test1 = tmp; }\n"
+			"}\n");
+	String result;
+
+	ShaderPreprocessor preprocessor;
+	CHECK_EQ(preprocessor.preprocess(code, String("file.gdshader"), result), Error::OK);
+
+	CHECK_SHADER_EQ(result, expected);
+}
+
+TEST_CASE("[ShaderPreprocessor] Line continuations") {
+	String code(
+			"#define SAMPLE(N) vec4 tex##N = texture( \\\n"
+			"material##N \\\n"
+			", \\\n"
+			"UV \\\n"
+			"\\\n"
+			" )\n"
+			"\n"
+			"#define FUN_FUN(n)\\\n"
+			"void fun1() { return;\\\n"
+			"}\\\n"
+			"void fun2() { return; }\n"
+			"FUN_FUN(1.0)\n"
+			"\n"
+			"#define SCALE\\\n"
+			" 0.5\n"
+			"\n"
+			"#define HALF\\\n"
+			"  (0.5)\n"
+			"\n"
+			"#define DECL float\\\n"
+			" v = 0.5;\n"
+			"\n"
+			"void fragment() {\n"
+			"  DECL\n"
+			"  SAMPLE(0);\n"
+			"  ALBEDO = vec3(SCALE);\n"
+			"  ALBEDO = vec3(HALF);\n"
+			"}\n");
+	String expected(
+			"void fun1() { return;}"
+			"void fun2() { return; }\n"
+			"\n"
+			"void fragment() {\n"
+			"  float v = 0.5;\n"
+			"  vec4 tex0 = texture( material0 , UV  );\n"
+			"  ALBEDO = vec3(0.5);\n"
+			"  ALBEDO = vec3((0.5));\n"
 			"}\n");
 	String result;
 

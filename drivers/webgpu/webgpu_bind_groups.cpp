@@ -9,20 +9,22 @@ using namespace godot::webgpu;
 namespace godot::webgpu {
 namespace {
 
-bool check_stage_limits(const WGPULimits &p_limits, const ShaderPlan &p_plan) {
+bool check_stage_limits(const DeviceState &p_state, const ShaderPlan &p_plan) {
+	const WGPULimits &limits = p_state.limits;
+	const WGPUCompatibilityModeLimits &compatibility = p_state.compatibility_limits;
 	for (uint32_t stage = 0; stage < SHADER_STAGE_COUNT; ++stage) {
 		const auto &s = p_plan.limits[stage];
-		uint32_t buffers = p_limits.maxStorageBuffersPerShaderStage;
-		uint32_t images = p_limits.maxStorageTexturesPerShaderStage;
+		uint32_t buffers = limits.maxStorageBuffersPerShaderStage;
+		uint32_t images = limits.maxStorageTexturesPerShaderStage;
 		if (stage == static_cast<uint32_t>(Stage::VERTEX)) {
-			buffers = MIN(buffers, p_limits.maxStorageBuffersInVertexStage);
-			images = MIN(images, p_limits.maxStorageTexturesInVertexStage);
+			buffers = MIN(buffers, compatibility.maxStorageBuffersInVertexStage);
+			images = MIN(images, compatibility.maxStorageTexturesInVertexStage);
 		} else if (stage == static_cast<uint32_t>(Stage::FRAGMENT)) {
-			buffers = MIN(buffers, p_limits.maxStorageBuffersInFragmentStage);
-			images = MIN(images, p_limits.maxStorageTexturesInFragmentStage);
+			buffers = MIN(buffers, compatibility.maxStorageBuffersInFragmentStage);
+			images = MIN(images, compatibility.maxStorageTexturesInFragmentStage);
 		}
-		if (s.sampled_textures > p_limits.maxSampledTexturesPerShaderStage || s.samplers > p_limits.maxSamplersPerShaderStage ||
-				s.storage_buffers > buffers || s.storage_textures > images || s.uniform_buffers > p_limits.maxUniformBuffersPerShaderStage) {
+		if (s.sampled_textures > limits.maxSampledTexturesPerShaderStage || s.samplers > limits.maxSamplersPerShaderStage ||
+				s.storage_buffers > buffers || s.storage_textures > images || s.uniform_buffers > limits.maxUniformBuffersPerShaderStage) {
 			return false;
 		}
 	}
@@ -92,7 +94,7 @@ bool create_pipeline_layout(DeviceState &p_state, ShaderVariant &r_shader) {
 	const auto &limits = p_state.limits;
 	ERR_FAIL_COND_V_MSG(plan.uses_texture_barrier && !p_state.has_read_write_storage_textures, false,
 			"This shader requires WGSL textureBarrier support.");
-	ERR_FAIL_COND_V_MSG(!check_stage_limits(limits, plan), false, "Shader binding counts exceed enabled WebGPU device limits.");
+	ERR_FAIL_COND_V_MSG(!check_stage_limits(p_state, plan), false, "Shader binding counts exceed enabled WebGPU device limits.");
 	std::vector<std::vector<WGPUBindGroupLayoutEntry>> entries;
 	uint32_t dynamic_uniforms = 0, dynamic_storage = 0;
 	for (const auto &binding : plan.bindings) {

@@ -4,12 +4,9 @@
 
 #pragma once
 
-#include "core/io/compression.h"
 #include "core/string/ustring.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/vector.h"
-
-class Image;
 
 class WebAssetCompressor {
 public:
@@ -25,7 +22,7 @@ public:
 		IMAGE_WEBP_LOSSLESS,
 		IMAGE_WEBP_LOSSY,
 		IMAGE_BASIS_UASTC,
-		IMAGE_BASIS_ETC1S,
+		IMAGE_BASIS_UASTC_RDO, // Keep the serialized mode index (4).
 		IMAGE_AUTO_WEBP_BASIS,
 	};
 
@@ -104,12 +101,10 @@ private:
 	String ffmpeg_version;
 	bool ffmpeg_warning_emitted = false;
 
-	static bool _is_internal_metadata(const String &p_path);
 	static bool _is_binary_resource_path(const String &p_path);
 	static bool _is_rscc(const Vector<uint8_t> &p_data);
 	static bool _has_magic(const Vector<uint8_t> &p_data, const char *p_magic);
 	static void _append_u32(Vector<uint8_t> &r_data, uint32_t p_value);
-	static bool _read_u32(const Vector<uint8_t> &p_data, int p_offset, uint32_t &r_value);
 	static Error _unwrap_rscc(const Vector<uint8_t> &p_data, Vector<uint8_t> &r_raw);
 	static Error _wrap_rscc(const Vector<uint8_t> &p_raw, Vector<uint8_t> &r_data);
 
@@ -138,6 +133,7 @@ public:
 	String get_summary() const;
 	void reset_stats();
 
+	static bool supports_path(const String &p_path);
 	Error transform_export_file(const String &p_path, const String &p_type, const HashSet<String> &p_features, Vector<uint8_t> &r_data);
 	Error precompress_file_gzip(const String &p_src_path, uint64_t &r_original_size, uint64_t &r_gzip_size);
 };

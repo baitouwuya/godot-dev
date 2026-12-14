@@ -33,6 +33,8 @@
 #include "hybrid_buffers.h"
 #include "radiance_cache.h"
 
+#include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
+
 namespace RendererRD {
 
 // Keep device capability checks callable without constructing a GPU device.
@@ -50,28 +52,28 @@ String get_hybrid_device_unsupported_reason(const Device &p_rd) {
 		return vformat("requires %d simultaneous color attachments, found %d", HybridBuffers::MRT_COUNT, attachments);
 	}
 	if (p_rd.limit_get(RD::LIMIT_MAX_BOUND_UNIFORM_SETS) < 4 ||
-			p_rd.limit_get(RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE) < sizeof(HybridGPU::RadianceGIUniforms)) {
-		return "requires four clustered descriptor sets and a 400-byte RadianceGI uniform buffer";
+			p_rd.limit_get(RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE) < RenderSceneDataRD::get_uniform_buffer_size_bytes()) {
+		return vformat("requires four clustered descriptor sets and a %d-byte scene uniform buffer", RenderSceneDataRD::get_uniform_buffer_size_bytes());
 	}
-	// Base set + clustered pass set + G-buffer/lighting textures including cache occupancy.
-	constexpr uint32_t lighting_textures = 7 + 42 + 11;
-	// D3D12 exposes a shared SRV budget (already checked by clustered preflight),
-	// not separate per-set sampled texture, SSBO or push constant limits.
+	// Set 1: four atlases, lightmaps, voxel volumes, scene textures (including SSCS), cache volumes.
+	// Bindings 42-44: filtered diffuse, specular and receiver geometry for each eye.
+	constexpr uint32_t pass_textures = 4 + 16 + 8 + 13 + 2 + 3 * RendererSceneRender::MAX_RENDER_VIEWS;
+	constexpr uint32_t lighting_textures = 7 + pass_textures + 11; // Base + pass + lighting (including occupancy).
+	// The 11 read-only SSBOs share the D3D12 SRV budget. Capture and material feedback are UAVs.
 	if (api == "D3D12") {
 		if (p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) < lighting_textures + 11) {
 			return "requires SRVs for clustered textures and read-only storage buffers";
 		}
 	} else {
-		// Fixed scene layout: set 0 has eight SSBOs, set 1 two (one dynamic), set 2 one.
-		// Capture adds one fragment SSBO, for 11 static + one dynamic.
-		// Set 1 samples 4 atlases + 16 lightmaps + 8 voxel volumes + 12 scene textures + 2 cache volumes.
+		// Peak capture layout: eight base SSBOs, cluster data, feedback, capture and transforms,
+		// plus the dynamic instance buffer at 1:2. The dynamic buffer counts against the stage limit.
 		// Vulkan's maxDescriptorSet limits apply across the pipeline layout;
 		// Metal reports these limits per argument buffer.
 		const bool aggregate = api == "Vulkan";
-		if (p_rd.limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) < (aggregate ? 11u : 8u) ||
-				p_rd.limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) < 12 ||
+		if (p_rd.limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET) < (aggregate ? 12u : 8u) ||
+				p_rd.limit_get(RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE) < 13 ||
 				p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) < lighting_textures ||
-				p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) < (aggregate ? lighting_textures : 42u) ||
+				p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET) < (aggregate ? lighting_textures : pass_textures) ||
 				p_rd.limit_get(RD::LIMIT_MAX_UNIFORM_BUFFERS_PER_UNIFORM_SET) < (aggregate ? 7u : 4u) ||
 				p_rd.limit_get(RD::LIMIT_MAX_UNIFORM_BUFFERS_PER_SHADER_STAGE) < 7 ||
 				p_rd.limit_get(RD::LIMIT_MAX_SAMPLERS_PER_UNIFORM_SET) < (aggregate ? 16u : 14u) ||
@@ -91,6 +93,9 @@ String get_hybrid_device_unsupported_reason(const Device &p_rd) {
 			!p_rd.texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_UINT, HybridBuffers::HISTORY_USAGE)) {
 		return "requires sampleable storage volumes up to 256x64x256 (RGBA32UI, R32UI, RGBA16F) and 4x4x4 compute";
 	}
+	// Integration writes diffuse and local reflection (two storage images).
+	// Four simultaneous Hi-Z mip outputs remain the high-water mark; the
+	// two probe fields are stacked vertically, not in extra array layers.
 	const uint64_t images = MIN(p_rd.limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE), p_rd.limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET));
 	if (images < 4 || p_rd.limit_get(RD::LIMIT_MAX_TEXTURE_ARRAY_LAYERS) < 8) {
 		return "requires four storage images per stage and eight texture array layers";

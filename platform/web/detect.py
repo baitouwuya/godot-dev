@@ -62,14 +62,10 @@ def get_opts():
             False,
         ),
         BoolVariable("wasm_simd", "Use WebAssembly SIMD to improve CPU performance", True),
-        BoolVariable(
-            "web_memory_growth",
-            "Allow WASM memory to grow dynamically (disable with a larger initial_memory to avoid threaded growableHeap overhead)",
-            True,
-        ),
+        BoolVariable("web_memory_growth", "Allow WASM memory to grow beyond initial_memory", True),
         EnumVariable(
             "web_allocator",
-            "Emscripten memory allocator (auto uses mimalloc for threads=yes, dlmalloc for threads=no)",
+            "Emscripten memory allocator (auto uses mimalloc with threads, dlmalloc otherwise)",
             "auto",
             ["auto", "dlmalloc", "mimalloc"],
             ignorecase=2,
@@ -92,7 +88,6 @@ def get_flags():
         "arch": "wasm32",
         "target": "template_debug",
         "builtin_pcre2_with_jit": False,
-        "vulkan": False,
         "webgpu": True,
         # Embree is heavy and requires too much memory (GH-70621).
         "module_raycast_enabled": False,
@@ -127,8 +122,11 @@ def configure(env: "SConsEnvironment"):
     cc_semver = (cc_version["major"], cc_version["minor"], cc_version["patch"])
 
     # Minimum emscripten requirements.
-    if cc_semver < (4, 0, 0):
-        print_error("The minimum Emscripten version to build Godot is 4.0.0, detected: %s.%s.%s" % cc_semver)
+    if cc_semver < (6, 0, 1):
+        print_error("Godot requires Emscripten 6.0.1+. Detected: {}.{}.{}".format(*cc_semver))
+        sys.exit(255)
+    if env["dlink_enabled"] and env["threads"] and cc_semver < (6, 0, 12):
+        print_error("Godot with dlink+threads requires Emscripten 6.0.12+. Detected: {}.{}.{}".format(*cc_semver))
         sys.exit(255)
 
     env.Append(LIBEMITTER=[library_emitter])
@@ -137,7 +135,7 @@ def configure(env: "SConsEnvironment"):
     env["EXPORTED_RUNTIME_METHODS"] = []
 
     # Validate arch.
-    supported_arches = ["wasm32", "wasm64"]
+    supported_arches = ["wasm32"]
     validate_arch(env["arch"], get_name(), supported_arches)
 
     try:
@@ -172,24 +170,14 @@ def configure(env: "SConsEnvironment"):
         print_info("Forcing `initial_memory=64` as it is required for the web editor.")
         env["initial_memory"] = 64
 
-    env.Append(LINKFLAGS=["-sINITIAL_MEMORY=%sMB" % env["initial_memory"]])
+    env.Append(LINKFLAGS=[f"-sINITIAL_MEMORY={env['initial_memory']}MB"])
 
     ## Copy env variables.
     env["ENV"] = os.environ
 
-    # This makes `wasm-ld` treat all warnings as errors.
-    if env["werror"]:
-        env.Append(LINKFLAGS=["-Wl,--fatal-warnings"])
-
     # LTO
     if env["lto"] == "auto":  # Enable LTO for production.
         env["lto"] = "thin"
-
-    if env["lto"] == "thin" and cc_semver < (4, 0, 9):
-        print_warning(
-            '"lto=thin" support requires Emscripten 4.0.9 (detected %s.%s.%s), using "lto=full" instead.' % cc_semver
-        )
-        env["lto"] = "full"
 
     if env["lto"] != "none":
         if env["lto"] == "thin":
@@ -216,13 +204,6 @@ def configure(env: "SConsEnvironment"):
         env.Append(LINKFLAGS=["-sSAFE_HEAP=1"])
 
     # Closure compiler
-    if env["use_closure_compiler"] and cc_semver < (4, 0, 11):
-        print_warning(
-            '"use_closure_compiler=yes" support requires Emscripten 4.0.11 (detected %s.%s.%s), using "use_closure_compiler=no" instead.'
-            % cc_semver
-        )
-        env["use_closure_compiler"] = False
-
     if env["use_closure_compiler"]:
         # For emscripten support code.
         env.Append(LINKFLAGS=["--closure", "1"])
@@ -253,68 +234,6 @@ def configure(env: "SConsEnvironment"):
     # Use POSIX-style paths, required with TempFileMunge.
     env["ARCOM_POSIX"] = env["ARCOM"].replace("$TARGET", "$TARGET.posix").replace("$SOURCES", "$SOURCES.posix")
     env["ARCOM"] = "${TEMPFILE('$ARCOM_POSIX','$ARCOMSTR')}"
-    if os.name == "nt":
-        import subprocess
-        import time
-
-        # Direct CreateProcessW accepts 32,767 characters without cmd.exe or @rsp backslash escaping.
-        env["MAXLINELENGTH"] = 30000
-
-        em_dir = emcc_path.parent
-        em_py = os.environ.get("EMSDK_PYTHON") or sys.executable
-        em_tools = {name: str(em_dir / f"{name}.py") for name in ("emcc", "em++", "emar", "emranlib")}
-        old_spawn = env["SPAWN"]
-        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-        def web_windows_spawn(sh, escape, cmd, args, spawn_env):
-            if cmd == "del" and len(args) > 1:
-                try:
-                    os.remove(args[1].strip('"'))
-                except FileNotFoundError:
-                    pass
-                return 0
-            tool_key = Path(cmd.strip('"')).stem.lower()
-            if tool_key not in em_tools:
-                return old_spawn(sh, escape, cmd, args, spawn_env)
-            cmdline = f'"{em_py}" -E "{em_tools[tool_key]}" ' + " ".join(args[1:])
-            proc_env = {str(k): str(v) for k, v in spawn_env.items()}
-            for attempt in range(3):
-                proc = subprocess.Popen(
-                    cmdline,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    shell=False,
-                    env=proc_env,
-                    creationflags=no_window,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                )
-                out, err = proc.communicate()
-                rc = proc.returncode
-                # Retry only transient Win32 STATUS_BREAKPOINT (0x80000003) process-init faults.
-                if (rc & 0xFFFFFFFF) == 0x80000003 and attempt < 2:
-                    time.sleep(0.05 * (attempt + 1))
-                    continue
-                if out:
-                    sys.stdout.write(out)
-                if err:
-                    sys.stderr.write(err)
-                return rc
-            return 1
-
-        env["SPAWN"] = web_windows_spawn
-
-    if env["webgpu"]:
-        if cc_semver < (4, 0, 11):
-            print_error("The WebGPU backend requires Emscripten 4.0.11 or later.")
-            sys.exit(255)
-        env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED", "RD_ENABLED"])
-        env.AppendUnique(CCFLAGS=["--use-port=emdawnwebgpu"], LINKFLAGS=["--use-port=emdawnwebgpu"])
-        if env["proxy_to_pthread"]:
-            print_warning("WebGPU requires the main thread to own the device; disabling proxy_to_pthread.")
-            env["proxy_to_pthread"] = False
 
     # All intermediate files are just object files.
     env["OBJPREFIX"] = ""
@@ -340,24 +259,26 @@ def configure(env: "SConsEnvironment"):
         # See https://emscripten.org/docs/tools_reference/settings_reference.html#gl-enable-get-proc-address
         env.Append(LINKFLAGS=["-sGL_ENABLE_GET_PROC_ADDRESS=0"])
 
+    if env["webgpu"]:
+        env.AppendUnique(CPPDEFINES=["WEBGPU_ENABLED"])
+        env.AppendUnique(CCFLAGS=["--use-port=emdawnwebgpu"], LINKFLAGS=["--use-port=emdawnwebgpu"])
+        if env["proxy_to_pthread"]:
+            print_warning("WebGPU requires the main thread to own the device; disabling proxy_to_pthread.")
+            env["proxy_to_pthread"] = False
+
     if env["javascript_eval"]:
         env.Append(CPPDEFINES=["JAVASCRIPT_EVAL_ENABLED"])
 
-    env.Append(LINKFLAGS=["-s%s=%sKB" % ("STACK_SIZE", env["stack_size"])])
+    env.Append(LINKFLAGS=[f"-sSTACK_SIZE={env['stack_size']}KB"])
 
     if env["threads"]:
         # Thread support (via SharedArrayBuffer).
         env.Append(CPPDEFINES=["PTHREAD_NO_RENAME"])
-        env.Append(CCFLAGS=["-sUSE_PTHREADS=1"])
-        env.Append(LINKFLAGS=["-sUSE_PTHREADS=1"])
-        env.Append(LINKFLAGS=["-sDEFAULT_PTHREAD_STACK_SIZE=%sKB" % env["default_pthread_stack_size"]])
+        env.Append(CCFLAGS=["-pthread"])
+        env.Append(LINKFLAGS=["-pthread"])
+        env.Append(LINKFLAGS=[f"-sDEFAULT_PTHREAD_STACK_SIZE={env['default_pthread_stack_size']}KB"])
         env.Append(LINKFLAGS=["-sPTHREAD_POOL_SIZE=\"Module['emscriptenPoolSize']||8\""])
-        if env["web_memory_growth"]:
-            env.Append(LINKFLAGS=["-sWASM_MEM_MAX=2048MB"])
-        if not env["dlink_enabled"]:
-            # Workaround https://github.com/emscripten-core/emscripten/issues/21844#issuecomment-2116936414.
-            # Not needed (and potentially dangerous) when dlink_enabled=yes, since we set EXPORT_ALL=1 in that case.
-            env["EXPORTED_FUNCTIONS"] += ["__emscripten_thread_crashed"]
+        env.Append(LINKFLAGS=["-sMAXIMUM_MEMORY=2048MB"])
 
     elif env["proxy_to_pthread"]:
         print_warning('"threads=no" support requires "proxy_to_pthread=no", disabling proxy to pthread.')
@@ -379,10 +300,6 @@ def configure(env: "SConsEnvironment"):
         env.Append(LINKFLAGS=["-fvisibility=hidden"])
         env.extra_suffix = ".dlink" + env.extra_suffix
 
-    env.Append(LINKFLAGS=["-sWASM_BIGINT"])
-    env.Append(CCFLAGS=[f"-sMEMORY64={0 if env['arch'] == 'wasm32' else 1}"])
-    env.Append(LINKFLAGS=[f"-sMEMORY64={0 if env['arch'] == 'wasm32' else 1}"])
-
     # Run the main application in a web worker
     if env["proxy_to_pthread"]:
         env.Append(LINKFLAGS=["-sPROXY_TO_PTHREAD=1"])
@@ -395,29 +312,22 @@ def configure(env: "SConsEnvironment"):
     # Reduce code size by generating less support code (e.g. skip NodeJS support).
     env.Append(LINKFLAGS=["-sENVIRONMENT=web,worker"])
 
-    # Wrap the JavaScript support code around a closure named Godot.
-    env.Append(LINKFLAGS=["-sMODULARIZE=1", "-sEXPORT_NAME='Godot'"])
-
     # Force long jump mode to 'wasm'
     env.Append(CCFLAGS=["-sSUPPORT_LONGJMP='wasm'"])
     env.Append(LINKFLAGS=["-sSUPPORT_LONGJMP='wasm'"])
 
-    # Allow increasing memory buffer size during runtime unless explicitly disabled
-    # for fixed-heap threaded builds (which avoids Emscripten's growableHeap wrapper).
-    if env["web_memory_growth"]:
-        env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=1"])
-    else:
-        if env["initial_memory"] < 128:
-            print_warning(
-                "Building with web_memory_growth=no and initial_memory=%sMB; ensure initial_memory covers peak WASM heap + thread stacks."
-                % env["initial_memory"]
-            )
-        env.Append(LINKFLAGS=["-sALLOW_MEMORY_GROWTH=0"])
+    # A fixed heap avoids the threaded growable-heap wrapper but must fit the application's peak usage.
+    env.Append(LINKFLAGS=[f"-sALLOW_MEMORY_GROWTH={int(env['web_memory_growth'])}"])
+    if not env["web_memory_growth"] and env["initial_memory"] < 128:
+        print_warning(
+            f"Building with web_memory_growth=no and initial_memory={env['initial_memory']}MB; "
+            "ensure initial_memory covers peak WASM heap and thread stacks."
+        )
 
     allocator = env["web_allocator"]
     if allocator == "auto":
         allocator = "mimalloc" if env["threads"] else "dlmalloc"
-    env.Append(LINKFLAGS=["-sMALLOC=%s" % allocator])
+    env.Append(LINKFLAGS=[f"-sMALLOC={allocator}"])
 
     # Do not call main immediately when the support code is ready.
     env.Append(LINKFLAGS=["-sINVOKE_RUN=0"])

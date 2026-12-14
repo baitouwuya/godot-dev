@@ -402,14 +402,12 @@ Error search(DocTools *p_docs, const SearchOptions &p_options, const HashMap<Str
 		}
 	} else {
 		FuzzySearch fuzzy_search;
-		fuzzy_search.set_query(query);
-		fuzzy_search.max_results = limit;
-		fuzzy_search.allow_subsequences = true;
-		fuzzy_search.max_misses = 2;
-		Vector<FuzzySearchResult> matches;
-		fuzzy_search.search_all(candidates, matches);
-		for (const FuzzySearchResult &match : matches) {
-			names.push_back(match.target);
+		fuzzy_search.set_case_sensitive(!query.is_lowercase());
+		fuzzy_search.set_max_results(limit);
+		fuzzy_search.set_use_exact_tokens(false);
+		fuzzy_search.set_max_misses(2);
+		for (const Ref<FuzzySearchMatch> &match : fuzzy_search.search_all(query, candidates)) {
+			names.push_back(match->get_target());
 		}
 	}
 

@@ -1,12 +1,15 @@
-# Slim WebGPU-only 3D release build profile for fast Web loading.
-# Usage (pass optimize=speed on CLI to override detect.py's default -Os for maximum FPS):
-#   scons platform=web target=template_release threads=yes webgpu=yes webgpu_precompile_shaders=yes profile=platform/web/slim_webgpu.py optimize=speed -j8
+# Slim Godot 4.8 WebGPU-only 3D release build profile.
+# Pass optimize=speed on the CLI to override the Web platform's size default (-Os).
+#   scons platform=web target=template_release threads=yes webgpu_precompile_shaders=yes profile=platform/web/slim_webgpu.py optimize=speed -j8
 #
 # Drops WebGL2/GLES3, ICU/HarfBuzz (uses lightweight FreeType text_server_fb),
 # duplicate physics engines (keeps GodotPhysics3D), and heavy unused runtime modules
 # while retaining full WebGPU Forward+/Mobile 3D rendering, GDScript, audio, WebP, and Basis Universal.
 
 webgpu = "yes"
+rendering_device = "yes"  # Derived from webgpu on Web.
+forward_plus_renderer = "yes"
+forward_mobile_renderer = "yes"
 opengl3 = "no"
 lto = "thin"
 # Use -O3 with ThinLTO so hot WebGPU rendering/culling loops stay aggressively

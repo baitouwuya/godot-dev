@@ -31,37 +31,44 @@
 #include "compressed_texture.h"
 
 #include "core/io/file_access.h"
-#include "core/io/file_access_memory.h"
 #include "core/io/resource_loader.h"
 #include "core/object/class_db.h"
-#include "core/os/mutex.h"
 #include "scene/resources/bit_map.h"
 #include "servers/rendering/rendering_server.h"
 
 #ifdef WEB_ENABLED
+#include "core/io/file_access_memory.h"
 #include "platform/web/web_pack_stream.h"
-#endif
 
-#ifdef WEB_ENABLED
 namespace {
 
-struct StreamedUpgradeImage {
-	String path;
-	Ref<Image> image;
-};
+Ref<Image> load_ctex_tail(const Ref<FileAccess> &p_file, uint64_t p_tail_start) {
+	ERR_FAIL_COND_V(p_file->get_32() != CompressedTexture2D::DATA_FORMAT_IMAGE, Ref<Image>());
+	const int width = p_file->get_16();
+	const int height = p_file->get_16();
+	const uint32_t mipmaps = p_file->get_32();
+	const Image::Format format = Image::Format(p_file->get_32());
+	ERR_FAIL_COND_V(!width || !height || uint64_t(width) * height > Image::MAX_PIXELS || format < 0 || format >= Image::FORMAT_MAX, Ref<Image>());
+	ERR_FAIL_COND_V(!mipmaps || mipmaps != uint32_t(Image::get_image_required_mipmaps(width, height, format)), Ref<Image>());
 
-Mutex streamed_upgrade_mutex;
-HashMap<uint64_t, StreamedUpgradeImage> streamed_upgrade_images;
+	const uint64_t data_start = p_file->get_position();
+	const uint64_t file_size = p_file->get_length();
+	const int64_t size = Image::get_image_data_size(width, height, format, true);
+	ERR_FAIL_COND_V(data_start > file_size || uint64_t(size) != file_size - data_start, Ref<Image>());
 
-Ref<Image> take_streamed_upgrade_image(ObjectID p_id, const String &p_path) {
-	MutexLock lock(streamed_upgrade_mutex);
-	HashMap<uint64_t, StreamedUpgradeImage>::Iterator E = streamed_upgrade_images.find(uint64_t(p_id));
-	if (!E || E->value.path != p_path) {
-		return Ref<Image>();
+	for (uint32_t mip = 0; mip <= mipmaps; mip++) {
+		int tail_width, tail_height;
+		const int64_t offset = Image::get_image_mipmap_offset_and_dimensions(width, height, format, mip, tail_width, tail_height);
+		if (data_start + uint64_t(offset) < p_tail_start) {
+			continue;
+		}
+		p_file->seek(data_start + uint64_t(offset));
+		Vector<uint8_t> data;
+		ERR_FAIL_COND_V(data.resize(size - offset) != OK, Ref<Image>());
+		ERR_FAIL_COND_V(p_file->get_buffer(data.ptrw(), data.size()) != uint64_t(data.size()), Ref<Image>());
+		return Image::create_from_data(tail_width, tail_height, mip != mipmaps, format, data);
 	}
-	Ref<Image> image = E->value.image;
-	streamed_upgrade_images.erase(uint64_t(p_id));
-	return image;
+	return Ref<Image>();
 }
 
 Ref<Image> decode_streamed_ctex(const Vector<uint8_t> &p_data, const String &) {
@@ -80,30 +87,13 @@ Ref<Image> decode_streamed_ctex(const Vector<uint8_t> &p_data, const String &) {
 	file->get_32();
 	file->get_32();
 	file->get_32();
-	return CompressedTexture2D::load_image_from_file(file, 0);
-}
-
-void apply_streamed_ctex(const String &p_source, Resource &r_resource, const Ref<Image> &p_image) {
-	CompressedTexture2D &texture = static_cast<CompressedTexture2D &>(r_resource);
-	if (texture.get_load_path() != p_source) {
-		return;
-	}
-	{
-		MutexLock lock(streamed_upgrade_mutex);
-		streamed_upgrade_images[uint64_t(texture.get_instance_id())] = { p_source, p_image };
-	}
-	const Error error = texture.load(p_source);
-	ERR_FAIL_COND_MSG(error != OK, vformat("Failed to upgrade streamed texture '%s'.", p_source));
+	return CompressedTexture2D::load_image_from_file(file);
 }
 
 } // namespace
 #endif
 
-Error CompressedTexture2D::_load_data(const Ref<FileAccess> &f, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit, int p_size_limit) {
-	alpha_cache.unref();
-
-	ERR_FAIL_COND_V(image.is_null(), ERR_INVALID_PARAMETER);
-
+Error CompressedTexture2D::_load_data(const Ref<FileAccess> &f, int &r_width, int &r_height, Ref<Image> &image, bool &r_request_3d, bool &r_request_normal, bool &r_request_roughness, int &mipmap_limit) {
 	uint8_t header[4];
 	ERR_FAIL_COND_V(f->get_buffer(header, sizeof(header)) != sizeof(header), ERR_FILE_CORRUPT);
 	if (header[0] != 'G' || header[1] != 'S' || header[2] != 'T' || header[3] != '2') {
@@ -117,7 +107,13 @@ Error CompressedTexture2D::_load_data(const Ref<FileAccess> &f, int &r_width, in
 	}
 	r_width = f->get_32();
 	r_height = f->get_32();
+
+#ifdef TOOLS_ENABLED
+	// df is only used in editor builds at the moment.
 	uint32_t df = f->get_32(); //data format
+#else
+	f->get_32();
+#endif
 
 	//skip reserved
 	mipmap_limit = int(f->get_32());
@@ -139,11 +135,16 @@ Error CompressedTexture2D::_load_data(const Ref<FileAccess> &f, int &r_width, in
 	r_request_normal = false;
 
 #endif
-	if (!(df & FORMAT_BIT_STREAM)) {
-		p_size_limit = 0;
-	}
 
-	image = load_image_from_file(f, p_size_limit);
+#ifdef WEB_ENABLED
+	const uint64_t tail_start = WebPackStream::query_partial(f).tail_start;
+	if (tail_start != 0) {
+		image = load_ctex_tail(f, tail_start);
+	} else
+#endif
+	{
+		image = load_image_from_file(f);
+	}
 
 	if (image.is_null() || image->is_empty()) {
 		return ERR_CANT_OPEN;
@@ -189,67 +190,44 @@ Image::Format CompressedTexture2D::get_format() const {
 	return format;
 }
 
-Error CompressedTexture2D::load(const String &p_path) {
+int CompressedTexture2D::get_mipmap_count() const {
+	return mipmaps ? Image::get_image_required_mipmaps(w, h, format) : 0;
+}
+
+bool CompressedTexture2D::has_mipmaps() const {
+	return mipmaps;
+}
+
+void CompressedTexture2D::_set_loaded_image(const Ref<Image> &p_image, int p_width, int p_height) {
 	alpha_cache.unref();
-#ifdef WEB_ENABLED
-	const Ref<Image> streamed_image = take_streamed_upgrade_image(get_instance_id(), p_path);
-	WebPackStream::PartialFile partial;
-#endif
-	Ref<FileAccess> f;
-#ifdef WEB_ENABLED
-	if (streamed_image.is_null()) {
-#endif
-		f = FileAccess::open(p_path, FileAccess::READ);
-		ERR_FAIL_COND_V_MSG(f.is_null(), ERR_CANT_OPEN, vformat("Unable to open file: %s.", p_path));
-#ifdef WEB_ENABLED
-		partial = WebPackStream::query_partial(f);
-#endif
-	#ifdef WEB_ENABLED
+	if (texture.is_valid()) {
+		RID new_texture = RS::get_singleton()->texture_2d_create(p_image);
+		RS::get_singleton()->texture_replace(texture, new_texture);
+	} else {
+		texture = RS::get_singleton()->texture_2d_create(p_image);
 	}
-	#endif
+	if (p_width || p_height) {
+		RS::get_singleton()->texture_set_size_override(texture, p_width, p_height);
+	}
+	w = p_width;
+	h = p_height;
+	format = p_image->get_format();
+	mipmaps = p_image->has_mipmaps();
+}
+
+Error CompressedTexture2D::load(const String &p_path) {
+	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+	ERR_FAIL_COND_V_MSG(file.is_null(), ERR_CANT_OPEN, vformat("Unable to open file: %s.", p_path));
 	int lw, lh;
 	Ref<Image> image;
-
 	bool request_3d;
 	bool request_normal;
 	bool request_roughness;
 	int mipmap_limit;
+	RETURN_IF_ERROR(_load_data(file, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit));
 
-	Error err = OK;
-#ifdef WEB_ENABLED
-	if (streamed_image.is_valid()) {
-		image = streamed_image;
-		lw = w;
-		lh = h;
-		request_3d = false;
-		request_normal = false;
-		request_roughness = false;
-		mipmap_limit = 0;
-	} else {
-#endif
-		image.instantiate();
-		err = _load_data(f, lw, lh, image, request_3d, request_normal, request_roughness, mipmap_limit);
-#ifdef WEB_ENABLED
-	}
-#endif
-	if (err) {
-		return err;
-	}
-
-	if (texture.is_valid()) {
-		RID new_texture = RS::get_singleton()->texture_2d_create(image);
-		RS::get_singleton()->texture_replace(texture, new_texture);
-	} else {
-		texture = RS::get_singleton()->texture_2d_create(image);
-	}
-	if (lw || lh) {
-		RS::get_singleton()->texture_set_size_override(texture, lw, lh);
-	}
-
-	w = lw;
-	h = lh;
+	_set_loaded_image(image, lw, lh);
 	path_to_file = p_path;
-	format = image->get_format();
 
 	if (get_path().is_empty()) {
 		//temporarily set path if no path set for resource, helps find errors
@@ -286,8 +264,18 @@ Error CompressedTexture2D::load(const String &p_path) {
 	notify_property_list_changed();
 	emit_changed();
 #ifdef WEB_ENABLED
-	if (streamed_image.is_null() && partial && path_to_file == p_path) {
-		WebPackStream::register_texture_upgrade(partial, p_path, *this, { &decode_streamed_ctex, &apply_streamed_ctex });
+	const WebPackStream::PartialFile partial = WebPackStream::query_partial(file);
+	if (partial && path_to_file == p_path) {
+		// Apply the decoded image on the owner thread without reopening the partial file.
+		const auto apply_upgrade = [](const String &p_source, Resource &r_resource, const Ref<Image> &p_image) {
+			CompressedTexture2D &target = static_cast<CompressedTexture2D &>(r_resource);
+			if (target.path_to_file == p_source) {
+				target._set_loaded_image(p_image, target.w, target.h);
+				target.notify_property_list_changed();
+				target.emit_changed();
+			}
+		};
+		WebPackStream::register_texture_upgrade(partial, p_path, *this, { &decode_streamed_ctex, apply_upgrade });
 	}
 #endif
 	return OK;
@@ -394,7 +382,7 @@ void CompressedTexture2D::reload_from_file() {
 	load(path);
 }
 
-Ref<Image> CompressedTexture2D::load_image_from_file(Ref<FileAccess> f, int p_size_limit) {
+Ref<Image> CompressedTexture2D::load_image_from_file(Ref<FileAccess> f) {
 	uint32_t data_format = f->get_32();
 	uint32_t w = f->get_16();
 	uint32_t h = f->get_16();
@@ -403,24 +391,12 @@ Ref<Image> CompressedTexture2D::load_image_from_file(Ref<FileAccess> f, int p_si
 
 	if (data_format == DATA_FORMAT_PNG || data_format == DATA_FORMAT_WEBP) {
 		//look for a PNG or WebP file inside
-
-		int sw = w;
-		int sh = h;
-
 		//mipmaps need to be read independently, they will be later combined
 		Vector<Ref<Image>> mipmap_images;
 		uint64_t total_size = 0;
 
 		for (uint32_t i = 0; i < mipmaps + 1; i++) {
 			uint32_t size = f->get_32();
-
-			if (p_size_limit > 0 && i < (mipmaps - 1) && (sw > p_size_limit || sh > p_size_limit)) {
-				//can't load this due to size limit
-				sw = MAX(sw >> 1, 1);
-				sh = MAX(sh >> 1, 1);
-				f->seek(f->get_position() + size);
-				continue;
-			}
 
 			Vector<uint8_t> pv;
 			pv.resize(size);
@@ -455,9 +431,6 @@ Ref<Image> CompressedTexture2D::load_image_from_file(Ref<FileAccess> f, int p_si
 			total_size += img->get_data().size();
 
 			mipmap_images.push_back(img);
-
-			sw = MAX(sw >> 1, 1);
-			sh = MAX(sh >> 1, 1);
 		}
 
 		//print_line("mipmap read total: " + itos(mipmap_images.size()));
@@ -493,16 +466,7 @@ Ref<Image> CompressedTexture2D::load_image_from_file(Ref<FileAccess> f, int p_si
 		}
 
 	} else if (data_format == DATA_FORMAT_BASIS_UNIVERSAL) {
-		int sw = w;
-		int sh = h;
 		uint32_t size = f->get_32();
-		if (p_size_limit > 0 && (sw > p_size_limit || sh > p_size_limit)) {
-			//can't load this due to size limit
-			sw = MAX(sw >> 1, 1);
-			sh = MAX(sh >> 1, 1);
-			f->seek(f->get_position() + size);
-			return Ref<Image>();
-		}
 		Vector<uint8_t> pv;
 		pv.resize(size);
 		{
@@ -515,37 +479,14 @@ Ref<Image> CompressedTexture2D::load_image_from_file(Ref<FileAccess> f, int p_si
 			ERR_FAIL_COND_V(img.is_null() || img->is_empty(), Ref<Image>());
 		}
 		format = img->get_format();
-		sw = MAX(sw >> 1, 1);
-		sh = MAX(sh >> 1, 1);
 		return img;
 	} else if (data_format == DATA_FORMAT_IMAGE) {
-		ERR_FAIL_COND_V(!w || !h || uint64_t(w) * h > Image::MAX_PIXELS || format < 0 || format >= Image::FORMAT_MAX, Ref<Image>());
-		ERR_FAIL_COND_V(mipmaps && mipmaps != uint32_t(Image::get_image_required_mipmaps(w, h, format)), Ref<Image>());
-		const int64_t size = Image::get_image_data_size(w, h, format, mipmaps != 0);
-		const uint64_t data_start = f->get_position();
-		uint64_t tail_start = 0;
-#ifdef WEB_ENABLED
-		tail_start = WebPackStream::query_partial(f).tail_start;
-#endif
-		ERR_FAIL_COND_V(data_start > f->get_length() || uint64_t(size) > f->get_length() - data_start, Ref<Image>());
+		int64_t size = Image::get_image_data_size(w, h, format, mipmaps > 0);
+		Vector<uint8_t> data;
+		data.resize(size);
+		f->get_buffer(data.ptrw(), size);
 
-		for (uint32_t i = 0; i < mipmaps + 1; i++) {
-			int tw, th;
-			const int64_t ofs = Image::get_image_mipmap_offset_and_dimensions(w, h, format, i, tw, th);
-
-			if (data_start + uint64_t(ofs) < tail_start || (p_size_limit > 0 && i < mipmaps && (tw > p_size_limit || th > p_size_limit))) {
-				continue;
-			}
-
-			f->seek(data_start + uint64_t(ofs));
-			Vector<uint8_t> data;
-			ERR_FAIL_COND_V(data.resize(size - ofs) != OK, Ref<Image>());
-			ERR_FAIL_COND_V(f->get_buffer(data.ptrw(), data.size()) != uint64_t(data.size()), Ref<Image>());
-
-			Ref<Image> image = Image::create_from_data(tw, th, mipmaps - i ? true : false, format, data);
-
-			return image;
-		}
+		return Image::create_from_data(w, h, mipmaps > 0, format, data);
 	}
 
 	return Ref<Image>();
@@ -606,7 +547,7 @@ Error CompressedTexture3D::_load_data(const String &p_path, Vector<Ref<Image>> &
 	r_data.clear();
 
 	for (int i = 0; i < (r_depth + mipmap_count); i++) {
-		Ref<Image> image = CompressedTexture2D::load_image_from_file(f, 0);
+		Ref<Image> image = CompressedTexture2D::load_image_from_file(f);
 		ERR_FAIL_COND_V(image.is_null() || image->is_empty(), ERR_CANT_OPEN);
 		if (i == 0) {
 			r_format = image->get_format();
@@ -626,10 +567,7 @@ Error CompressedTexture3D::load(const String &p_path) {
 	Image::Format tfmt;
 	bool tmm;
 
-	Error err = _load_data(p_path, data, tfmt, tw, th, td, tmm);
-	if (err) {
-		return err;
-	}
+	RETURN_IF_ERROR(_load_data(p_path, data, tfmt, tw, th, td, tmm));
 
 	if (texture.is_valid()) {
 		RID new_texture = RS::get_singleton()->texture_3d_create(tfmt, tw, th, td, tmm, data);
@@ -732,7 +670,7 @@ Image::Format CompressedTextureLayered::get_format() const {
 	return format;
 }
 
-Error CompressedTextureLayered::_load_data(const String &p_path, Vector<Ref<Image>> &images, int &mipmap_limit, int p_size_limit) {
+Error CompressedTextureLayered::_load_data(const String &p_path, Vector<Ref<Image>> &images, int &mipmap_limit) {
 	ERR_FAIL_COND_V(images.size() != 0, ERR_INVALID_PARAMETER);
 
 	Ref<FileAccess> f = FileAccess::open(p_path, FileAccess::READ);
@@ -754,21 +692,17 @@ Error CompressedTextureLayered::_load_data(const String &p_path, Vector<Ref<Imag
 	uint32_t type = f->get_32(); //layer count
 	ERR_FAIL_COND_V((int)type != layered_type, ERR_INVALID_DATA);
 
-	uint32_t df = f->get_32(); //data format
+	/* uint32_t df = */ f->get_32(); //data format (currently unused)
 	mipmap_limit = int(f->get_32());
 	//reserved
 	f->get_32();
 	f->get_32();
 	f->get_32();
 
-	if (!(df & FORMAT_BIT_STREAM)) {
-		p_size_limit = 0;
-	}
-
 	images.resize(layer_count);
 
 	for (uint32_t i = 0; i < layer_count; i++) {
-		Ref<Image> image = CompressedTexture2D::load_image_from_file(f, p_size_limit);
+		Ref<Image> image = CompressedTexture2D::load_image_from_file(f);
 		ERR_FAIL_COND_V(image.is_null() || image->is_empty(), ERR_CANT_OPEN);
 		images.write[i] = image;
 	}
@@ -781,10 +715,7 @@ Error CompressedTextureLayered::load(const String &p_path) {
 
 	int mipmap_limit;
 
-	Error err = _load_data(p_path, images, mipmap_limit);
-	if (err) {
-		return err;
-	}
+	RETURN_IF_ERROR(_load_data(p_path, images, mipmap_limit));
 
 	if (texture.is_valid()) {
 		RID new_texture = RS::get_singleton()->texture_2d_layered_create(images, RSE::TextureLayeredType(layered_type));

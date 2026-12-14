@@ -30,15 +30,10 @@
 
 #include "mcp_log_analyzer.h"
 
+#include "core/string/regex.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/hashfuncs.h"
 #include "core/templates/vector.h"
-
-#include "modules/modules_enabled.gen.h"
-
-#ifdef MODULE_REGEX_ENABLED
-#include "modules/regex/regex.h"
-#endif
 
 namespace {
 
@@ -269,7 +264,6 @@ static bool _pathish(char32_t p_character) {
 	return (p_character >= 'a' && p_character <= 'z') || (p_character >= 'A' && p_character <= 'Z') || (p_character >= '0' && p_character <= '9') || p_character == '_' || p_character == '.' || p_character == '/' || p_character == '\\' || p_character == ':';
 }
 
-#ifdef MODULE_REGEX_ENABLED
 static Ref<RegEx> _regex(const char *p_pattern) {
 	Ref<RegEx> result = RegEx::create_from_string(p_pattern, false);
 	if (result.is_valid()) {
@@ -311,12 +305,10 @@ static void _collect(const Ref<RegEx> &p_regex, const String &p_text, const Stri
 		r_replacements.push_back(replacement);
 	}
 }
-#endif
 
 static NormalizedText _normalize(const String &p_text) {
 	NormalizedText result;
 	result.text = p_text;
-#ifdef MODULE_REGEX_ENABLED
 	if (p_text.is_empty()) {
 		return result;
 	}
@@ -354,7 +346,6 @@ static NormalizedText _normalize(const String &p_text) {
 		}
 	}
 	result.text += p_text.substr(cursor);
-#endif
 	return result;
 }
 
@@ -374,7 +365,6 @@ static bool _severity(const String &p_line, String &r_key, String &r_label, Stri
 }
 
 static bool _parse_callsite(const String &p_line, Callsite &r_callsite) {
-#ifdef MODULE_REGEX_ENABLED
 	static Ref<RegEx> regex = _regex("^\\s+at:\\s+(.+) \\((.+):(\\d+)\\)\\s*$");
 	Ref<RegExMatch> match = regex->search(p_line);
 	if (match.is_valid()) {
@@ -384,12 +374,10 @@ static bool _parse_callsite(const String &p_line, Callsite &r_callsite) {
 		r_callsite.line = match->get_string(3).to_int();
 		return true;
 	}
-#endif
 	return false;
 }
 
 static bool _parse_frame(const String &p_line, StackFrame &r_frame) {
-#ifdef MODULE_REGEX_ENABLED
 	static Ref<RegEx> regex = _regex("^\\s*\\[(\\d+)\\]\\s+(.+) \\((.+):(\\d+)\\)\\s*$");
 	Ref<RegExMatch> match = regex->search(p_line);
 	if (match.is_valid()) {
@@ -399,7 +387,6 @@ static bool _parse_frame(const String &p_line, StackFrame &r_frame) {
 		r_frame.line = match->get_string(4).to_int();
 		return true;
 	}
-#endif
 	return false;
 }
 

@@ -106,7 +106,9 @@ std::shared_ptr<const godot::webgpu::ImmutableShaderData> RenderingShaderContain
 }
 
 uint32_t RenderingShaderContainerWebGPU::_format() const {
-	return 0x55504757u; // WGPU fourcc.
+	// The 4.8 ReflectionData/ReflectionBindingData wire layout changed without a base version bump.
+	// Reject old WebGPU containers before the base deserializer reads their reflection.
+	return 0x32504757u; // WGP2 fourcc.
 }
 
 uint32_t RenderingShaderContainerWebGPU::_format_version() const {
@@ -114,6 +116,9 @@ uint32_t RenderingShaderContainerWebGPU::_format_version() const {
 }
 
 bool RenderingShaderContainerWebGPU::_set_code_from_spirv(const ReflectShader &p_shader) {
+	ERR_FAIL_COND_V_MSG(p_shader.has_physical_storage_buffer_addresses, false, "WebGPU does not support physical storage buffer addresses.");
+	// Keep base-container reflection in logical RD formats. WGSL storage format
+	// promotion only affects the prepared shader plan and WebGPU texture backing.
 	for (const auto &stage : p_shader.shader_stages) {
 		ERR_FAIL_COND_V_MSG(!shader_stage(stage.shader_stage), false, "The WebGPU backend supports only vertex, fragment and compute SPIR-V stages.");
 	}

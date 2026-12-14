@@ -46,7 +46,7 @@ func _dialogs(node: Node, result: Array) -> void:
 			while row:
 				rows.append(row.get_text(0))
 				row = row.get_next()
-		result.append({"node": node, "rows": rows, "scope": "script" if node.get_parent() == EditorInterface.get_script_editor() else "scene"})
+		result.append({"node": node, "rows": rows, "scope": "script" if EditorInterface.get_script_editor().is_ancestor_of(node) else "scene"})
 	for child in node.get_children():
 		_dialogs(child, result)
 

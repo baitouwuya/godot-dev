@@ -166,6 +166,18 @@ bool sc_cluster_has_area_light() {
 	return ((sc_packed_1() >> 5) & 1U) != 0;
 }
 
+bool sc_use_lightmap_specular() {
+	return ((sc_packed_1() >> 6) & 1U) != 0;
+}
+
+bool sc_material_feedback() {
+	return ((sc_packed_1() >> 7) & 1U) != 0;
+}
+
+bool sc_hybrid_route_mask() {
+	return ((sc_packed_1() >> 8) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
@@ -213,6 +225,7 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL (1 << 1)
 #define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR (1 << 2)
 #define SCREEN_SPACE_EFFECTS_FLAGS_RESOLVE_SSR (1 << 3)
+#define SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS (1 << 4)
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];
@@ -248,7 +261,7 @@ directional_lights;
 #define LIGHTMAP_SHADOWMASK_MODE_ONLY 3
 
 struct Lightmap {
-	mat3 normal_xform;
+	mat3x4 normal_xform_and_specular_intensity; // "normal_xform" is the 3x3 matrix. "specular_intensity" is the 4th row of the 1st column.
 	vec2 light_texture_size;
 	float exposure_normalization;
 	uint flags;
@@ -372,7 +385,8 @@ implementation_data_block;
 struct InstanceData {
 	mat3x4 transform;
 	vec4 compressed_aabb_position_pad; // Only .xyz is used. .w is padding.
-	vec4 compressed_aabb_size_pad; // Only .xyz is used. .w is padding.
+	vec3 compressed_aabb_size_pad; // The fourth word stores the feedback index.
+	uint material_feedback_index; // Index into the material feedback buffer.
 	vec4 uv_scale;
 	uint flags;
 	uint instance_uniforms_ofs; //base offset in global buffer for instance variables
@@ -433,10 +447,19 @@ layout(set = 1, binding = 12 + 9) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_RE
 layout(set = 1, binding = 12 + 10) uniform sampler SAMPLER_NEAREST_WITH_MIPMAPS_ANISOTROPIC_REPEAT;
 layout(set = 1, binding = 12 + 11) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_REPEAT;
 
+// Godot expands includes once per stage. Both capture and ambient sampling
+// need the same geometric-plane convention, outside their exclusive guards.
+#if defined(HYBRID_DEFERRED) || defined(MODE_CACHE_CAPTURE)
+#include "../hybrid_deferred/cache_plane_inc.glsl"
+#endif
 #if defined(HYBRID_DEFERRED) && !defined(MODE_RENDER_SDF) && !defined(MODE_CACHE_CAPTURE)
 #define CACHE_AMBIENT_SET 1
-#define CACHE_AMBIENT_BINDING 37
+#define CACHE_AMBIENT_BINDING 39
 #include "../hybrid_deferred/cache_ambient_inc.glsl"
+// Independent per-eye histories are 2D views, not slices of one array.
+layout(set = 1, binding = 42) uniform texture2D receiver_diffuse[MAX_VIEWS];
+layout(set = 1, binding = 43) uniform texture2D receiver_specular[MAX_VIEWS];
+layout(set = 1, binding = 44) uniform utexture2D receiver_geometry[MAX_VIEWS];
 #endif
 
 #if defined(MODE_RENDER_SDF) || defined(MODE_CACHE_CAPTURE)
@@ -491,7 +514,7 @@ struct VoxelGIData {
 	bool blend_ambient; // 4 - 92
 	uint mipmaps; // 4 - 96
 
-	vec3 pad; // 12 - 108
+	vec3 octree_size; // 12 - 108
 	float exposure_normalization; // 4 - 112
 };
 
@@ -506,10 +529,12 @@ layout(set = 1, binding = 33) uniform texture3D volumetric_fog_texture;
 layout(set = 1, binding = 34) uniform texture2DArray ssil_buffer;
 layout(set = 1, binding = 35) uniform texture2DArray ssr_buffer;
 layout(set = 1, binding = 36) uniform texture2DArray ssr_mip_level_buffer;
+layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #else
 layout(set = 1, binding = 34) uniform texture2D ssil_buffer;
 layout(set = 1, binding = 35) uniform texture2D ssr_buffer;
 layout(set = 1, binding = 36) uniform texture2D ssr_mip_level_buffer;
+layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
 
 #endif
@@ -524,9 +549,9 @@ vec4 normal_roughness_compatibility(vec4 p_normal_roughness) {
 }
 
 // https://google.github.io/filament/Filament.html#toc5.3.4.7
-// Note: The roughness value is inverted
-vec3 prefiltered_dfg(float lod, float NoV) {
-	return textureLod(sampler2D(dfg, SAMPLER_LINEAR_CLAMP), vec2(NoV, 1.0 - lod), 0.0).rgb;
+// Note: We have an inverted Y-axis in the DFG; therefore, the roughness value must be inverted.
+vec2 prefiltered_dfg(float lod, float NoV) {
+	return textureLod(sampler2D(dfg, SAMPLER_LINEAR_CLAMP), vec2(NoV, 1.0 - lod), 0.0).rg;
 }
 
 // Compute multiscatter compensation
@@ -534,6 +559,14 @@ vec3 prefiltered_dfg(float lod, float NoV) {
 vec3 get_energy_compensation(vec3 f0, float env) {
 	return 1.0 + f0 * (1.0 / env - 1.0);
 }
+
+#ifdef TEXTURE_STREAMING
+// Texture streaming material feedback buffer access
+layout(set = 1, binding = 38, std430) buffer restrict MaterialFeedbackBuffer {
+	uint data[];
+}
+material_feedback;
+#endif
 
 /* Set 2 Skeleton & Instancing (can change per item) */
 

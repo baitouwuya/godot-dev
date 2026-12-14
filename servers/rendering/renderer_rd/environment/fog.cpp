@@ -30,14 +30,17 @@
 
 #include "fog.h"
 
-#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
-#include "servers/rendering/renderer_rd/hybrid_deferred/radiance_cache.h"
-#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_default.h"
+
+#ifdef FORWARD_RD_ENABLED
+#include "core/os/os.h"
+#include "servers/rendering/renderer_rd/hybrid_deferred/radiance_cache.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#endif
 
 using namespace RendererRD;
 
@@ -329,13 +332,17 @@ ALBEDO = vec3(1.0);
 		volumetric_fog.process_shader.enable_group(_get_fog_shader_group());
 
 		const int cache_variant = _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_WORLD_CACHE);
-		const bool hybrid = OS::get_singleton()->is_hybrid_deferred();
-		if (!hybrid) {
-			volumetric_fog.process_shader.set_variant_enabled(cache_variant, false);
-		}
+#ifdef FORWARD_RD_ENABLED
+		volumetric_fog.process_shader.set_variant_enabled(cache_variant, OS::get_singleton()->is_hybrid_deferred());
+#else
+		volumetric_fog.process_shader.set_variant_enabled(cache_variant, false);
+#endif
 		volumetric_fog.process_shader_version = volumetric_fog.process_shader.version_create();
-		for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX - !hybrid; i++) {
-			volumetric_fog.process_pipelines[i].create_compute_pipeline(volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(i)));
+		for (int i = 0; i < VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_MAX; i++) {
+			const int variant = _get_fog_process_variant(i);
+			if (volumetric_fog.process_shader.is_variant_enabled(variant)) {
+				volumetric_fog.process_pipelines[i].create_compute_pipeline(volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, variant));
+			}
 		}
 		volumetric_fog.params_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(VolumetricFogShader::ParamsUBO));
 	}
@@ -804,7 +811,10 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
-	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
+	const RID sky_rid = RendererSceneRenderRD::get_singleton()->environment_get_sky(p_settings.env);
+	const RID sky_texture = sky_rid.is_valid() ? p_settings.sky->sky_get_radiance_texture_rd(sky_rid) : RID();
+	// The decode ratio and the bound texture must refer to the same bake.
+	const bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity(fog->gi_dependent_sets.sky_texture != sky_texture);
 	if (!fog->copy_uniform_set.is_null() && !RD::get_singleton()->uniform_set_is_valid(fog->copy_uniform_set)) {
 		fog->copy_uniform_set = RID();
 	}
@@ -996,7 +1006,6 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 			u.binding = 20;
 			RID radiance_texture = texture_storage->texture_rd_get_default(p_settings.is_using_radiance_octmap_array ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-			RID sky_texture = RendererSceneRenderRD::get_singleton()->environment_get_sky(p_settings.env).is_valid() ? p_settings.sky->sky_get_radiance_texture_rd(RendererSceneRenderRD::get_singleton()->environment_get_sky(p_settings.env)) : RID();
 			u.append_id(sky_texture.is_valid() ? sky_texture : radiance_texture);
 			uniforms.push_back(u);
 		}
@@ -1021,6 +1030,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		fog->copy_uniform_set = RD::get_singleton()->uniform_set_create(copy_uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_COPY)), 0);
 
 		if (!gi_dependent_sets_valid) {
+			fog->gi_dependent_sets.sky_texture = sky_texture;
 			fog->gi_dependent_sets.process_uniform_set = RD::get_singleton()->uniform_set_create(uniforms, volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_FOG)), 0);
 
 			RID aux8 = uniforms.write[8].get_id(0);
@@ -1038,8 +1048,10 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	}
 
 	RID cache_set;
+#ifdef FORWARD_RD_ENABLED
 	const RadianceCache *cache = p_settings.world_cache;
-	if (cache && cache->get_radiance().is_valid() && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001f) {
+	if (cache && cache->get_radiance().is_valid() && cache->get_frame().ambient_scale > 0.0f &&
+			RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001f) {
 		const int variant = _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY_WITH_WORLD_CACHE);
 		const RID shader = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, variant);
 		if (shader.is_valid()) {
@@ -1050,6 +1062,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, cache->get_occupancy()));
 		}
 	}
+#endif
 	const bool using_cache = cache_set.is_valid();
 	bool using_sdfgi = !using_cache && RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.0001 && RendererSceneRenderRD::get_singleton()->environment_get_sdfgi_enabled(p_settings.env) && (p_settings.sdfgi.is_valid());
 
@@ -1119,6 +1132,8 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.ambient_color[0] = ambient_color.r;
 	params.ambient_color[1] = ambient_color.g;
 	params.ambient_color[2] = ambient_color.b;
+	// Only the explicit ambient channel samples this octmap, with or without a GI cache.
+	params.sky_radiance_scale = sky_texture.is_valid() ? p_settings.sky_radiance_scale : 0.0f;
 	params.sky_contribution = RendererSceneRenderRD::get_singleton()->environment_get_ambient_sky_contribution(p_settings.env);
 
 	params.fog_volume_size[0] = fog->width;
@@ -1164,7 +1179,6 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.use_temporal_reprojection = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_temporal_reprojection(p_settings.env);
 	params.temporal_blend = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_temporal_reprojection_amount(p_settings.env);
 
-	RID sky_rid = RendererSceneRenderRD::get_singleton()->environment_get_sky(p_settings.env);
 	if (sky_rid.is_valid()) {
 		float uv_border_size = p_settings.sky->sky_get_uv_border_size(sky_rid);
 		params.sky_border_size[0] = uv_border_size;

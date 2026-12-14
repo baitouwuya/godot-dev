@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ import sys
 import tempfile
 
 from tint_cli.build import DRIVER, ROOT, build_host
-from rd_shader_capture import captured_jobs, key, probe_job
+from wgsl_bundle import CONTAINER, SHADER_PLAN_VERSION, read_bundle, serialize_plan_record, write_bundle
+from rd_shader_capture import EFFECT_OPTIONS, captured_jobs, key, probe_job, scene_profiles
 
 
 @contextmanager
@@ -33,6 +35,8 @@ def shader_stages(path):
     # The generator resolves thirdparty/ includes relative to the engine root.
     with engine_directory():
         parsed = include_file_in_rd_header(str(path), RDHeaderStruct(), 0)
+    if parsed is None or not (parsed.vertex_lines or parsed.compute_lines):
+        raise ValueError(f"Expected a raster or compute shader: {path}")
     return {name: getattr(parsed, name + "_lines") for name in ("vertex", "fragment", "compute")
             if getattr(parsed, name + "_lines")}
 
@@ -45,8 +49,8 @@ def assemble(lines, general="", variant="", globals_code="", uniforms="", sectio
     """ShaderRD::_add_stage / _build_variant_code, for the generated RD stages."""
     sections = sections or {}
     out = []
-    # methods.to_raw_cstring(list) adds one final newline; String::split in
-    # _add_stage retains the trailing empty line.
+    # glsl_builders joins the expanded lines with a trailing newline and NUL
+    # before compressing the header. _add_stage splits the decompressed string.
     for line in [*lines, ""]:
         if line.startswith("#VERSION_DEFINES"):
             out.extend(("\n", general, variant, custom, "\n"))
@@ -92,24 +96,53 @@ def builtin_jobs():
     depth_view = {"raw_depth": [key(0)]}
     depth_profiles = (("", depth_view), ("_float", {}), ("_unfilterable", {"unfilterable_float": [key(0)]}))
 
-    scene = ("MAX_ROUGHNESS_LOD 7.0", "USE_RADIANCE_OCTMAP_ARRAY", "MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS 8",
-             "MAX_LIGHTMAP_TEXTURES 8", "MAX_LIGHTMAPS 8", "MATERIAL_UNIFORM_SET 3")
     mobile = {"color": (), "lightmaps": ("USE_LIGHTMAP",), "shadow": ("MODE_RENDER_DEPTH", "SHADOW_PASS"),
               "shadow_dp": ("MODE_RENDER_DEPTH", "MODE_DUAL_PARABOLOID", "SHADOW_PASS"),
               "depth_material": ("MODE_RENDER_DEPTH", "MODE_RENDER_MATERIAL")}
-    clustered_color = {"color": (), "lightmaps": ("USE_LIGHTMAP",), "separate_specular": ("MODE_SEPARATE_SPECULAR",),
-                       "velocity": ("MOTION_VECTORS",)}
-    clustered_depth = {"depth": ("MODE_RENDER_DEPTH",),
-                       "depth_dp": ("MODE_RENDER_DEPTH", "MODE_DUAL_PARABOLOID"),
-                       "depth_normal": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS"),
-                       "depth_voxel_gi": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS", "MODE_RENDER_VOXEL_GI")}
-    clustered_raw_depth = [key(5, 1), key(6, 1), key(24, 1)]
-    with_uber = lambda variants: {**variants, **{f"uber_{name}": ("UBERSHADER", *flags) for name, flags in variants.items()}}
-    add("forward_mobile/scene_forward_mobile", with_uber(mobile), scene)
-    add("forward_clustered/scene_forward_clustered", with_uber(clustered_depth),
-        ("SDFGI_OCT_SIZE 5", *scene), options={"subgroup_lowering": "clustered_scene"})
-    add("forward_clustered/scene_forward_clustered", {f"{k}_raw_depth": v for k, v in with_uber(clustered_color).items()},
-        ("SDFGI_OCT_SIZE 5", *scene), options={"subgroup_lowering": "clustered_scene", "raw_depth": clustered_raw_depth})
+    clustered = {"depth": ("MODE_RENDER_DEPTH",),
+                 "depth_dp": ("MODE_RENDER_DEPTH", "MODE_DUAL_PARABOLOID"),
+                 "depth_normal": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS"),
+                 "depth_voxel_gi": ("MODE_RENDER_DEPTH", "MODE_RENDER_NORMAL_ROUGHNESS", "MODE_RENDER_VOXEL_GI"),
+                 "depth_material": ("MODE_RENDER_DEPTH", "MODE_RENDER_MATERIAL"),
+                 "depth_sdf": ("MODE_RENDER_DEPTH", "MODE_RENDER_SDF")}
+    # Preserve the renderer's bit order, omitting only multiview from its color flags.
+    color_flags = (("separate_specular", "MODE_SEPARATE_SPECULAR"), ("lightmaps", "USE_LIGHTMAP"),
+                   ("velocity", "MOTION_VECTORS"))
+    for enabled in product((False, True), repeat=len(color_flags)):
+        active = [pair for pair, on in zip(color_flags, enabled) if on]
+        clustered["_".join(name for name, _ in active) or "color"] = tuple(flag for _, flag in active)
+
+    def add_scene(is_mobile, variants):
+        renderer = "forward_mobile" if is_mobile else "forward_clustered"
+        path = f"{renderer}/scene_{renderer}"
+        stages = shader_stages(base / (path + ".glsl"))
+        for bounce, no_specular in product((False,) if is_mobile else (False, True), (False, True)):
+            general = ["MAX_ROUGHNESS_LOD 7.0", "USE_RADIANCE_OCTMAP_ARRAY "]
+            if not is_mobile:
+                general.append("SDFGI_OCT_SIZE 6")
+            general.append("MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS 8")
+            if bounce:
+                general.append("MULTI_BOUNCE_OCCLUSION_ENABLED")
+            if no_specular:
+                general.append("SPECULAR_OCCLUSION_DISABLED")
+            general.extend(("MAX_LIGHTMAP_TEXTURES 8", "MAX_LIGHTMAPS 8", "MATERIAL_UNIFORM_SET 3"))
+            suffix = ("_multi_bounce" if bounce else "") + ("_no_specular_occlusion" if no_specular else "")
+            for name, flags in variants.items():
+                for uber in (False, True):
+                    variant = ("UBERSHADER", *flags) if uber else flags
+                    tag = ("uber_" if uber else "") + name + suffix
+                    sources = [{"stage": stage, "source": assemble(lines, defines(general), defines(variant))}
+                               for stage, lines in stages.items()]
+                    for profile, options in scene_profiles(is_mobile, variant):
+                        jobs.append({"id": f"{path}/{tag}{profile}", "stages": sources,
+                                     "options": {"non_uniform_derivatives": True, **options}})
+
+    add_scene(True, mobile)
+    add_scene(False, clustered)
+    add("effects/screen_space_contact_shadows", {f"read_{i}": (f"READ_COUNT {i}",) for i in (2, 3, 4)},
+        ("EMULATE_TRANSPARENT_BORDER",), options=EFFECT_OPTIONS["ScreenSpaceContactShadowsShaderRD"])
+    add("effects/taa_resolve", {"resolve": ("MODE_TAA_RESOLVE",)}, options=EFFECT_OPTIONS["TaaResolveShaderRD"])
+    add("effects/motion_vectors_store", default(), options=EFFECT_OPTIONS["MotionVectorsStoreShaderRD"])
     add("canvas", {"quad": (), "ninepatch": ("USE_NINEPATCH",), "primitive": ("USE_PRIMITIVE",),
                    "primitive_points": ("USE_PRIMITIVE", "USE_POINT_SIZE"), "attributes": ("USE_ATTRIBUTES",),
                    "attributes_points": ("USE_ATTRIBUTES", "USE_POINT_SIZE")},
@@ -197,6 +230,8 @@ def run_shards(executable, jobs, directory, workers, shard_size=8):
                                   cwd=scratch, shell=False, capture_output=True, encoding="utf-8", errors="replace")
             if proc.returncode in (0, 2) and out.is_file():
                 payload = json.loads(out.read_text(encoding="utf-8"))
+                if payload.get("container") != CONTAINER or payload.get("schema") != SHADER_PLAN_VERSION:
+                    raise RuntimeError("Stale tint_cli; rebuild the host compiler for Godot 4.8 / WGP2")
                 if [entry["id"] for entry in payload["jobs"]] != [entry["id"] for entry in batch]:
                     raise RuntimeError(f"CLI result IDs differ for shard {tag}")
                 return payload["jobs"], 0
@@ -216,7 +251,8 @@ def run_shards(executable, jobs, directory, workers, shard_size=8):
 
 def compiler_fingerprint():
     h = hashlib.sha256()
-    for folder in (DRIVER, ROOT / "thirdparty/tint", ROOT / "thirdparty/spirv-tools", ROOT / "thirdparty/glslang"):
+    for folder in (DRIVER, ROOT / "thirdparty/tint", ROOT / "thirdparty/spirv-tools",
+                   ROOT / "thirdparty/spirv-headers", ROOT / "thirdparty/glslang"):
         # Compiler build fingerprint; include source contents (not binary timestamps or host paths).
         for parent, directories, names in os.walk(folder):
             directories[:] = sorted(name for name in directories if name != ".build")
@@ -228,9 +264,8 @@ def compiler_fingerprint():
     return h.hexdigest()
 
 
-def cache_payload(jobs, records):
+def cache_payload(jobs, records, fingerprint):
     """Persist complete plans: SPIR-V alone does not key specialization or remapping."""
-    fingerprint = compiler_fingerprint()
     entries = {}
     for job, result in zip(jobs, records, strict=True):
         inputs = {"compiler": fingerprint, "options": job.get("options", {}),
@@ -240,10 +275,12 @@ def cache_payload(jobs, records):
         if digest in entries and entries[digest] != value:
             raise RuntimeError(f"Non-deterministic compilation: {result['id']}")
         entries[digest] = value
-    return {"schema": 1, "compiler": fingerprint, "entries": entries}
+    return {"schema": SHADER_PLAN_VERSION, "container": CONTAINER, "compiler": fingerprint, "entries": entries}
 
 
 def atomic_write(path, contents):
+    if path.is_file() and path.read_bytes() == contents.encode("utf-8"):
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", dir=path.parent, delete=False) as file:
         temp = Path(file.name)
@@ -266,6 +303,7 @@ def print_peaks(records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DRIVER / ".build/wgsl_cache.json")
+    parser.add_argument("--fingerprint-header", type=Path, help="generate only the runtime compiler identity, without Tint")
     parser.add_argument("--embed", type=Path, help="also generate a typed C++ plan table")
     parser.add_argument("--report", type=Path, default=DRIVER / ".build/shader_report.json")
     parser.add_argument("--cli", type=Path)
@@ -281,16 +319,22 @@ def main():
     parser.add_argument("--merge", type=Path, action="append", default=[],
                         help="merge existing .wgslcache bundle(s) into --bundle (repeatable; skips CLI if no --capture/--embed)")
     args = parser.parse_args()
+    if args.fingerprint_header:
+        if args.embed or args.bundle or args.merge or args.capture or args.probe_script:
+            parser.error("--fingerprint-header is a standalone operation")
+        from wgsl_embed import fingerprint_header
+
+        atomic_write(args.fingerprint_header, fingerprint_header(compiler_fingerprint()))
+        return 0
     if args.embed and (args.capture or args.probe_script):
         parser.error("--embed requires the built-in inputs, not captures")
     if args.merge and not args.bundle:
         parser.error("--merge requires --bundle")
     if args.merge and not args.capture and not args.probe_script and not args.embed:
-        from wgsl_bundle import read_bundle, write_bundle
-
+        fingerprint = compiler_fingerprint()
         merged = {}
         for bundle_path in args.merge:
-            merged.update(read_bundle(bundle_path))
+            merged.update(read_bundle(bundle_path, fingerprint))
         wire_bytes, raw_bytes = write_bundle(args.bundle, merged, compress=not args.uncompressed)
         mode = "raw" if args.uncompressed else f"gzip ({raw_bytes / 1024:.1f} KiB raw)"
         print(f"Merged {len(merged)} shader plan(s) into {args.bundle} ({wire_bytes / 1024:.1f} KiB {mode})")
@@ -301,7 +345,7 @@ def main():
     if args.probe_script:
         jobs.append(probe_job(args.probe_script))
     jobs = [job for job in jobs if args.match in job["id"]]
-    records, crashes = run_shards(cli, jobs, DRIVER / ".build", args.jobs)
+    records, crashes = run_shards(cli, jobs, args.report.resolve().parent, args.jobs)
     for job, record in zip(jobs, records, strict=True):
         if "disabled_capabilities" in job:
             record["disabled_capabilities"] = job["disabled_capabilities"]
@@ -313,13 +357,11 @@ def main():
     print_peaks(records)
     if failures or crashes:
         return 1
+    fingerprint = compiler_fingerprint()
     if args.bundle:
-        from wgsl_bundle import read_bundle, serialize_plan_record, write_bundle
-
         entries = {}
         for bundle_path in args.merge:
-            entries.update(read_bundle(bundle_path))
-        fingerprint = compiler_fingerprint()
+            entries.update(read_bundle(bundle_path, fingerprint))
         for job, record in zip(jobs, records, strict=True):
             if record.get("ok"):
                 rec_key, rec_bytes = serialize_plan_record(fingerprint, job, record)
@@ -329,7 +371,7 @@ def main():
         print(f"Wrote {len(entries)} precompiled shader plan(s) to {args.bundle} ({wire_bytes / 1024:.1f} KiB {mode})")
     if args.capture or args.probe_script:
         return 0  # Captures feed --report / --bundle, not the engine built-in cache table.
-    payload = cache_payload(jobs, records)
+    payload = cache_payload(jobs, records, fingerprint)
     atomic_write(args.output, dumps(payload) + "\n")
     if args.embed:
         from wgsl_embed import embedded_header

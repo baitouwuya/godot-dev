@@ -47,6 +47,15 @@ static_assert(sizeof(Metadata) == 16 && alignof(Metadata) == 16);
 static_assert(offsetof(Metadata, layer_mask) == 0 && offsetof(Metadata, instance_id_low) == 4);
 static_assert(offsetof(Metadata, instance_id_high) == 8 && offsetof(Metadata, flags) == 12);
 
+// LightingPushConstant::flags, mirrored in lighting_push_inc.glsl. Missing
+// cluster information must leave the corresponding loop enabled.
+enum LightingFlags : uint32_t {
+	LIGHTING_RADIANCE = 1u << 0,
+	LIGHTING_NO_OMNI = 1u << 1,
+	LIGHTING_NO_SPOT = 1u << 2,
+	LIGHTING_NO_PROBES = 1u << 3,
+};
+
 // std430, one lighting/composite pair per eye and sample. Zero RT4 is background; check against
 // metadata_count before dereferencing any nonzero value minus one.
 struct alignas(16) LightingPushConstant {
@@ -96,26 +105,34 @@ static_assert(offsetof(RadianceGIUniforms, region) == 320 && offsetof(RadianceGI
 // unsigned, including the two half-float pairs storing scene-linear emission.
 struct alignas(16) CacheVoxel {
 	uint32_t count;
-	uint32_t layers;
-	uint32_t fallback_material;
-	uint32_t fallback_normal;
-	uint32_t fallback_emission[4];
+	uint32_t spill_head;
+	uint32_t pad[2];
 	uint32_t records[16][4];
 	uint32_t record_layers[16];
 };
-static_assert(sizeof(CacheVoxel) == 352 && alignof(CacheVoxel) == 16);
-static_assert(offsetof(CacheVoxel, count) == 0 && offsetof(CacheVoxel, layers) == 4);
-static_assert(offsetof(CacheVoxel, fallback_material) == 8 && offsetof(CacheVoxel, fallback_normal) == 12);
-static_assert(offsetof(CacheVoxel, fallback_emission) == 16 && offsetof(CacheVoxel, records) == 32);
+static_assert(sizeof(CacheVoxel) == 336 && alignof(CacheVoxel) == 16);
+static_assert(offsetof(CacheVoxel, count) == 0 && offsetof(CacheVoxel, spill_head) == 4);
+static_assert(offsetof(CacheVoxel, records) == 16 && offsetof(CacheVoxel, record_layers) == 272);
 
-static_assert(offsetof(CacheVoxel, record_layers) == 288);
+// Spill entries are immutable once rasterization ends. The per-brick pool
+// prevents pathological overdraw in one capture from starving the other 15.
+struct alignas(16) CacheSpill {
+	uint32_t record[4];
+	uint32_t layers;
+	uint32_t next;
+	uint32_t pad[2];
+};
+static_assert(sizeof(CacheSpill) == 32 && offsetof(CacheSpill, next) == 20);
 
 struct alignas(16) CacheCapture {
 	uint32_t diagnostics[4];
+	uint32_t spill_counts[16];
 	CacheVoxel voxels[16 * 512 * 2]; // Each cell has two signed surface records.
+	CacheSpill spill[16 * 4096];
 };
-static_assert(sizeof(CacheCapture) == 16 + 16384 * 352 && alignof(CacheCapture) == 16);
-static_assert(offsetof(CacheCapture, diagnostics) == 0 && offsetof(CacheCapture, voxels) == 16);
+static_assert(sizeof(CacheCapture) == 80 + 16384 * 336 + 65536 * 32 && alignof(CacheCapture) == 16);
+static_assert(offsetof(CacheCapture, diagnostics) == 0 && offsetof(CacheCapture, voxels) == 80);
+static_assert(offsetof(CacheCapture, spill) == 80 + 16384 * 336);
 
 struct alignas(16) CacheLight {
 	float position_range[4];
@@ -140,7 +157,7 @@ static_assert(offsetof(CacheIrradiance, rgba) == 0);
 struct alignas(16) CacheFrame {
 	int32_t origin[4][4];
 	float ambient[4];
-	float sky_rotation[3][4]; // Column W: octmap border, baked-to-current sky scale, reserved.
+	float sky_rotation[3][4]; // Column W: octmap border, reserved, reserved.
 	uint32_t counts[4]; // Lights, frame, relight count, reduction count.
 	float ambient_scale;
 	float bounce_intensity;

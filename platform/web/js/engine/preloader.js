@@ -97,10 +97,15 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 		return candidates;
 	}
 
-	// Indexed by serialized Godot Image::Format. Positive values are bytes per pixel;
-	// negative values are bytes per 4x4 block for BC/ETC formats.
-	const CTEX_LAYOUTS = [1, 2, 1, 2, 3, 4, 2, 2, 4, 8, 12, 16, 2, 4, 6, 8, 4,
-		-8, -16, -16, -8, -16, -16, -16, -16, -8, -8, -8, -16, -16, -8, -16, -8, -16, -16];
+	// Indexed by serialized Godot 4.8 Image::Format. Positive values are bytes per pixel,
+	// negative values are bytes per 4x4 block, and zero requires the complete file.
+	const CTEX_LAYOUTS = [
+		1, 2, 1, 2, 3, 4, 2, 2, 4, 8, 12, 16, 2, 4, 6, 8, 4, // 0–16: uncompressed
+		-8, -16, -16, -8, -16, -16, -16, -16, -8, -8, -8, -16, -16, -8, -16, -8, -16, -16, // 17–34: BC/ETC
+		-16, -16, 0, 0, // 35–38: ASTC 4x4 and 8x8
+		2, 4, 6, 8, 2, 4, 6, 8, // 39–46: 16-bit unsigned and signed channels
+		0, 0, // 47–48: ASTC 6x6
+	];
 	const DDS_BC = { 'DXT1': -8, 'DXT3': -16, 'DXT5': -16, 'ATI1': -8, 'ATI2': -16, 'BC4U': -8, 'BC5U': -16 };
 	const DDS_DXGI = {
 		2: 16, 10: 8, 11: 8, 12: 8, 16: 8, 24: 4, 28: 4, 29: 4, 34: 4, 35: 4, 36: 4,
@@ -437,8 +442,8 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 			slabs.push({ 'start': 0, 'bytes': header });
 			const directory = await fetchRange(fetchStart, dirEnd, progress, controller.signal);
 			slabs.push({ 'start': fetchStart, 'bytes': directory });
-			const progressive_enabled = await progressive() || (typeof window !== 'undefined' && window['godotProgressiveTextureMips'] === true);
-			const candidates = parseDirectory(directory.subarray(dir - fetchStart), base, dir, dirEnd, total, progressive_enabled);
+			const progressiveEnabled = await progressive();
+			const candidates = parseDirectory(directory.subarray(dir - fetchStart), base, dir, dirEnd, total, progressiveEnabled);
 			const boot = packChunks(total, slabs, candidates);
 			status.total = status.loaded;
 			async function download(chunks) {

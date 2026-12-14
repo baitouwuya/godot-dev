@@ -2,18 +2,19 @@
 
 [English](README.md) | **简体中文**
 
-基于 [Godot Engine](https://godotengine.org) 的定制开发分支，内置 **嵌入式 MCP Host / CLI** 与 **WebGPU RenderingDevice 渲染后端及 HTTP Range 资产流式加载**。
+基于 **Godot `4.8-stable`**（`6b1d9928da`）的定制开发分支，内置 **嵌入式 MCP Host / CLI**、**WebGPU `RenderingDevice` 渲染后端与 HTTP Range 资产流式加载**，以及 **Hybrid Deferred（`RadianceGI`）混合延迟渲染管线与模块化 AMD FSR 3.1.4 / `ffx_api` 超分辨率**。
 
-上游引擎通用介绍、教程与标准编译指南请直接参阅 [Godot 官方文档](https://docs.godotengine.org) 及 [CONTRIBUTING.md](CONTRIBUTING.md)，本文档不再复述。
+请使用本分支自行构建匹配的编辑器与导出模板。上游引擎通用介绍、教程与标准编译指南请直接参阅 [Godot 官方文档](https://docs.godotengine.org) 及 [CONTRIBUTING.md](CONTRIBUTING.md)，本文档不再复述。
 
 ## 版本与构建基线
 
 | 组件 | 版本 / 基线 | 说明 |
 | --- | --- | --- |
-| **上游 Godot 基线** | `4.7.3-rc` | 合并自 `upstream/4.7`（`fde53e7e59`） |
-| **嵌入式 MCP 模块** | 协议 `2025-11-25`（兼容 `2025-06-18`、`2025-03-26`）· 渐进发现扩展 `io.godot/tool-discovery v1` | 服务端上报 `VERSION_FULL_CONFIG`；SCons 选项 `mcp=auto\|yes\|no`（`template_release` 禁用） |
-| **WebGPU 渲染后端** | Emscripten `>= 4.0.11`（`--use-port=emdawnwebgpu`，已验证 `4.0.11`） | SCons 选项 `webgpu=yes`、`webgpu_precompile_shaders=yes`、`dlink_enabled=yes\|no` |
+| **上游 Godot 基线** | `4.8-stable` | 合并自 `4.8-stable`（`6b1d9928da`） |
+| **嵌入式 MCP 模块** | 协议 `2025-11-25`（兼容 `2025-06-18`、`2025-03-26`）· 渐进发现扩展 `io.godot/tool-discovery v1` | 内置 113 个结构化工具；服务端上报 `VERSION_FULL_CONFIG`；SCons 选项 `mcp=auto\|yes\|no`（`template_release` 禁用） |
+| **WebGPU 渲染后端** | Emscripten `6.0.1+`（建议使用 `6.0.12+`，`dlink_enabled` + `threads` 必需，`--use-port=emdawnwebgpu`） | 使用 `WGP2` 着色器容器；SCons 选项 `webgpu=yes`、`webgpu_precompile_shaders=yes`、`dlink_enabled=yes\|no` |
 | **WGSL / SPIR-V 工具链** | SPIRV-Tools `v2026.2`（`3605cce5`）· Dawn Tint（`main` + 6 个自研补丁） | 内嵌于 `drivers/webgpu/` 与 `thirdparty/{tint,spirv-tools,spirv-headers}` |
+| **Hybrid Deferred 与 FSR 3** | `hybrid_deferred`（`RadianceGI`）· FidelityFX SDK `v1.1.4`（FSR `3.1.4`，MIT）· `amd-ffx-api` `v2.4.0`（MIT 头文件） | 内置于桌面端 RD 构建（Vulkan + D3D12）；Windows 可选动态加载签名 `ffx_api` DLL |
 
 ## 自定义模块概览
 
@@ -30,21 +31,34 @@
 ### 2. WebGPU 渲染后端与 Web 流式加载（`drivers/webgpu/`、`platform/web/`）
 - 完整的 `RenderingDevice` WebGPU 驱动，在浏览器端支持 **Forward+** 与 **Mobile** 渲染器，并具备自动三级回退协商（`WebGPU Forward+ → WebGPU Mobile → WebGL2`）。
 - 内嵌 SPIR-V → Dawn Tint WGSL 编译器，支持构建期主机预编译引擎内置着色器计划（`webgpu_precompile_shaders=yes`）。
-- 支持 WebGPU 导出下的 GDExtension 动态链接（`dlink_enabled=yes`）。
+- 4.8 使用 **`WGP2`** 着色器容器，请重新采集 Vulkan 调试缓存并生成项目 `.wgslcache`，不要复用 4.7 的缓存。
+- [精简构建配置](platform/web/slim_webgpu.py) 仅保留 WebGPU（不含 WebGL2 回退）；Web 导出支持可选 **UASTC + RDO** 自定义图像压缩及 GDExtension 动态链接（`dlink_enabled=yes`）。
 - 内置 HTTP `206` Range `.pck` 流式加载（零 `MEMFS` 整包拷贝）、`.ctex`/`.dds` 渐进式 mip-tail 流式升级、多阶段 HTML5 启动进度壳及多线程 RFC 7233 本地服务（`platform/web/serve.py`）。
 
 **延伸文档（渐进式披露）：**
 - 模块手册：[WebGPU 后端与流式加载指南](drivers/webgpu/README.zh-CN.md)（[English](drivers/webgpu/README.md)）
-- 进阶细节：[内嵌 Tint 补丁说明](thirdparty/tint/patches/README.md)
+- 进阶细节：[精简构建配置](platform/web/slim_webgpu.py) · [内嵌 Tint 补丁说明](thirdparty/tint/patches/README.md)
+
+### 3. Hybrid Deferred（`RadianceGI`）与模块化 AMD FSR 3.1.4 / `ffx_api`（`servers/rendering/renderer_rd/hybrid_deferred/`、`servers/rendering/renderer_rd/effects/fsr3*`）
+- 受 Lumen 启发的 **`hybrid_deferred`** 渲染方式：紧凑 G-buffer 通道（复杂材质自动回退 Forward+）、Hi-Z 深度金字塔、4 级联世界空间辐射缓存（Radiance Cache）、屏幕空间探针 GI、光泽反射及时间/À-trous 降噪（项目设置项位于 `rendering/hybrid_deferred/radiance_gi/*`）。
+- 模块化 `RendererRD::TemporalUpscaler` 抽象接口，提供 `VIEWPORT_SCALING_3D_MODE_FSR3`。
+- 内置基于原生 RD 的 **AMD FSR 3.1.4** 超分辨率（同时支持 Vulkan 与 D3D12，`thirdparty/amd-fsr3/`），并支持 Windows x86-64 可选动态加载 **`ffx_api` v2.4.0** 后端（`rendering/scaling_3d/fsr3_use_ffx_api`，`thirdparty/amd-ffx-api/`）；未部署外部 AMD DLL 时自动安全回退至原生 RD 实现。
+- 配套单元测试位于 `tests/servers/rendering/test_hybrid_deferred.cpp` 与 `tests/servers/rendering/test_fsr3.cpp`。
+
+**集成说明：**
+- [AMD FSR 3.1.4 集成说明](thirdparty/amd-fsr3/GODOT.md) · [AMD `ffx_api` v2.4.0 与 DLL 查找规则](thirdparty/amd-ffx-api/GODOT.md)
 
 ## 快速构建参考
 
 ```bash
-# 桌面编辑器（默认通过 mcp=auto 启用嵌入式 MCP）
+# 桌面编辑器（包含 Hybrid Deferred、FSR 3.1.4，并默认通过 mcp=auto 启用嵌入式 MCP）
 scons platform=windows target=editor
 
-# WebGPU Release 导出模板（启用引擎内置着色器预编译）
+# WebGPU Release 导出模板（建议使用 Emscripten 6.0.12+，启用引擎内置着色器预编译）
 scons platform=web target=template_release threads=no webgpu=yes webgpu_precompile_shaders=yes optimize=speed
+
+# 精简纯 WebGPU Release 模板（不含 WebGL2 回退）
+scons platform=web target=template_release profile=platform/web/slim_webgpu.py optimize=speed
 ```
 
 完整构建矩阵、CLI 参数、运行时选项与自动化测试请查看上述各模块专门文档。

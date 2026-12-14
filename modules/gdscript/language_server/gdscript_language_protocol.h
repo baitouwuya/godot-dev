@@ -48,6 +48,8 @@ public:
 	struct ClientBehavior {
 		/** If `true` use snippet insert mode to position the cursor between braces of completion options. If `false` strip braces from completion options since we can't provide good UX for them. */
 		bool use_snippets_for_brace_completion = false;
+		/** HTML tags, e.g. `span`, which the client is capable of rendering inside Markdown content. Assumes full support for attributes e.g. `style`. */
+		HashSet<String> markdown_allowed_html_tags;
 	};
 
 private:
@@ -115,13 +117,14 @@ public:
 	void stop();
 
 	void notify_client(const String &p_method, const Variant &p_params = Variant(), int p_client_id = -1);
-	void request_client(const String &p_method, const Variant &p_params = Variant(), int p_client_id = -1);
+	void request_client(const String &p_method, const Variant &p_params = Variant(), int p_client_id = -1, const Callable &p_response_handler = Callable());
 
 	bool is_smart_resolve_enabled() const;
 	bool is_goto_native_symbols_enabled() const;
 	Ref<GDScriptAnalysisSession> get_analysis_session(int p_client_id = LSP_NO_CLIENT) const;
 
 	// Text Document Synchronization
+	int get_open_document_client(const String &p_path, String &r_text) const;
 	void lsp_did_open(const Dictionary &p_params);
 	void lsp_did_change(const Dictionary &p_params);
 	void lsp_did_close(const Dictionary &p_params);
@@ -148,6 +151,14 @@ public:
 	 */
 	ExtendGDScriptParser *get_parse_result(const String &p_path);
 	ExtendGDScriptParser *get_parse_result(const Ref<GDScriptAnalysisSession> &p_session, const String &p_path);
+
+	/**
+	 * Returns the HTML tags the client can render inside Markdown content, e.g. `span`.
+	 * Defaults to an empty set if no client is connected.
+	 *
+	 * TODO: Remove after moving endpoints into unified class. Access non-null client directly.
+	 */
+	const HashSet<String> &get_client_markdown_allowed_html_tags() const;
 
 	GDScriptLanguageProtocol();
 	~GDScriptLanguageProtocol();

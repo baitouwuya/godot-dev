@@ -7,24 +7,32 @@
  *
  * ``const MyConfig = { executable: 'godot', unloadAfterInit: false }``
  *
- * @typedef {Object} EngineConfig
+ * @typedef {!Object} EngineConfig
  */
 const EngineConfig = {}; // eslint-disable-line no-unused-vars
 
 /**
  * @struct
  * @constructor
+ * @param {?EngineConfig} initConfig
  * @ignore
  */
 const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-vars
 	const cfg = /** @lends {InternalConfig.prototype} */ {
-		/** @type {string} */
+		/**
+		 * @export
+		 * @type {string}
+		 */
 		renderingMethod: 'gl_compatibility',
-		/** @type {string} */
+		/**
+		 * @export
+		 * @type {string}
+		 */
 		renderingDriver: '',
 		/**
 		 * Whether to unload the engine automatically after the instance is initialized.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
 		 * @type {boolean}
@@ -35,6 +43,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 *
 		 * By default, the first canvas element in the document will be used is none is specified.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
 		 * @type {?HTMLCanvasElement}
@@ -43,6 +52,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		/**
 		 * The name of the WASM file without the extension. (Set by Godot Editor export process).
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
 		 * @type {string}
@@ -51,21 +61,28 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		/**
 		 * An alternative name for the game pck to load. The executable name is used otherwise.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
 		 * @type {?string}
 		 */
 		mainPack: null,
-		/** @type {boolean} Use Range requests for a compatible main pack. */
+		/**
+		 * Use Range requests for a compatible main pack.
+		 * @export
+		 * @type {boolean}
+		 */
 		streamPack: true,
 		/**
 		 * Optional URL (or ``true`` for ``<executable>.wgslcache``) of a precompiled WebGPU WGSL ShaderPlan bundle.
+		 * @export
 		 * @type {?(string|boolean)}
 		 */
 		wgslCache: null,
 		/**
 		 * Opt in to partial texture residency on single-threaded exports.
 		 * Leave this off if the application reads original texture bytes synchronously or applies texture delta packs at runtime.
+		 * @export
 		 * @type {boolean}
 		 */
 		progressiveTextureMips: false,
@@ -75,6 +92,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 * The browser locale will be used if none is specified. See complete list of
 		 * :ref:`supported locales <doc_locales>`.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @type {?string}
 		 * @default
@@ -84,12 +102,13 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 * The canvas resize policy determines how the canvas should be resized by Godot.
 		 *
 		 * ``0`` means Godot won't do any resizing. This is useful if you want to control the canvas size from
-		 * javascript code in your template.
+		 * JavaScript code in your template.
 		 *
 		 * ``1`` means Godot will resize the canvas on start, and when changing window size via engine functions.
 		 *
 		 * ``2`` means Godot will adapt the canvas size to match the whole browser window.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @type {number}
 		 * @default
@@ -102,14 +121,16 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 *
 		 * **Note**: :js:meth:`startGame <Engine.prototype.startGame>` will always add the ``--main-pack`` argument.
 		 *
+		 * @export
 		 * @memberof EngineConfig
-		 * @type {Array<string>}
+		 * @type {!Array<string>}
 		 * @default
 		 */
 		args: [],
 		/**
 		 * When enabled, the game canvas will automatically grab the focus when the engine starts.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @type {boolean}
 		 * @default
@@ -118,6 +139,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		/**
 		 * When enabled, this will turn on experimental virtual keyboard support on mobile.
 		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @type {boolean}
 		 * @default
@@ -125,6 +147,8 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		experimentalVK: false,
 		/**
 		 * The progressive web app service worker to install.
+		 *
+		 * @export
 		 * @memberof EngineConfig
 		 * @default
 		 * @type {string}
@@ -132,48 +156,79 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		serviceWorker: '',
 		/**
 		 * @ignore
-		 * @type {Array.<string>}
+		 * @export
+		 * @type {!Array<string>}
 		 */
 		persistentPaths: ['/userfs'],
 		/**
 		 * @ignore
-		 * @type {boolean}
-		 */
-		persistentDrops: false,
-		/**
-		 * @ignore
-		 * @type {Array.<string>}
+		 * @export
+		 * @type {!Array<string>}
 		 */
 		gdextensionLibs: [],
 		/**
 		 * @ignore
-		 * @type {Array.<string>}
+		 * @export
+		 * @type {!Object<string, number>}
 		 */
-		fileSizes: [],
+		fileSizes: {},
 		/**
 		 * @ignore
+		 * @export
 		 * @type {number}
 		 */
 		emscriptenPoolSize: 8,
 		/**
 		 * @ignore
+		 * @export
 		 * @type {number}
 		 */
 		godotPoolSize: 4,
 		/**
+		 * A MessagePort used to send debug messages when using protocol messageport://
+		 * @export
+		 * @memberof EngineConfig
+		 * @default
+		 * @type {?MessagePort}
+		 */
+		debugPort: null,
+		/**
+		 * The Process ID assigned to this instance (useful for debugging).
+		 * @memberof EngineConfig
+		 * @export
+		 * @default
+		 * @type {number}
+		 */
+		pid: 0,
+		/**
 		 * A callback function for handling Godot's ``OS.execute`` calls.
 		 *
-		 * This is for example used in the Web Editor template to switch between project manager and editor, and for running the game.
+		 * This is for example used in the Web Editor template to switch between Project Manager and editor, and for running the game.
 		 *
 		 * @callback EngineConfig.onExecute
 		 * @param {string} path The path that Godot's wants executed.
-		 * @param {Array.<string>} args The arguments of the "command" to execute.
+		 * @param {!Array<string>} args The arguments of the "command" to execute.
 		 */
 		/**
 		 * @ignore
-		 * @type {?function(string, Array.<string>)}
+		 * @export
+		 * @type {?function(string, !Array<string>):?number}
 		 */
 		onExecute: null,
+		/**
+		 * A callback function for handling Godot's ``OS.kill`` calls.
+		 *
+		 * This is for example used in the Web Editor template to forcefully terminate a running game instance.
+		 *
+		 * @callback EngineConfig.onTerminatePID
+		 * @param {number} pid The Process ID to terminate.
+		 */
+		/**
+		 * @ignore
+		 * @export
+		 * @type {?function(number)}
+		 */
+		onTerminatePID: null,
 		/**
 		 * A callback function for being notified when the Godot instance quits.
 		 *
@@ -184,6 +239,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		/**
 		 * @ignore
+		 * @export
 		 * @type {?function(number)}
 		 */
 		onExit: null,
@@ -201,6 +257,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		/**
 		 * @ignore
+		 * @export
 		 * @type {?function(number, number)}
 		 */
 		onProgress: null,
@@ -214,6 +271,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		 */
 		/**
 		 * @ignore
+		 * @export
 		 * @type {?function(...*)}
 		 */
 		onPrint: function () {
@@ -229,6 +287,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 		*/
 		/**
 		 * @ignore
+		 * @export
 		 * @type {?function(...*)}
 		 */
 		onPrintError: function (var_args) {
@@ -238,9 +297,9 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 
 	/**
 	 * @ignore
-	 * @struct
 	 * @constructor
-	 * @param {EngineConfig} opts
+	 * @struct
+	 * @param {?EngineConfig} opts
 	 */
 	function Config(opts) {
 		this.update(opts);
@@ -250,47 +309,18 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 
 	/**
 	 * @ignore
-	 * @param {EngineConfig} opts
+	 * @param {?EngineConfig} opts
 	 */
 	Config.prototype.update = function (opts) {
 		const config = opts || {};
-		// NOTE: We must explicitly pass the default, accessing it via
-		// the key will fail due to closure compiler renames.
-		function parse(key, def) {
-			if (typeof (config[key]) === 'undefined') {
-				return def;
-			}
-			return config[key];
-		}
-		// Module config
-		this.unloadAfterInit = parse('unloadAfterInit', this.unloadAfterInit);
-		this.onPrintError = parse('onPrintError', this.onPrintError);
-		this.onPrint = parse('onPrint', this.onPrint);
-		this.onProgress = parse('onProgress', this.onProgress);
-
-		// Godot config
-		this.canvas = parse('canvas', this.canvas);
-		this.renderingMethod = parse('renderingMethod', this.renderingMethod);
-		this.renderingDriver = parse('renderingDriver', this.renderingDriver);
-		this.executable = parse('executable', this.executable);
-		this.mainPack = parse('mainPack', this.mainPack);
-		this.streamPack = parse('streamPack', this.streamPack);
-		this.wgslCache = parse('wgslCache', this.wgslCache);
-		this.progressiveTextureMips = parse('progressiveTextureMips', this.progressiveTextureMips);
-		this.locale = parse('locale', this.locale);
-		this.canvasResizePolicy = parse('canvasResizePolicy', this.canvasResizePolicy);
-		this.persistentPaths = parse('persistentPaths', this.persistentPaths);
-		this.persistentDrops = parse('persistentDrops', this.persistentDrops);
-		this.experimentalVK = parse('experimentalVK', this.experimentalVK);
-		this.focusCanvas = parse('focusCanvas', this.focusCanvas);
-		this.serviceWorker = parse('serviceWorker', this.serviceWorker);
-		this.gdextensionLibs = parse('gdextensionLibs', this.gdextensionLibs);
-		this.fileSizes = parse('fileSizes', this.fileSizes);
-		this.emscriptenPoolSize = parse('emscriptenPoolSize', this.emscriptenPoolSize);
-		this.godotPoolSize = parse('godotPoolSize', this.godotPoolSize);
-		this.args = parse('args', this.args);
-		this.onExecute = parse('onExecute', this.onExecute);
-		this.onExit = parse('onExit', this.onExit);
+		const me = this;
+		Object.keys(cfg).forEach((key) => {
+			/**
+			 * @ignore
+			 * @suppress {checkTypes}
+			 */
+			me[key] = typeof (config[key]) === 'undefined' ? me[key] : config[key];
+		});
 	};
 
 	// Minimums for the built-in corpus, including the Mobile lightmap/uber
@@ -322,12 +352,13 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 	];
 
 	/** @ignore */
-	Config.prototype.negotiateRendering = async function (templateDrivers) {
-		const drivers = templateDrivers || ['opengl3']; // Old custom templates expose only WebGL2.
+	Config.prototype.negotiateRendering = async function (drivers, methods) {
+		const canUseCompatibility = drivers.includes('opengl3') && methods.includes('gl_compatibility');
 		let method = this.renderingMethod;
 		let driver = this.renderingDriver;
 		let methodArg = false;
 		let driverArg = false;
+		let headless = false;
 		const args = [];
 		for (let i = 0; i < this.args.length; i++) {
 			const arg = this.args[i];
@@ -342,15 +373,16 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 				driver = this.args[++i];
 				driverArg = true;
 			} else {
+				headless = headless || arg === '--headless';
 				args.push(arg);
 			}
 		}
 		if (methodArg && !driverArg) {
 			driver = ''; // A CLI method overrides the exported method/driver pair.
 		} else if (driverArg && !methodArg) {
-			method = driver === 'webgpu' ? 'forward_plus' : 'gl_compatibility';
+			method = driver === 'webgpu' ? (methods.includes('forward_plus') ? 'forward_plus' : 'mobile') : 'gl_compatibility';
 		}
-		if (driver === 'dummy' || method === 'dummy' || args.includes('--headless')) {
+		if (driver === 'dummy' || method === 'dummy' || headless) {
 			return { args: this.args, state: { 'requestedMethod': method, 'method': 'dummy', 'driver': 'dummy', 'reason': '' }, device: null };
 		}
 		function selected(chosenMethod, chosenDriver, reason, device) {
@@ -360,7 +392,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 				device: device,
 			};
 		}
-		if ((driver === 'opengl3' || method === 'gl_compatibility') && drivers.includes('opengl3')) {
+		if (canUseCompatibility && driver !== 'webgpu' && (driver === 'opengl3' || method === 'gl_compatibility') && Features.isWebGLAvailable(2)) {
 			return selected('gl_compatibility', 'opengl3', '', null);
 		}
 		let reason = 'This template does not include WebGPU.';
@@ -379,24 +411,29 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 				}
 				const features = optionalFeatures.filter((feature) => adapter['features']['has'](feature));
 				const device = await adapter['requestDevice']({ 'requiredLimits': limits, 'requiredFeatures': features });
-				const supported = (candidate) => device['limits']['maxBindGroups'] >= 4
+				const supported = (candidate) => methods.includes(candidate) && device['limits']['maxBindGroups'] >= 4
 					&& Object.entries(rdLimits[candidate]).every(([name, count]) => device['limits'][name] >= count);
-				if (method === 'forward_plus' && supported('forward_plus') && device['features']['has']('depth-clip-control')
-						&& gpu['wgslLanguageFeatures'] && gpu['wgslLanguageFeatures']['has']('readonly_and_readwrite_storage_textures')) {
-					return selected('forward_plus', 'webgpu', '', device);
+				const canUseForward = supported('forward_plus') && device['features']['has']('depth-clip-control')
+					&& gpu['wgslLanguageFeatures'] && gpu['wgslLanguageFeatures']['has']('readonly_and_readwrite_storage_textures');
+				const canUseMobile = supported('mobile');
+				if (method === 'mobile' && canUseMobile) {
+					return selected('mobile', 'webgpu', '', device);
 				}
-				if (supported('mobile')) {
-					return selected('mobile', 'webgpu', method === 'mobile' ? '' : 'Forward+ requirements were not met.', device);
+				if (canUseForward) {
+					return selected('forward_plus', 'webgpu', method === 'mobile' ? 'Mobile is unavailable on this template or device.' : '', device);
+				}
+				if (canUseMobile) {
+					return selected('mobile', 'webgpu', method === 'forward_plus' ? 'Forward+ is unavailable on this template or device.' : '', device);
 				}
 				device['destroy']();
-				reason = 'WebGPU device limits do not cover the built-in Mobile shader variants.';
+				reason = 'WebGPU device capabilities do not cover the compiled rendering methods.';
 			} catch (error) {
 				reason = `WebGPU device negotiation failed: ${error.message}`;
 			}
 		} else if (drivers.includes('webgpu')) {
 			reason = 'WebGPU is not available in this browser context.';
 		}
-		if (drivers.includes('opengl3') && Features.isWebGLAvailable(2)) {
+		if (canUseCompatibility && Features.isWebGLAvailable(2)) {
 			return selected('gl_compatibility', 'opengl3', reason, null);
 		}
 		throw new Error(`${reason} No WebGL2 fallback is available.`);
@@ -405,8 +442,9 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 	/**
 	 * @ignore
 	 * @param {string} loadPath
-	 * @param {Response} response
+	 * @param {!Response} response
 	 * @param {function(!Error)} onFailure
+	 * @return {!Object}
 	 */
 	Config.prototype.getModuleConfig = function (loadPath, response, onFailure) {
 		let r = response;
@@ -459,6 +497,7 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 	 * @param {function(number, string)} onProgress
 	 * @param {function()} onReady
 	 * @param {function(number, string)} onStartupExit
+	 * @return {!Object}
 	 */
 	Config.prototype.getGodotConfig = function (cleanup, onProgress, onReady, onStartupExit) {
 		// Try to find a canvas
@@ -488,17 +527,20 @@ const InternalConfig = function (initConfig) { // eslint-disable-line no-unused-
 
 		// Godot configuration.
 		return {
+			'pid': this.pid,
 			'canvas': this.canvas,
 			'canvasResizePolicy': this.canvasResizePolicy,
 			'locale': locale,
-			'persistentDrops': this.persistentDrops,
 			'virtualKeyboard': this.experimentalVK,
 			'godotPoolSize': this.godotPoolSize,
+			'emscriptenPoolSize': this.emscriptenPoolSize,
 			'focusCanvas': this.focusCanvas,
+			'debugPort': this.debugPort,
 			'onExecute': this.onExecute,
 			'onStartupProgress': onProgress,
 			'onFirstFrameReady': onReady,
 			'onStartupExit': onStartupExit,
+			'onTerminatePID': this.onTerminatePID,
 			'onExit': function (p_code) {
 				cleanup(p_code); // We always need to call the cleanup callback to free memory.
 				if (typeof (onExit) === 'function') {

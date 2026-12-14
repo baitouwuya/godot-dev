@@ -31,12 +31,12 @@
 #pragma once
 
 #include "editor_http_server.h"
+#include "web_asset_compressor.h"
 
 #include "editor/editor_node.h"
 #include "editor/editor_string_names.h"
 #include "editor/export/editor_export_platform.h"
 #include "main/splash.gen.h"
-#include "platform/web/export/web_asset_compressor.h"
 
 class ImageTexture;
 
@@ -97,7 +97,7 @@ class EditorExportPlatformWeb : public EditorExportPlatform {
 			splash = _load_icon_or_splash_image(splash_path, &err);
 		}
 		if (splash_path.is_empty() || err != OK || splash.is_null() || splash->is_empty()) {
-			return Ref<Image>(memnew(Image(boot_splash_png)));
+			return Ref<Image>(memnew(Image(boot_splash_png, sizeof(boot_splash_png))));
 		}
 		return splash;
 	}
@@ -111,6 +111,7 @@ class EditorExportPlatformWeb : public EditorExportPlatform {
 
 	Error _export_project(const Ref<EditorExportPreset> &p_preset, int p_debug_flags);
 	WebAssetCompressor::Config _get_asset_compression_config(const Ref<EditorExportPreset> &p_preset) const;
+	WebAssetCompressor _make_asset_compressor(const Ref<EditorExportPreset> &p_preset) const;
 	Error _launch_browser(const String &p_bind_host, uint16_t p_bind_port, bool p_use_tls);
 	Error _start_server(const String &p_bind_host, uint16_t p_bind_port, bool p_use_tls);
 	Error _stop_server();
@@ -129,7 +130,7 @@ public:
 	virtual bool has_valid_project_configuration(const Ref<EditorExportPreset> &p_preset, String &r_error) const override;
 	virtual List<String> get_binary_extensions(const Ref<EditorExportPreset> &p_preset) const override;
 	virtual Error export_project(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, BitField<EditorExportPlatform::DebugFlags> p_flags = 0, bool p_notify = true) override;
-	virtual Error transform_export_file(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, const String &p_type, const HashSet<String> &p_features, Vector<uint8_t> &r_data) override;
+	virtual Error transform_export_file(const Ref<EditorExportPreset> &p_preset, bool p_debug, const SaveFileInfo &p_info, const HashSet<String> &p_features, Vector<uint8_t> &r_data) override;
 
 	virtual bool poll_export() override;
 	virtual int get_options_count() const override;
@@ -147,7 +148,7 @@ public:
 	virtual void resolve_platform_feature_priorities(const Ref<EditorExportPreset> &p_preset, HashSet<String> &p_features) override {
 	}
 
-	String get_debug_protocol() const override { return "ws://"; }
+	virtual String get_debug_protocol() const override;
 
 	virtual void initialize() override;
 	~EditorExportPlatformWeb();

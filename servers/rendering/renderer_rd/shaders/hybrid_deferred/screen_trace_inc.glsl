@@ -19,7 +19,8 @@ vec2 screen_pixel(vec4 clip) {
 	return vec2(gi.region.xy) + (clip.xy / clip.w * 0.5 + 0.5) * vec2(gi.region.zw);
 }
 
-ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 normal, bool diffuse, out float clear_until) {
+ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 world_normal, vec3 world_ray,
+		bool diffuse, out float clear_until) {
 	// History supplies radiance, not visibility. Even on a cut the current
 	// depth pyramid can establish that an opaque crossing blocks the sky.
 	// Keep the same ray origin and distance parameter as the cache DDA.
@@ -28,9 +29,9 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 	clear_until = 0.0;
 	bool clear_prefix = true;
 	float offset = cache_bias(0);
-	vec3 world_ray = mat3(gi.inverse_view) * direction;
-	uvec4 source = texelFetch(geometry, source_pixel, 0);
-	vec3 start = position + normal * offset;
+	mat3 view_rotation = transpose(mat3(gi.inverse_view));
+	vec3 direction = view_rotation * world_ray;
+	vec3 start = position + (view_rotation * world_normal) * offset;
 	vec4 origin = gi.projection * vec4(start, 1.0);
 	vec4 slope = gi.projection * vec4(direction, 0.0);
 	vec2 movement = slope.xy * origin.w - origin.xy * slope.w;
@@ -39,7 +40,7 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 	int level = min(max_level, 3);
 	ivec2 base_size = textureSize(hiz, 0);
 	float t = 0.0;
-	int max_steps = diffuse ? 36 : 48;
+	int max_steps = diffuse ? 24 : 44;
 	for (int step_index = 0; step_index < max_steps && t < gi.settings.x; ++step_index) {
 		vec4 clip = origin + t * slope;
 		if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
@@ -50,15 +51,23 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 		if (!gi_inside(pixel)) {
 			break;
 		}
-		ivec2 mip_size = max(base_size >> level, ivec2(1));
-		ivec2 cell = min(pixel >> level, mip_size - 1);
-		float scene_depth = texelFetch(hiz, cell, level).r;
 		float ray_depth = clip.z / clip.w;
-		// If the entry is already behind the conservative maximum, descend
-		// without solving the two exit crossings for this cell.
-		if (level > 0 && scene_depth > 0.0 && ray_depth <= scene_depth) {
+		ivec2 mip_size;
+		ivec2 cell;
+		float scene_depth;
+		// Descending does not change t, the projected pixel or the clip
+		// tests. Charge every fetch against the original traversal budget.
+		for (;;) {
+			mip_size = max(base_size >> level, ivec2(1));
+			cell = min(pixel >> level, mip_size - 1);
+			scene_depth = texelFetch(hiz, cell, level).r;
+			if (level == 0 || scene_depth <= 0.0 || ray_depth > scene_depth) {
+				break;
+			}
+			if (++step_index >= max_steps) {
+				return ScreenHit(vec3(0.0), gi.settings.x, 0.0);
+			}
 			--level;
-			continue;
 		}
 		ivec2 lower = cell << level;
 		ivec2 upper = mix((cell + 1) << level, base_size, equal(cell + 1, mip_size));
@@ -77,15 +86,14 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 			if (pixel != source_pixel) {
 				uvec4 surface = texelFetch(geometry, pixel, 0);
 				if (!gi_valid(surface) && ray_depth >= scene_depth && end_depth <= scene_depth && direction.z < 0.0) {
-					// Forward-only depth is still an opaque crossing, even though
-					// it has no deferred normal or reprojectable lighting.
+					// Depth without a usable prepass normal still occludes.
 					float hit_t = (gi_position(pixel, scene_depth).z - start.z) / direction.z;
 					return ScreenHit(vec3(0.0), clamp(hit_t, t, end), 0.0);
 				}
 				vec3 hit_normal = gi_normal(surface);
 				if (gi_valid(surface) && gi_depth(surface) == scene_depth && dot(hit_normal, world_ray) < -0.02) {
 					vec3 target = gi_position(pixel, scene_depth);
-					vec3 target_normal = transpose(mat3(gi.inverse_view)) * hit_normal;
+					vec3 target_normal = view_rotation * hit_normal;
 					// Intersect the texel's tangent plane inside this ray segment.
 					// A ray already behind the surface is not a new intersection.
 					float hit_t = dot(target_normal, target - start) / dot(target_normal, direction);
@@ -93,14 +101,16 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 					// tangent. A crossing created solely by the normal bias is not
 					// an occluder. A real facing riser has positive separation.
 					float separation = dot(target_normal, position - target);
-					bool self = all(equal(source.xy, surface.xy)) && (separation <= 0.0 ||
-							(dot(gi_normal(source), hit_normal) > 0.95 && separation < offset));
+					bool same_owner = gi_has_owner(source) && all(equal(source.xy, surface.xy));
+					bool same_plane = dot(world_normal, hit_normal) > 0.95 && abs(separation) < offset;
+					bool self = (same_owner && separation <= 0.0) ||
+							(same_plane && gi_spatial_match(source.xy, gi_dynamic(source), surface));
 					if (!self && hit_t >= t - 1e-5 && hit_t <= end) {
 						hit_t = max(hit_t, t);
 						vec2 prev_uv = gi_previous_uv(pixel, texelFetch(velocity, pixel, 0).xy);
 						ivec2 prev_pixel = gi_previous_pixel(prev_uv, 1);
 						bool depth_motion;
-						if (gi.state.y != 0u && gi_inside(prev_pixel) &&
+						if (gi_has_owner(surface) && gi.state.y != 0u && gi_inside(prev_pixel) &&
 								gi_reprojection_valid(pixel, surface, prev_uv, prev_pixel,
 										texelFetch(previous_geometry, prev_pixel, 0), previous_geometry, depth_motion)) {
 							vec2 edge = min(gi_uv(sample_pixel), 1.0 - gi_uv(sample_pixel));
@@ -125,7 +135,9 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 			clear_until = min(end, cache_pitch(0));
 		}
 		t = end + max(1e-5, end * 1e-5);
-		level = min(max_level, level + 1);
+		// An empty parent can be tested directly after a sky cell. A
+		// nonempty ancestor still has to descend before skipping any span.
+		level = min(max_level, level + (scene_depth == 0.0 ? 2 : 1));
 	}
 	return ScreenHit(vec3(0.0), gi.settings.x, 0.0);
 }
@@ -133,12 +145,12 @@ ScreenHit screen_trace(ivec2 source_pixel, vec3 position, vec3 direction, vec3 n
 // A screen crossing is a point measurement, even when it has no velocity
 // or usable history. A nearly tangent ray may miss the snapped cache plane.
 // Recover only outgoing radiance on the visible side at the contact itself.
-vec3 screen_contact_radiance(vec3 contact, vec3 ray) {
+vec4 screen_contact_radiance(vec3 contact, vec3 ray) {
 	ivec3 cell;
 	vec3 local;
 	int c = cache_resident_cell(contact, cell, local);
 	if (c < 0) {
-		return vec3(0.0);
+		return vec4(0.0);
 	}
 	ivec3 base = cache_address(cell, c);
 	for (int side = 0; side < 2; ++side) {
@@ -152,50 +164,52 @@ vec3 screen_contact_radiance(vec3 contact, vec3 ray) {
 		float gap = dot(n, local) - cache_plane_offset(plane);
 		if (dot(n, ray) < 0.0 && abs(gap) <= 0.5 / 32.0) {
 			vec4 value = texelFetch(cache_radiance, addr, 0);
-			return value.a > 0.0 ? value.rgb : vec3(0.0);
+			if (value.a > 0.0) {
+				return value;
+			}
 		}
 	}
-	return vec3(0.0);
+	return vec4(0.0);
 }
 
-// Alpha is coverage for reflection-probe/sky fallback. The diffuse estimator
-// includes sky immediately; reflection falls through to clustered IBL on a miss.
-vec4 hybrid_trace(ivec2 pixel, vec3 position, vec3 world_normal, vec3 world_direction, bool diffuse, out float hit_distance) {
-	mat3 view_rotation = transpose(mat3(gi.inverse_view));
+// RGB is local, premultiplied outgoing radiance. Alpha is geometric coverage.
+// The unmeasured part of that coverage needs a local estimate, never sky.
+vec4 hybrid_trace(ivec2 pixel, uvec4 source, vec3 position, vec3 world_normal, vec3 world_direction, bool diffuse,
+		out float hit_distance, out float missing) {
 	float clear_until;
-	ScreenHit screen = screen_trace(pixel, position, view_rotation * world_direction,
-			view_rotation * world_normal, diffuse, clear_until);
+	ScreenHit screen = screen_trace(pixel, source, position, world_normal, world_direction, diffuse, clear_until);
 	hit_distance = screen.distance;
+	missing = 0.0;
 	if (screen.confidence >= 1.0) {
 		return vec4(screen.radiance, 1.0);
 	}
 	vec3 world = (gi.inverse_view * vec4(position, 1.0)).xyz;
 	bool blocked = screen.distance < gi.settings.x;
-	// Do not source lighting a whole voxel *behind* an opaque crossing.
-	// A fitted plane can miss the exact segment by its rounding interval.
+	// Do not borrow light behind an opaque crossing. Allow half an offset quantum.
 	float trace_end = min(gi.settings.x, screen.distance + cache_pitch(0) * (0.5 / 32.0));
 	CacheHit hit = cache_trace(world, world_normal, world_direction, trace_end, 0, clear_until);
-	if (blocked && screen.confidence > 0.0 && hit.opacity > 0.0 && hit.distance + hit.pitch < screen.distance) {
-		// Keep the visible part of a reprojected surface behind a closer
-		// translucent layer. The cache has already premultiplied its layers.
-		hit_distance = hit.distance;
-		return vec4(hit.radiance + screen.radiance * (1.0 - hit.opacity), 1.0);
-	}
-	if (screen.confidence < 0.5 && hit.opacity > 0.0) {
+	missing = max(hit.opacity - hit.measured, 0.0);
+	if (hit.opacity > 0.0) {
 		hit_distance = hit.distance;
 	}
-	// Losing history changes our radiance estimate, not the visibility of
-	// the sky. A confirmed screen crossing owns all remaining transmittance.
-	if (blocked && hit.opacity == 0.0 && screen.confidence > 0.0) {
-		return vec4(screen.radiance, 1.0);
+	if (!blocked) {
+		return vec4(hit.radiance, hit.opacity);
 	}
-	float coverage = blocked ? 1.0 : hit.opacity;
-	vec3 outgoing = hit.radiance;
-	if (blocked && screen.confidence == 0.0 && hit.opacity < 1.0) {
+	if (screen.confidence > 0.0) {
+		if (hit.opacity > 0.0 && hit.distance + hit.pitch < screen.distance) {
+			// A distinct nearer layer owns its share of transmittance.
+			return vec4(hit.radiance + screen.radiance * (1.0 - hit.opacity), 1.0);
+		}
+		// Both sources describe this crossing. Only cross-fade measured mass.
+		missing = 0.0;
+		return vec4(hit.radiance * (1.0 - screen.confidence) +
+				screen.radiance * (1.0 - hit.measured * (1.0 - screen.confidence)), 1.0);
+	}
+	if (hit.opacity < 1.0) {
 		vec3 contact = world + world_normal * cache_bias(0) + world_direction * screen.distance;
-		outgoing += screen_contact_radiance(contact, world_direction) * (1.0 - hit.opacity);
-	} else if (diffuse && coverage < 1.0) {
-		outgoing += cache_sky_miss(world_direction) * (1.0 - coverage);
+		vec4 value = screen_contact_radiance(contact, world_direction);
+		missing += (1.0 - hit.opacity) * (1.0 - value.a);
+		hit.radiance += value.rgb * (1.0 - hit.opacity);
 	}
-	return vec4(mix(outgoing, screen.radiance, screen.confidence), diffuse ? 1.0 : coverage);
+	return vec4(hit.radiance, 1.0);
 }

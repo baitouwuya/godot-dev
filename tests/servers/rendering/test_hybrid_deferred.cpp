@@ -32,10 +32,11 @@
 
 TEST_FORCE_LINK(test_hybrid_deferred)
 
-#ifdef RD_ENABLED
+#if defined(RD_ENABLED) && defined(FORWARD_RD_ENABLED)
 
 #include "core/os/os.h"
 #include "scene/main/viewport.h"
+#include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_device_preflight.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/radiance_gi.h"
@@ -46,7 +47,23 @@ struct RadianceCacheTestAccess {
 	static void schedule(RadianceCache &r_cache) {
 		r_cache.frame++;
 		r_cache._schedule_brick_jobs();
+		r_cache._schedule_rolling_relight();
 	}
+	static bool lighting_frame(RadianceCache &r_cache, float p_sky_energy, float p_exposure, const AABB &p_region, RID p_light = RID(), const Vector3 &p_light_energy = Vector3(), const AABB &p_light_bounds = AABB(), bool p_directional = false) {
+		r_cache.frame++;
+		const bool changed = p_light.is_valid() && r_cache._track_light(p_light, p_light_energy, p_light_bounds, p_directional);
+		const bool reset = r_cache._update_lighting_history(RID(), p_sky_energy, Vector3(), p_exposure, p_region, changed);
+		r_cache.cache_exposure = p_exposure;
+		r_cache.ready = true;
+		return reset;
+	}
+	static void fill_bricks(RadianceCache &r_cache) {
+		for (auto &brick : r_cache.bricks) {
+			brick.occupants = 1;
+			brick.invalidate = false;
+		}
+	}
+	static uint32_t recovery_remaining(const RadianceCache &p_cache) { return p_cache.relight_recovery_remaining; }
 	static const auto &brick(const RadianceCache &p_cache, uint32_t p_slot) { return p_cache.bricks[p_slot]; }
 	static uint32_t job(const RadianceCache &p_cache, uint32_t p_slot) { return p_cache.jobs[p_slot]; }
 };
@@ -57,11 +74,130 @@ namespace TestHybridDeferred {
 
 using namespace RendererRD;
 
+TEST_CASE("[HybridDeferred] Octmap decoding applies energy, intensity and exposure exactly once") {
+	constexpr float exposure = 450.0f / 3072007.0f;
+	constexpr float intensity = 22500.0f;
+	constexpr float brightness = exposure * intensity;
+	for (float encoding : { 1.0f, 0.5f }) { // Clustered and Mobile octmaps.
+		const auto sample = [encoding](float p_energy, float p_intensity, float p_exposure, float p_bake) {
+			return encoding * p_bake * SkyRD::radiance_scale(p_energy, p_intensity, p_exposure, encoding, p_bake);
+		};
+		CHECK(Math::is_equal_approx(sample(1, intensity, exposure, brightness), brightness));
+		CHECK(Math::is_equal_approx(sample(2, intensity, exposure, brightness), 2 * brightness));
+		CHECK(Math::is_equal_approx(sample(1, intensity, 2 * exposure, brightness), 2 * brightness));
+		CHECK(Math::is_equal_approx(sample(1, 2 * intensity, exposure, brightness), 2 * brightness));
+		CHECK(Math::is_equal_approx(sample(1, intensity, 2 * exposure, 2 * brightness), 2 * brightness));
+		CHECK(Math::is_equal_approx(sample(1, 2 * intensity, exposure, 2 * brightness), 2 * brightness));
+		CHECK(Math::is_equal_approx(sample(1, 1, 1, 0.00001f), 1.0f));
+		CHECK(sample(0, intensity, exposure, brightness) == 0.0f);
+		CHECK(SkyRD::radiance_scale(1, intensity, exposure, encoding, 0) == 0.0f);
+	}
+}
+
+TEST_CASE("[HybridDeferred] Lighting cuts discard exposed history and accelerate one relight sweep") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	const AABB region(Vector3(), Vector3(128, 128, 128));
+	const RID sun = RID::from_uint64(1);
+	constexpr float day_exposure = 450.0f / 3072007.0f;
+	constexpr float night_exposure = 250000.0f / 3072007.0f;
+	auto update = [&](float p_sun, float p_sky, float p_exposure) {
+		return RadianceCacheTestAccess::lighting_frame(*cache.ptr(), p_sky, p_exposure, region, sun, Vector3(p_sun, p_sun, p_sun), AABB(), true);
+	};
+	CHECK_FALSE(update(75000, 22500, day_exposure));
+	CHECK_FALSE(update(75000, 22500, 1.25f * day_exposure));
+	CHECK_EQ(cache->get_frame().exposure_ratio, doctest::Approx(1.25f));
+	CHECK(update(3, 0.9f, night_exposure));
+	CHECK_EQ(cache->get_frame().exposure_ratio, 1.0f);
+	CHECK_FALSE(update(3, 0.9f, night_exposure));
+
+	RadianceCacheTestAccess::fill_bricks(*cache.ptr());
+	for (int i = 0; i < RadianceCache::BRICKS / RadianceCache::RELIGHT_BUDGET; i++) {
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+		CHECK_EQ(cache->get_frame().counts[2], RadianceCache::RELIGHT_BUDGET);
+	}
+	CHECK_EQ(RadianceCacheTestAccess::recovery_remaining(*cache.ptr()), 0u);
+	RadianceCacheTestAccess::schedule(*cache.ptr());
+	CHECK_EQ(cache->get_frame().counts[2], 24u);
+	CHECK(update(75000, 22500, day_exposure));
+	CHECK_EQ(cache->get_frame().exposure_ratio, 1.0f);
+}
+
+TEST_CASE("[HybridDeferred] Lighting history detects accumulated source drift and distinguishes light toggles from scroll") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	const AABB region(Vector3(), Vector3(128, 128, 128));
+	const RID lamp = RID::from_uint64(1);
+	const AABB lamp_bounds(Vector3(2, 2, 2), Vector3(1, 1, 1));
+	auto update = [&](float p_sky, float p_exposure, const AABB &p_region, float p_lamp) {
+		return RadianceCacheTestAccess::lighting_frame(*cache.ptr(), p_sky, p_exposure, p_region,
+				p_lamp == 0.0f ? RID() : lamp, Vector3(p_lamp, p_lamp, p_lamp), lamp_bounds);
+	};
+	CHECK_FALSE(update(100, 1, region, 0));
+	CHECK_FALSE(update(80, 1, region, 0));
+	CHECK_FALSE(update(60, 1, region, 0));
+	CHECK(update(49, 1, region, 0));
+	CHECK(update(49, 4, region, 0)); // Large exposure-only cut.
+	CHECK(update(49, 4, region, 1));
+	CHECK_FALSE(update(49, 4, region, 0.75f));
+	CHECK(update(49, 4, region, 0.49f)); // Local-light-only drift.
+	CHECK(update(49, 4, region, 0));
+	CHECK(update(49, 4, region, 1));
+	const AABB scrolled(Vector3(16, 0, 0), region.size);
+	CHECK_FALSE(update(49, 4, scrolled, 0));
+	CHECK_FALSE(update(49, 4, region, 1));
+	CHECK(update(49, 0, region, 1));
+	CHECK_FALSE(update(49, 0, region, 1));
+	CHECK_EQ(cache->get_frame().exposure_ratio, 1.0f);
+	CHECK(update(49, 4, region, 1));
+	CHECK_EQ(cache->get_frame().exposure_ratio, 1.0f);
+}
+
+TEST_CASE("[HybridDeferred] A shader swap cannot cancel the cache material revision") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	LocalVector<AABB> regions;
+	cache->prepare_world_region_query(RID::from_uint64(1), Vector3(), regions);
+	const AABB bounds(Vector3(2.25, 2.25, 2.25), Vector3(0.5, 0.5, 0.5));
+	auto submit = [&](uint64_t p_content, uint64_t p_material) {
+		RendererSceneRender::WorldRegionResult result;
+		const uint64_t version = RadianceCache::combine_material_revision(p_content, p_material);
+		result.geometry.push_back({ RID::from_uint64(2), nullptr, bounds, version, 1, false });
+		cache->submit(std::move(result), 1);
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+	};
+	submit(1, 2);
+	CHECK_EQ(cache->get_captures().size(), RadianceCache::CASCADES);
+	submit(1, 2);
+	CHECK(cache->get_captures().is_empty());
+	// The old additive key was 3 for both pairs.
+	submit(2, 1);
+	CHECK_EQ(cache->get_captures().size(), RadianceCache::CASCADES);
+	submit(2, 2);
+	CHECK_EQ(cache->get_captures().size(), RadianceCache::CASCADES);
+}
+
 TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	using namespace HybridGPU;
+	using Shader = RendererSceneRenderImplementation::SceneShaderForwardClustered;
+	Shader::ShaderSpecialization specialization = {};
+	specialization.use_lightmap_specular = true;
+	CHECK_EQ(specialization.packed_1, 1u << 6);
+	specialization.material_feedback = true;
+	CHECK_EQ(specialization.packed_1, (1u << 6) | (1u << 7));
+	specialization.hybrid_route_mask = true;
+	CHECK_EQ(specialization.packed_1, (1u << 6) | (1u << 7) | (1u << 8));
+	CHECK_EQ(specialization.packed_0, 0u);
+	CHECK_EQ(specialization.packed_2, 0u);
+
 	CHECK_EQ(sizeof(Metadata), 16);
 	CHECK_EQ(offsetof(Metadata, flags), 12);
+	CHECK_EQ(LIGHTING_RADIANCE, 1u);
+	CHECK_EQ(LIGHTING_NO_OMNI, 2u);
+	CHECK_EQ(LIGHTING_NO_SPOT, 4u);
+	CHECK_EQ(LIGHTING_NO_PROBES, 8u);
 	CHECK_EQ(sizeof(LightingPushConstant), 32);
+	CHECK_EQ(offsetof(LightingPushConstant, flags), 4);
 	CHECK_EQ(offsetof(LightingPushConstant, max_trace_distance), 16);
 	CHECK_EQ(offsetof(LightingPushConstant, sc_packed_1), 28);
 	CHECK_EQ(sizeof(LightingUniforms), 208);
@@ -73,11 +209,16 @@ TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	CHECK_EQ(offsetof(RadianceGIUniforms, settings), 352);
 	CHECK_EQ(offsetof(RadianceGIUniforms, state), 368);
 	CHECK_EQ(offsetof(RadianceGIUniforms, eye_offset), 384);
-	CHECK_EQ(sizeof(CacheVoxel), 352);
-	CHECK_EQ(offsetof(CacheVoxel, records), 32);
-	CHECK_EQ(offsetof(CacheVoxel, record_layers), 288);
-	CHECK_EQ(sizeof(CacheCapture), 5767184);
-	CHECK_EQ(offsetof(CacheCapture, voxels), 16);
+	CHECK_EQ(sizeof(CacheVoxel), 336);
+	CHECK_EQ(offsetof(CacheVoxel, records), 16);
+	CHECK_EQ(offsetof(CacheVoxel, record_layers), 272);
+	CHECK_EQ(sizeof(CacheCapture), 7602256);
+	CHECK_EQ(offsetof(CacheCapture, voxels), 80);
+	CHECK_EQ(offsetof(CacheVoxel, spill_head), 4);
+	CHECK_EQ(offsetof(CacheCapture, spill), 5505104);
+	CHECK_EQ(sizeof(CacheSpill), 32);
+	CHECK_EQ(offsetof(CacheSpill, layers), 16);
+	CHECK_EQ(offsetof(CacheSpill, next), 20);
 	CHECK_EQ(sizeof(CacheLight), 96);
 	CHECK_EQ(offsetof(CacheLight, type_mask), 80);
 	CHECK_EQ(sizeof(CacheIrradiance), 16);
@@ -123,6 +264,13 @@ TEST_CASE("[HybridDeferred] Clustered pipeline identities distinguish colliding 
 	first.cull_mode = RD::POLYGON_CULL_DISABLED;
 	first.primitive_type = RSE::PRIMITIVE_POINTS;
 	first.version = Shader::PIPELINE_VERSION_DEPTH_PASS;
+	Key wide = first;
+	wide.vertex_format_id = int64_t(1) << 32;
+	CHECK_FALSE(first == wide);
+	wide = first;
+	wide.framebuffer_format_id = int64_t(1) << 32;
+	CHECK_FALSE(first == wide);
+
 	Key second = first;
 	// Changing these two specialization words produces an exact 32-bit Murmur collision.
 	second.shader_specialization.packed_0 = 1;
@@ -161,11 +309,19 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	TestDevice device;
 	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 6;
 	device.limits[RD::LIMIT_MAX_BOUND_UNIFORM_SETS] = 4;
-	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = 400;
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 59;
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 60;
+	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes() - 1;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("scene uniform buffer"));
+	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes();
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 66;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 67;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 60;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 67;
+	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET] = 11;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
+	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET] = 12;
+	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE] = 12;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
+	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE] = 13;
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
 	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 5;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("color attachments"));
@@ -176,19 +332,27 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	device.storage_barriers = false;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("storage texture barriers"));
 	device.storage_barriers = true;
+	device.limits[RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE] = 3;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("four storage images"));
+	device.limits[RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE] = 4;
+	device.limits[RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET] = 4;
+	device.limits[RD::LIMIT_MAX_TEXTURE_ARRAY_LAYERS] = 8;
+	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
 	device.unsupported_format = RD::DATA_FORMAT_R32_SFLOAT;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("resolved depth"));
 	device.unsupported_format = RD::DATA_FORMAT_MAX;
 
 	device.api = "D3D12";
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 70;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 77;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("SRVs"));
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 71;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 78;
 	device.limits[RD::LIMIT_MAX_PUSH_CONSTANT_SIZE] = 0;
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
 	device.api = "Metal";
 	device.limits[RD::LIMIT_MAX_PUSH_CONSTANT_SIZE] = 32;
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 42;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 48;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 49;
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
 	device.api = "Vulkan";
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
@@ -282,7 +446,7 @@ TEST_CASE("[HybridDeferred] Cache dirtiness follows geometry changes and removal
 
 	prepare();
 	submit(1);
-	CHECK(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupied);
+	CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupants, 1);
 	RadianceCacheTestAccess::schedule(*cache.ptr());
 	CHECK(cache->get_captures().is_empty());
 
@@ -296,7 +460,7 @@ TEST_CASE("[HybridDeferred] Cache dirtiness follows geometry changes and removal
 
 	prepare();
 	cache->submit({}, 4);
-	CHECK_FALSE(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupied);
+	CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupants, 0);
 	CHECK_GT(RadianceCacheTestAccess::brick(*cache.ptr(), slot).dirty_since, 0);
 	RadianceCacheTestAccess::schedule(*cache.ptr());
 	CHECK(cache->get_captures().is_empty());
@@ -309,6 +473,7 @@ TEST_CASE("[HybridDeferred] Cache dirtiness follows geometry changes and removal
 	both.geometry.push_back({ geometry, nullptr, bounds, 1, 1, false });
 	both.geometry.push_back({ neighbor, nullptr, bounds, 1, 1, false });
 	cache->submit(std::move(both), 5);
+	CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupants, 2);
 	RadianceCacheTestAccess::schedule(*cache.ptr());
 
 	prepare();
@@ -316,12 +481,81 @@ TEST_CASE("[HybridDeferred] Cache dirtiness follows geometry changes and removal
 	moved.geometry.push_back({ geometry, nullptr, AABB(bounds.position + Vector3(2, 0, 0), bounds.size), 1, 1, false });
 	moved.geometry.push_back({ neighbor, nullptr, bounds, 1, 1, false });
 	cache->submit(std::move(moved), 6);
-	CHECK(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupied);
+	CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), slot).occupants, 1);
 	CHECK_FALSE(RadianceCacheTestAccess::brick(*cache.ptr(), slot).invalidate);
 	CHECK_GT(RadianceCacheTestAccess::brick(*cache.ptr(), slot).dirty_since, 0);
 	RadianceCacheTestAccess::schedule(*cache.ptr());
 	CHECK_NE(RadianceCacheTestAccess::job(*cache.ptr(), slot) & 255u, 0u);
 	CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), slot) & 0x100u, 0u);
+}
+
+TEST_CASE("[HybridDeferred] Incremental cache membership survives scroll, deformation and removal") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	const RID scenario = RID::from_uint64(1);
+	const AABB fixed(Vector3(0.25, 0.25, 0.25), Vector3(0.5, 0.5, 0.5));
+	const AABB edge(Vector3(8.25, 0.25, 0.25), fixed.size);
+	for (uint64_t frame = 1; frame <= 6; frame++) {
+		LocalVector<AABB> regions;
+		const bool scrolled = frame >= 2 && frame <= 4;
+		cache->prepare_world_region_query(scenario, Vector3(scrolled ? 2 : 0, 0, 0), regions);
+		for (uint32_t c = 1; c < regions.size(); c++) {
+			CHECK(regions[c].encloses(regions[c - 1]));
+		}
+		RendererSceneRender::WorldRegionResult result;
+		if (frame < 6) {
+			result.geometry.push_back({ RID::from_uint64(2), nullptr, fixed, 1, 1, frame == 3 });
+			result.geometry.push_back({ RID::from_uint64(3), nullptr, edge, 1, 1, false });
+		}
+		cache->submit(std::move(result), frame);
+		const auto &center = RadianceCacheTestAccess::brick(*cache.ptr(), 0);
+		const auto &outer = RadianceCacheTestAccess::brick(*cache.ptr(), 4);
+		CHECK_EQ(center.occupants, int(frame < 6));
+		CHECK_EQ(outer.occupants, int(scrolled));
+		CHECK_EQ(center.dirty_since != 0, frame == 1 || frame == 3 || frame == 6);
+		CHECK_EQ(outer.dirty_since != 0, frame == 2);
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+		if (frame == 4 || frame == 5 || frame == 6) {
+			CHECK(cache->get_captures().is_empty());
+		}
+	}
+}
+
+TEST_CASE("[HybridDeferred] Dense captures leave a rolling relight budget for resident neighbors") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	const AABB bounds(Vector3(-7.75, -7.75, -7.75), Vector3(15.5, 15.5, 15.5));
+	for (uint64_t frame = 1; frame <= 3; frame++) {
+		LocalVector<AABB> regions;
+		cache->prepare_world_region_query(RID::from_uint64(1), Vector3(), regions);
+		RendererSceneRender::WorldRegionResult result;
+		result.geometry.push_back({ RID::from_uint64(2), nullptr, bounds, 1, 1, false });
+		cache->submit(std::move(result), frame);
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+		REQUIRE_EQ(cache->get_captures().size(), RadianceCache::CAPTURE_BUDGET);
+		const uint32_t count = cache->get_frame().counts[2];
+		REQUIRE_LE(count, RadianceCache::RELIGHT_BUDGET);
+		CHECK_EQ(count, frame == 1 ? 16u : frame == 2 ? 32u : 40u);
+		for (uint32_t slot = 0; slot < count; slot++) {
+			const uint32_t brick = RadianceCacheTestAccess::job(*cache.ptr(), RadianceCache::BRICKS + slot);
+			REQUIRE_LT(brick, RadianceCache::BRICKS);
+			const uint32_t job = RadianceCacheTestAccess::job(*cache.ptr(), brick);
+			CHECK_EQ(job >> 16, slot + 1); // Each brick is relit exactly once.
+			CHECK_EQ((job & 255u) != 0, slot < RadianceCache::CAPTURE_BUDGET);
+		}
+		// A bounce may query any hit brick, not just the relight list. An
+		// unscheduled brick must never alias a previous frame's direct slot.
+		uint32_t mapped = 0;
+		for (uint32_t brick = 0; brick < RadianceCache::BRICKS; brick++) {
+			const uint32_t slot = RadianceCacheTestAccess::job(*cache.ptr(), brick) >> 16;
+			if (slot != 0) {
+				REQUIRE_LE(slot, count);
+				CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), RadianceCache::BRICKS + slot - 1), brick);
+				mapped++;
+			}
+		}
+		CHECK_EQ(mapped, count);
+	}
 }
 
 TEST_CASE("[HybridDeferred] Dirty bricks keep their priority across capture budgets") {
@@ -357,6 +591,40 @@ TEST_CASE("[HybridDeferred] Dirty bricks keep their priority across capture budg
 	}
 }
 
+TEST_CASE("[HybridDeferred] Cache ignores sub-voxel jitter but captures cumulative drift") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	const RID scenario = RID::from_uint64(1);
+	const RID geometry = RID::from_uint64(2);
+	const AABB base(Vector3(2.25, 2.25, 2.25), Vector3(0.3, 0.3, 0.3));
+	const uint32_t fine = 1 + 8 + 64; // Cascade 0, brick (1,1,1).
+	const uint32_t coarse = 3 * 512; // Cascade 3, brick (0,0,0).
+	LocalVector<AABB> regions;
+	auto step = [&](const AABB &p_bounds, uint64_t p_pass) {
+		regions.clear();
+		cache->prepare_world_region_query(scenario, Vector3(), regions);
+		RendererSceneRender::WorldRegionResult result;
+		result.geometry.push_back({ geometry, nullptr, p_bounds, 1, 1, false });
+		cache->submit(std::move(result), p_pass);
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+	};
+
+	step(base, 1);
+	CHECK_EQ(cache->get_captures().size(), RadianceCache::CASCADES);
+
+	// Sub-quantum physics jitter (< 1/8 finest voxel = 3.125 cm) must not recapture.
+	step(AABB(base.position + Vector3(0.01, 0, 0), base.size), 2);
+	CHECK(cache->get_captures().is_empty());
+	step(AABB(base.position + Vector3(-0.01, 0.005, 0), base.size), 3);
+	CHECK(cache->get_captures().is_empty());
+
+	// Cumulative drift of 4 cm (> 3.125 cm, < 6.25 cm) recaptures cascade 0 only.
+	step(AABB(base.position + Vector3(0.04, 0, 0), base.size), 4);
+	CHECK_EQ(cache->get_captures().size(), 1);
+	CHECK_EQ(cache->get_captures()[0].brick, fine);
+	CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), coarse).dirty_since, 0);
+}
+
 } // namespace TestHybridDeferred
 
-#endif // RD_ENABLED
+#endif // RD_ENABLED && FORWARD_RD_ENABLED

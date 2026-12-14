@@ -4,12 +4,13 @@
 #include "core/io/compression.h"
 #include "core/os/mutex.h"
 #include "core/templates/vector.h"
-#include "core/version.h"
 
 #include "rendering_shader_container_webgpu.h"
 
 #ifdef WEBGPU_PRECOMPILED_SHADERS
 #include "webgpu_shader_cache.gen.h"
+#else
+#include "webgpu_shader_fingerprint.gen.h"
 #endif
 
 #ifdef WEB_ENABLED
@@ -78,16 +79,8 @@ CacheState &cache_state() {
 }
 
 const std::string &compiler_fingerprint() {
-#ifdef WEBGPU_PRECOMPILED_SHADERS
-	// embedded::compiler hashes all WebGPU/Tint/SPIRV-Tools/glslang sources, so omitting the
-	// volatile git commit hash lets precompiled project .wgslcache bundles stay valid across
-	// unrelated engine commits while still invalidating on any compiler or plan-format change.
-	static const std::string fingerprint = std::string(godot::webgpu::embedded::compiler) + ":plan-" + std::to_string(SHADER_PLAN_VERSION);
-#else
-	// The generated precompiled header supplies the source-level Tint hash when
-	// enabled. The ordinary build still gets a distinct, versioned namespace.
-	static const std::string fingerprint = "tint-source-tree:build-" + std::string(GODOT_VERSION_HASH) + ":plan-" + std::to_string(SHADER_PLAN_VERSION);
-#endif
+	// Both build modes consume the same WGP2 namespace as project bundles and IndexedDB.
+	static const std::string fingerprint = godot::webgpu::embedded::fingerprint;
 	return fingerprint;
 }
 
@@ -564,7 +557,7 @@ bool deserialize_plan(const std::string &p_key, const Vector<uint8_t> &p_bytes, 
 		return false;
 	}
 	r_plan.uses_texture_barrier = uses_texture_barrier != 0;
-	if (!reader.u32(count) || count > MAX_COLLECTION_COUNT) {
+	if (!reader.u32(count) || count == 0 || count > SHADER_STAGE_COUNT) {
 		return false;
 	}
 	r_plan.stages.resize(count);
@@ -576,7 +569,7 @@ bool deserialize_plan(const std::string &p_key, const Vector<uint8_t> &p_bytes, 
 				!reader.u32(override_count) || override_count > MAX_COLLECTION_COUNT) {
 			return false;
 		}
-		if (seen_stages[stage_id]) {
+		if (!expected_hashes.present[stage_id] || seen_stages[stage_id]) {
 			return false;
 		}
 		seen_stages[stage_id] = true;
@@ -588,7 +581,7 @@ bool deserialize_plan(const std::string &p_key, const Vector<uint8_t> &p_bytes, 
 			}
 		}
 	}
-	if (!reader.string(r_plan.diagnostic) || !reader.exhausted()) {
+	if (seen_stages != expected_hashes.present || !reader.string(r_plan.diagnostic) || !r_plan.diagnostic.empty() || !reader.exhausted()) {
 		return false;
 	}
 	return true;
@@ -780,7 +773,7 @@ const std::vector<EmbeddedEntry> &embedded_entries() {
 			EmbeddedEntry entry;
 			for (size_t s = 0; s < SHADER_STAGE_COUNT; ++s) {
 				uint8_t present = 0;
-				if (!read_u8(present)) {
+				if (!read_u8(present) || present > 1) {
 					entries.clear();
 					return;
 				}
@@ -817,13 +810,12 @@ const std::vector<EmbeddedEntry> &embedded_entries() {
 				uint32_t id = 0;
 				uint8_t has_bits = 0;
 				uint32_t bits = 0;
-				if (!read_u32(id) || !read_u8(has_bits) || !read_u32(bits)) {
+				if (!read_u32(id) || !read_u8(has_bits) || has_bits > 1 || !read_u32(bits)) {
 					entries.clear();
 					return;
 				}
-				if (has_bits) {
-					opts.specialization[id] = bits;
-				}
+				// A present SpecId without bits is a WGSL pipeline override, not a frozen default.
+				opts.specialization[id] = has_bits ? std::optional<uint32_t>(bits) : std::nullopt;
 			}
 
 			if (!read_u32(n) || n > 4096) {
@@ -900,7 +892,8 @@ const std::vector<EmbeddedEntry> &embedded_entries() {
 
 			uint32_t key_len = 0;
 			uint32_t rec_len = 0;
-			if (!read_u32(key_len) || !read_u32(rec_len) || pos + key_len + rec_len > total) {
+			if (!read_u32(key_len) || !read_u32(rec_len) || key_len == 0 || key_len > MAX_CACHE_KEY_BYTES ||
+					rec_len == 0 || rec_len > MAX_CACHE_ENTRY_BYTES || key_len > total - pos || rec_len > total - pos - key_len) {
 				entries.clear();
 				return;
 			}
@@ -911,6 +904,9 @@ const std::vector<EmbeddedEntry> &embedded_entries() {
 			pos += rec_len;
 
 			entries.push_back(std::move(entry));
+		}
+		if (pos != total) {
+			entries.clear();
 		}
 	});
 	return entries;

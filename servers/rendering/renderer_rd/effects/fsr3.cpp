@@ -1064,11 +1064,11 @@ struct FSR3Context::FramePreparation {
 		const bool msaa = p_params.multisampled_velocity.is_valid();
 		int samples = 1;
 		if (msaa) {
-			ERR_FAIL_COND_V(p_params.multisampled_depth.is_null(), ERR_INVALID_PARAMETER);
+			ERR_FAIL_COND_V(!rd->texture_is_valid(p_params.multisampled_depth) || !rd->texture_is_valid(p_params.multisampled_velocity), ERR_INVALID_PARAMETER);
 			const RD::TextureFormat ms_depth = rd->texture_get_format(p_params.multisampled_depth);
 			const RD::TextureFormat ms_motion = rd->texture_get_format(p_params.multisampled_velocity);
 			const auto valid_msaa_input = [this](const RD::TextureFormat &p_format) {
-				return p_format.texture_type == RD::TEXTURE_TYPE_2D && p_format.array_layers == 1 &&
+				return p_format.texture_type == RD::TEXTURE_TYPE_2D && p_format.array_layers == 1 && p_format.mipmaps == 1 &&
 						p_format.width == uint32_t(render_size.x) && p_format.height == uint32_t(render_size.y) &&
 						(p_format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) != 0;
 			};
@@ -1136,14 +1136,17 @@ struct FSR3Context::FramePreparation {
 		ERR_FAIL_COND_V(p_params.transparency_and_composition.is_valid() && (!validate_texture(p_params.transparency_and_composition, render_size, RD::TEXTURE_USAGE_SAMPLING_BIT, composition) || composition.format != RD::DATA_FORMAT_R8_UNORM), ERR_INVALID_PARAMETER);
 		ERR_FAIL_COND_V(p_params.exposure.is_valid() && (!validate_texture(p_params.exposure, Size2i(1, 1), RD::TEXTURE_USAGE_SAMPLING_BIT, exposure) || (exposure.format != RD::DATA_FORMAT_R32_SFLOAT && exposure.format != RD::DATA_FORMAT_R32G32_SFLOAT)), ERR_INVALID_PARAMETER);
 
+		// The resolve shader reads the same sample index in both per-eye 2D views.
+		const bool msaa = p_params.multisampled_velocity.is_valid();
+		ERR_FAIL_COND_V(msaa != p_params.multisampled_depth.is_valid(), ERR_INVALID_PARAMETER);
 		r_prepared = p_params;
-		if (p_params.reconstruct_missing_velocity) {
+		if (msaa || p_params.reconstruct_missing_velocity) {
 			const Error error = prepare_motion(p_params, p_external);
 			if (error != OK) {
 				return error;
 			}
 			r_prepared.velocity = prepared_velocity;
-			if (p_external || p_params.multisampled_velocity.is_valid()) {
+			if (p_external || msaa) {
 				r_prepared.depth = prepared_depth;
 			}
 		}

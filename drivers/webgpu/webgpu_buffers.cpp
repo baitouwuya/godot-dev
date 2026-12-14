@@ -83,6 +83,7 @@ RDD::BufferID RenderingDeviceDriverWebGPU::buffer_create_initialized(uint64_t p_
 RDD::BufferID RenderingDeviceDriverWebGPU::create_buffer(uint64_t p_size, BitField<BufferUsageBits> p_usage, MemoryAllocationType p_allocation_type, Span<uint8_t> p_initial_data) {
 	state->assert_owner();
 	DEV_ASSERT(p_size && p_initial_data.size() <= p_size);
+	ERR_FAIL_COND_V_MSG(p_allocation_type == MEMORY_ALLOCATION_TYPE_GPU_MAPPABLE, {}, "WebGPU does not support GPU-mappable buffers.");
 	ERR_FAIL_COND_V_MSG(p_usage.has_flag(BUFFER_USAGE_DEVICE_ADDRESS_BIT) || p_usage.has_flag(BUFFER_USAGE_TEXEL_BIT) ||
 					p_usage.has_flag(BUFFER_USAGE_SHADER_BINDING_TABLE_BIT) || p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT) ||
 					p_usage.has_flag(BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT),

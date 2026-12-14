@@ -12,6 +12,17 @@ import struct
 
 CACHE_VERSION = 4  # ShaderRD::save_shader_cache_bytes
 VULKAN_CONTAINER = (0x43535247, 2, 0x43565053, 1)
+# RenderingShaderContainer::to_bytes writes these structs directly, little-endian on the capture host.
+CONTAINER = struct.Struct("<5I")
+REFLECTION = struct.Struct("<Q14I")
+BINDING = struct.Struct("<7I")  # type, binding, stages, length, writable, texture_type, texture_format
+SPECIALIZATION = struct.Struct("<4I")
+SHADER_HEADER = struct.Struct("<4I")
+U32 = struct.Struct("<I")
+# RenderingDeviceCommons 4.8 enum bounds (MAX is a valid non-image sentinel).
+UNIFORM_TYPE_MAX = 13
+TEXTURE_TYPE_MAX = 7
+DATA_FORMAT_MAX = 232
 STAGES = {0: "vertex", 1: "fragment", 4: "compute"}  # RenderingDeviceCommons::ShaderStage
 SPIRV_MAGIC = 0x07230203
 OP_STRING = 7
@@ -26,6 +37,8 @@ def c_string(data):
 
 
 def source_text(data):
+    if len(data) % 4:
+        raise ValueError("Unaligned captured SPIR-V")
     words = tuple(word for word, in struct.iter_unpack("<I", data))
     if len(words) < 5 or words[0] != SPIRV_MAGIC:
         raise ValueError("Expected uncompressed Vulkan SPIR-V")
@@ -36,16 +49,24 @@ def source_text(data):
         if count == 0 or i + count > len(words):
             raise ValueError("Invalid instruction in captured SPIR-V")
         if opcode in (OP_STRING, OP_EXT_INST_IMPORT):
+            if count < 3:
+                raise ValueError("Truncated SPIR-V literal string")
             text = c_string(data[(i + 2) * 4:(i + count) * 4])
             if opcode == OP_STRING:
                 strings[words[i + 1]] = text
             elif text == b"NonSemantic.Shader.DebugInfo.100":
                 debug_imports.add(words[i + 1])
+        elif opcode == OP_EXT_INST and count < 5:
+            raise ValueError("Truncated SPIR-V extended instruction")
         elif opcode == OP_EXT_INST and words[i + 3] in debug_imports:
             ext = words[i + 4]
             if ext == DEBUG_SOURCE and count == 7:
+                if words[i + 6] not in strings:
+                    raise ValueError("Missing SPIR-V DebugSource string")
                 sources.append([strings[words[i + 6]]])
             elif ext == DEBUG_SOURCE_CONTINUED:
+                if count != 6 or not sources or words[i + 5] not in strings:
+                    raise ValueError("Invalid SPIR-V DebugSourceContinued")
                 sources[-1].append(strings[words[i + 5]])
         i += count
     glsl_sources = [b"".join(chunks) for chunks in sources if b"#version" in chunks[0]]
@@ -55,24 +76,53 @@ def source_text(data):
 
 
 def stages_from_container(data):
-    *header, shader_count = struct.unpack_from("<5I", data)
+    # Vulkan's container v2 / format v1 and GDSC v4 did not change in 4.8.
+    # The 4.7 <Q13I4x> record was also 64 bytes: validate the shifted fields,
+    # the reflected stage vector and every record boundary, not just the header.
+    offset = 0
+
+    def read(layout):
+        nonlocal offset
+        if offset + layout.size > len(data):
+            raise ValueError("Truncated Godot 4.8 shader container (stale 4.7 cache?)")
+        fields = layout.unpack_from(data, offset)
+        offset += layout.size
+        return fields
+
+    *header, shader_count = read(CONTAINER)
     if tuple(header) != VULKAN_CONTAINER:
-        raise ValueError(f"Unsupported shader container {header}")
-    reflection = struct.Struct("<Q13I4x")
-    _, _, specs, _, _, _, _, _, _, sets, _, _, stages, name_bytes = reflection.unpack_from(data, 20)
-    offset = (20 + reflection.size + name_bytes + 3) & ~3
+        raise ValueError(f"Expected Godot 4.8 Vulkan debug container, got {header}")
+    (_, _, specs, pipeline, multiview, physical, dynamic, _, _, _, sets, push_size, push_mask,
+     stages, name_bytes) = read(REFLECTION)
+    if (not 1 <= shader_count <= 2 or stages != shader_count or pipeline not in (0, 1)
+            or max(multiview, physical, dynamic) > 1 or (not push_size and push_mask)):
+        raise ValueError("Invalid Godot 4.8 reflection (stale 4.7 or unsupported pipeline); recapture shaders")
+    offset = (offset + name_bytes + 3) & ~3
+    if offset > len(data):
+        raise ValueError("Invalid Godot 4.8 shader name length")
     for _ in range(sets):
-        uniforms, = struct.unpack_from("<I", data, offset)
-        offset += 4 + uniforms * 20
-    offset += specs * 16 + stages * 4
+        uniforms, = read(U32)
+        for _ in range(uniforms):
+            kind, _, _, _, writable, texture_type, texture_format = read(BINDING)
+            # TextureType and DataFormat may hold their MAX sentinel on non-image bindings.
+            if kind >= UNIFORM_TYPE_MAX or writable > 1 or texture_type > TEXTURE_TYPE_MAX or texture_format > DATA_FORMAT_MAX:
+                raise ValueError("Invalid Godot 4.8 reflection binding; expected 28 bytes, not 4.7's 20")
+    for _ in range(specs):
+        kind, _, _, _ = read(SPECIALIZATION)
+        if kind > 2:
+            raise ValueError("Invalid specialization constant type")
+    reflected = [read(U32)[0] for _ in range(stages)]
+    if (reflected != sorted(set(reflected)) or any(stage not in STAGES for stage in reflected)
+            or (pipeline == 1 and reflected != [4]) or (pipeline == 0 and 4 in reflected)):
+        raise ValueError("Invalid Godot 4.8 stage vector; discard stale or unsupported captures")
     result = []
     for _ in range(shader_count):
-        stage, size, flags, _ = struct.unpack_from("<4I", data, offset)
-        offset += 16
-        if flags or stage not in STAGES or offset + size > len(data):
-            raise ValueError("Expected uncompressed vertex, fragment or compute shader")
+        stage, size, flags, decompressed = read(SHADER_HEADER)
+        if stage not in reflected or flags or decompressed or not size or size % 4 or offset + size > len(data):
+            raise ValueError("Expected uncompressed Godot 4.8 SPIR-V matching reflection; recapture with debug info")
+        reflected.remove(stage)
         result.append({"stage": STAGES[stage], "source": source_text(data[offset:offset + size])})
-        offset = (offset + size + 3) & ~3
+        offset += size
     if offset != len(data):
         raise ValueError("Shader container has trailing or missing data")
     return result
@@ -89,13 +139,19 @@ def captures(cache: Path):
         data = file.read_bytes()
         if data[:4] != b"GDSC":
             continue  # Ignore the Vulkan pipeline cache.
+        if len(data) < 12:
+            raise ValueError(f"{file}: truncated ShaderRD cache header")
         version, count = struct.unpack_from("<II", data, 4)
         if version != CACHE_VERSION:
             raise ValueError(f"{file}: unsupported ShaderRD cache version {version}")
         offset = 12
         for variant in range(count):
+            if offset + 4 > len(data):
+                raise ValueError(f"{file}:{variant}: truncated variant header")
             size, = struct.unpack_from("<I", data, offset)
             offset += 4
+            if offset + size > len(data):
+                raise ValueError(f"{file}:{variant}: truncated shader payload")
             if size:
                 try:
                     stages = stages_from_container(data[offset:offset + size])
@@ -111,49 +167,95 @@ def key(binding, set_=0, **parameters):
     return {"set": set_, "binding": binding, **parameters}
 
 
+def scene_profiles(mobile, flags):
+    """Representative pipeline keys. Never enable material feedback or the native Hybrid route."""
+    uber = "UBERSHADER" in flags
+    if not mobile:
+        # scene_override_options defers the two packed u32s but bakes point emulation (ID 2).
+        # packed_1 bits 6/7/8 are specular lightmaps, feedback and Hybrid, not extra IDs.
+        yield "", {
+            "subgroup_lowering": "clustered_scene",
+            "raw_depth": [key(i, 1) for i in (5, 6, 24)],
+            "specialization": [{"id": i, "bits": value} for i, value in enumerate((0, 0, 0) if uber else (None, None, 0))],
+        }
+        return
+    # Mobile uses integer packed_2 at ID 2 (luminance bit 0, feedback bit 1).
+    # Ubershaders read these words from push constants, not specialization IDs.
+    lightmaps = "USE_LIGHTMAP" in flags and not uber
+    color = "MODE_RENDER_DEPTH" not in flags and not uber
+    for specular in range(2 if lightmaps else 1):
+        for luminance in range(2 if color else 1):
+            suffix = ("_specular_lightmap" if specular else "") + ("_luminance_2x" if luminance else "")
+            words = (0, specular << 31, luminance, 0)  # ID 3 is point emulation.
+            yield suffix, {
+                "raw_depth": [key(4, 1), key(5, 1)],
+                "immutable_samplers": [key(2, equivalence=0)],
+                "specialization": [{"id": i, "bits": value} for i, value in enumerate(words)],
+            }
+
+
+# SPIR-V image formats, not RenderingDevice::DataFormat values.
+RGBA16F = 2
+R8 = 15
+EFFECT_OPTIONS = {
+    "ScreenSpaceContactShadowsShaderRD": {"raw_depth": [key(0)], "storage_formats": [key(1, format=R8)]},
+    "TaaResolveShaderRD": {"raw_depth": [key(1)], "storage_formats": [key(i, format=RGBA16F) for i in (0, 2, 3, 5)]},
+    "MotionVectorsStoreShaderRD": {"raw_depth": [key(0)], "storage_formats": [key(1, format=RGBA16F)]},
+}
+
+# A subpass or multiview program is a different pass, not a single-view variant with a define removed.
+UNSUPPORTED_VARIANTS = {"USE_MULTIVIEW", "USE_VRS", "SUBPASS", "MODE_RENDER_GBUFFER", "MODE_CACHE_CAPTURE", "HYBRID_DEFERRED"}
+NATIVE_DEFINES = {"TEXTURE_STREAMING", "TEXTURE_STREAMING_DEPTH_PREPASS", "USE_VULKAN_MEMORY_MODEL"}
+DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)\b[^\n]*", re.M)
+
+
 def captured_jobs(label, cache):
-    """Recompile the assembled GLSL at the WebGPU driver's Vulkan 1.1 / SPIR-V 1.3 target."""
+    """Recompile assembled Vulkan GLSL at WebGPU's Vulkan 1.1 / SPIR-V 1.3 target."""
     found = False
     for shader, variant, stages in captures(cache):
-        found = True
-        options = {"non_uniform_derivatives": True}
-        if shader == "SceneForwardClusteredShaderRD":
-            options["subgroup_lowering"] = "clustered_scene"
-            options["raw_depth"] = [key(5, 1), key(6, 1), key(24, 1)]
-        elif shader == "SceneForwardMobileShaderRD":
-            options["raw_depth"] = [key(4, 1), key(5, 1)]
-        elif shader == "ClusterRenderShaderRD":
+        flags = {name for stage in stages for name in DEFINE.findall(stage["source"])}
+        if shader == "VrsShaderRD" or flags & UNSUPPORTED_VARIANTS:
+            continue
+        if "USE_OCTMAP_ARRAY" in flags or any(re.search(r"^\s*#define\s+SDFGI_OCT_SIZE\s+(?!6\b)\d+", stage["source"], re.M) for stage in stages):
+            raise ValueError(f"{shader}/{variant}: stale octmap defines; recapture on Godot 4.8")
+        options = dict(EFFECT_OPTIONS.get(shader, {}))
+        if shader == "ClusterRenderShaderRD":
             options.update(subgroup_lowering="cluster_raster", specialization=[{"id": 0, "bits": 0}])
         elif shader == "SdfgiPreprocessShaderRD":
-            # Translate the optional extension path too, even on adapters where
-            # SDFGI cannot be enabled. Translation is not a device limit check.
             options["texture_barrier"] = True
         elif shader in {"ResolveShaderRD", "ResolveRasterShaderRD", "SsEffectsDownsampleShaderRD",
                         "ScreenSpaceReflectionDownsampleShaderRD"}:
             options["raw_depth"] = [key(0)]
         elif shader == "ScreenSpaceReflectionFilterShaderRD":
-            options["storage_formats"] = [key(1, format=2)]  # SPIR-V Rgba16f, SSR color pyramid.
-        elif shader == "CopyShaderRD" and any(re.search(r"^#define MODE_(SIMPLE_COPY_DEPTH|LINEARIZE_DEPTH_COPY)\b",
-                                                       stage["source"], re.M) for stage in stages):
+            options["storage_formats"] = [key(1, format=RGBA16F)]
+        elif shader == "CopyShaderRD" and flags & {"MODE_SIMPLE_COPY_DEPTH", "MODE_LINEARIZE_DEPTH_COPY"}:
             options["raw_depth"] = [key(0)]
 
-        adjustments = set()
         for stage in stages:
             source = stage["source"]
-            source = source.replace("#define RENDER_DRIVER_VULKAN\n", "#define RENDER_DRIVER_WEBGPU\n", 1)
-            for macro in ("USE_MULTIVIEW", "USE_VRS", "USE_VULKAN_MEMORY_MODEL", "SUBPASS"):
-                line = f"#define {macro}\n"
-                if line in source:
-                    source = source.replace(line, "", 1)
-                    adjustments.add(macro)
-            if shader == "BlurRasterShaderRD":
-                source = source.replace("#define RENDER_DRIVER_WEBGPU\n",
-                                        "#define EMULATE_TRANSPARENT_BORDER\n#define RENDER_DRIVER_WEBGPU\n", 1)
-            stage["source"] = source
-        yield {"id": f"{label}/{shader}/{variant}", "options": options, "stages": stages,
-               "disabled_capabilities": sorted(adjustments)}
+            stage_defines = set(DEFINE.findall(source))
+            if "RENDER_DRIVER_VULKAN" not in stage_defines:
+                raise ValueError(f"{shader}/{variant}: missing Vulkan ShaderRD driver define")
+            driver = "#define RENDER_DRIVER_WEBGPU"
+            if shader in {"BlurRasterShaderRD", "ScreenSpaceContactShadowsShaderRD"} and "EMULATE_TRANSPARENT_BORDER" not in stage_defines:
+                driver = "#define EMULATE_TRANSPARENT_BORDER\n" + driver
+
+            def convert(match):
+                name = match[1]
+                if name == "RENDER_DRIVER_VULKAN":
+                    return driver
+                return "" if name in NATIVE_DEFINES else match[0]
+
+            stage["source"] = DEFINE.sub(convert, source)
+        profiles = [("", options)]
+        if shader in {"SceneForwardClusteredShaderRD", "SceneForwardMobileShaderRD"}:
+            profiles = scene_profiles(shader == "SceneForwardMobileShaderRD", flags)
+        for suffix, profile in profiles:
+            found = True
+            yield {"id": f"{label}/{shader}/{variant}{suffix}", "options": {"non_uniform_derivatives": True, **profile},
+                   "stages": stages, "disabled_capabilities": sorted(flags & NATIVE_DEFINES)}
     if not found:
-        raise ValueError(f"No ShaderRD variants in {cache}")
+        raise ValueError(f"No supported ShaderRD variants in {cache}")
 
 
 def probe_job(path):

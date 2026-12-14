@@ -99,7 +99,7 @@ Error MCPEditorPlugin::_start_mcp(String &r_error) {
 	host_config.project_identity = project_identity;
 	host_config.bearer_token = auth_secret;
 	host_config.port = requested_port;
-	host_config.server_version = VERSION_FULL_CONFIG;
+	host_config.server_version = GODOT_VERSION_FULL_CONFIG;
 	host_config.session_observer = this;
 	error = host.start(host_config, &tool_registry);
 	if (error != OK) {

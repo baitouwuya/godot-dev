@@ -63,6 +63,7 @@ layout(set = 0, binding = 1) uniform GBUFFER_TEXTURE source_depth;
 layout(set = 0, binding = 2) uniform GBUFFER_TEXTURE source_normal;
 layout(set = 0, binding = 3) uniform GBUFFER_TEXTURE source_surface;
 layout(set = 0, binding = 4) uniform GBUFFER_UINT source_index;
+layout(set = 0, binding = 10) uniform GBUFFER_TEXTURE prepass_normal_roughness;
 #if defined(MULTISAMPLED) || defined(USE_MULTIVIEW)
 layout(set = 0, binding = 5) uniform GBUFFER_TEXTURE source_motion;
 #endif
@@ -161,6 +162,16 @@ void main() {
 #if defined(MULTISAMPLED) || defined(USE_MULTIVIEW)
 			motion = vec4(GI_FETCH(source_motion).xy, float(sample_index), 1.0);
 #endif
+		} else if (depth > 0.0) {
+			// Use the same eye and nearest reverse-Z sample, not resolved normals
+			// from another face. Prepass alpha packs dynamic + 7-bit roughness.
+			vec4 nr = GI_FETCH(prepass_normal_roughness);
+			if (any(notEqual(nr.xyz, vec3(0.0)))) {
+				vec3 world_normal = normalize(mat3(gi.inverse_view) * (nr.xyz * 2.0 - 1.0));
+				float roughness = min(nr.w, 1.0 - nr.w) * (255.0 / 127.0);
+				uint motion_flag = nr.w > 0.5 ? GI_DYNAMIC_BIT : 0u;
+				surface = uvec4(0u, 0u, gi_pack_surface(vec3_to_oct(world_normal), roughness), floatBitsToUint(depth) | motion_flag);
+			}
 		}
 	}
 	imageStore(target_depth, pixel, vec4(depth));

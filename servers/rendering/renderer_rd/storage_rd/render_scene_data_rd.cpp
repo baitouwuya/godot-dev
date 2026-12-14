@@ -74,6 +74,16 @@ RID RenderSceneDataRD::create_uniform_buffer() {
 void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier) {
 	RendererSceneRenderRD *render_scene_render = RendererSceneRenderRD::get_singleton();
 
+	// Both SceneData entries in the std140 block use the same stride, even for mono views.
+#ifdef REAL_T_IS_DOUBLE
+	constexpr size_t scene_stride = 2880;
+#else
+	constexpr size_t scene_stride = 2864;
+#endif
+	static_assert(sizeof(UBO) == scene_stride && offsetof(UBODATA, prev_ubo) == scene_stride);
+	static_assert(offsetof(UBO, reflection_color) == scene_stride - 96 && offsetof(UBO, pad) == scene_stride - 84);
+	static_assert(offsetof(UBO, ambient_color_sky_mix) == scene_stride - 80);
+
 	UBODATA ubo_data;
 	memset(&ubo_data, 0, sizeof(UBODATA));
 
@@ -161,14 +171,11 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		ubo.ambient_light_color_energy[0] = 1;
 		ubo.ambient_light_color_energy[1] = 1;
 		ubo.ambient_light_color_energy[2] = 1;
-		ubo.ambient_light_color_energy[3] = 1.0;
 	} else if (p_env.is_valid()) {
 		RSE::EnvironmentBG env_bg = render_scene_render->environment_get_background(p_env);
 		RSE::EnvironmentAmbientSource ambient_src = render_scene_render->environment_get_ambient_source(p_env);
 
 		float bg_energy_multiplier = render_scene_render->environment_get_bg_energy_multiplier(p_env);
-
-		ubo.ambient_light_color_energy[3] = bg_energy_multiplier;
 
 		ubo.ambient_color_sky_mix = render_scene_render->environment_get_ambient_sky_contribution(p_env);
 
@@ -199,6 +206,17 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		RSE::EnvironmentReflectionSource ref_src = render_scene_render->environment_get_reflection_source(p_env);
 		if ((ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_SKY) || ref_src == RSE::ENV_REFLECTION_SOURCE_SKY) {
 			ubo.flags |= SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP;
+		} else if (
+				(ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_COLOR) ||
+				(ref_src == RSE::ENV_REFLECTION_SOURCE_BG && env_bg == RSE::ENV_BG_CLEAR_COLOR)) {
+			ubo.flags |= SCENE_DATA_FLAGS_USE_REFLECTION_COLOR;
+
+			Color color = env_bg == RSE::ENV_BG_CLEAR_COLOR ? p_default_bg_color : render_scene_render->environment_get_bg_color(p_env);
+			color = color.srgb_to_linear() * bg_energy_multiplier;
+
+			ubo.reflection_color[0] = color.r;
+			ubo.reflection_color[1] = color.g;
+			ubo.reflection_color[2] = color.b;
 		}
 
 		if ((ubo.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP) || (ubo.flags & SCENE_DATA_FLAGS_USE_REFLECTION_CUBEMAP)) {
@@ -233,28 +251,32 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 			ubo.ambient_light_color_energy[0] = clear_color.r;
 			ubo.ambient_light_color_energy[1] = clear_color.g;
 			ubo.ambient_light_color_energy[2] = clear_color.b;
-			ubo.ambient_light_color_energy[3] = 1.0;
 		}
 	}
 
+	// SH captures are not octmap samples. Preserve their legacy normalization in
+	// the fourth ambient component, independently of the sky's bake brightness.
+	ubo.ambient_light_color_energy[3] = 1.0f;
+	ubo.IBL_exposure_normalization = 1.0f;
 	if (p_camera_attributes.is_valid()) {
 		ubo.emissive_exposure_normalization = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes);
-		ubo.IBL_exposure_normalization = 1.0;
-		if (p_env.is_valid()) {
-			RID sky_rid = render_scene_render->environment_get_sky(p_env);
-			if (sky_rid.is_valid()) {
-				float current_exposure = RSG::camera_attributes->camera_attributes_get_exposure_normalization_factor(p_camera_attributes) * render_scene_render->environment_get_bg_intensity(p_env) / p_luminance_multiplier;
-				ubo.IBL_exposure_normalization = current_exposure / MAX(0.001, render_scene_render->get_sky()->sky_get_baked_exposure(sky_rid));
-			}
-		}
 	} else if (emissive_exposure_normalization > 0.0) {
-		// This branch is triggered when using render_material().
-		// Emissive is set outside the function.
+		// render_material() supplies its own emissive normalization.
 		ubo.emissive_exposure_normalization = emissive_exposure_normalization;
-		// IBL isn't used don't set it.
 	} else {
 		ubo.emissive_exposure_normalization = 1.0;
-		ubo.IBL_exposure_normalization = 1.0;
+	}
+	if (p_env.is_valid() && render_scene_render->environment_get_sky(p_env).is_valid()) {
+		const float exposure = p_camera_attributes.is_valid() ? ubo.emissive_exposure_normalization : 1.0f;
+		const RendererRD::SkyRD *sky = render_scene_render->get_sky();
+		ubo.IBL_exposure_normalization = sky->sky_get_radiance_scale(p_env, exposure);
+		if (p_camera_attributes.is_valid()) {
+			const RendererRD::SkyRD::Sky *bake = sky->get_sky(render_scene_render->environment_get_sky(p_env));
+			if (bake) {
+				ubo.ambient_light_color_energy[3] = exposure * render_scene_render->environment_get_bg_intensity(p_env) /
+						(p_luminance_multiplier * MAX(0.001f, bake->baked_exposure));
+			}
+		}
 	}
 
 	bool roughness_limiter_enabled = p_opaque_render_buffers && render_scene_render->screen_space_roughness_limiter_is_active();

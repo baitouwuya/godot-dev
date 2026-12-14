@@ -399,14 +399,14 @@ void vertex_shader(vec3 vertex_input,
 	vertex = (model_matrix * vec4(vertex, 1.0)).xyz;
 
 #ifdef NORMAL_USED
+	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
 	normal_highp = model_normal_matrix * normal_highp;
 #endif
 
 #ifdef TANGENT_USED
-
-	tangent = model_normal_matrix * tangent;
-	binormal = model_normal_matrix * binormal;
-
+	// For non-uniform scale, this produces non-orthogonal TBNs; ideally binormal should be reconstructed in fragment shader with cross
+	tangent = mat3(model_matrix) * tangent;
+	binormal = mat3(model_matrix) * binormal;
 #endif
 #endif
 
@@ -464,13 +464,14 @@ void vertex_shader(vec3 vertex_input,
 	vertex = (modelview * vec4(vertex, 1.0)).xyz;
 
 #ifdef NORMAL_USED
+	// For correct non-uniform scale handling, normal has to be transformed by normal matrix, but tangent vectors need to use model matrix as is
 	normal = modelview_normal * normal;
 #endif
 
 #ifdef TANGENT_USED
-
-	binormal = modelview_normal * binormal;
-	tangent = modelview_normal * tangent;
+	// For non-uniform scale, this produces non-orthogonal TBNs; ideally binormal should be reconstructed in fragment shader with cross
+	tangent = mat3(modelview) * tangent;
+	binormal = mat3(modelview) * binormal;
 #endif
 #endif // !defined(SKIP_TRANSFORM_USED) && !defined(VERTEX_WORLD_COORDS_USED)
 
@@ -490,8 +491,7 @@ void vertex_shader(vec3 vertex_input,
 
 	vertex_interp = vertex;
 
-	// Normalize TBN vectors before interpolation, per MikkTSpace.
-	// See: http://www.mikktspace.com/
+	// Normalize TBN vectors to account for model/normal transforms that may have scale
 #ifdef NORMAL_USED
 	normal_interp = normalize(normal);
 #endif
@@ -880,10 +880,28 @@ void main() {
 
 /* Include half precision types. */
 #include "../half_inc.glsl"
-
 #include "scene_forward_clustered_inc.glsl"
 
 /* Varyings */
+
+#if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
+// Since material feedback writes to a ssbo buffer, early fragment tests likely get disabled by the
+// driver so unless we want really bad performance, we need to force enable it again.
+//
+// To Early-Z, or Not To Early-Z
+//  - https://therealmjp.github.io/posts/to-earlyz-or-not-to-earlyz/#uavsstorage-texturesstorage-buffers
+#if defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED) || defined(ENABLE_CLIP_ALPHA) || defined(UBERSHADER) || defined(DISCARD_USED)
+#define TEXTURE_STREAMING_MAY_DISCARD
+#endif
+
+#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED))
+#define TEXTURE_STREAMING_NO_DEPTH_WRITE
+#endif
+
+#if !defined(DEPTH_USED) && (!defined(TEXTURE_STREAMING_MAY_DISCARD) || (defined(TEXTURE_STREAMING_NO_DEPTH_WRITE) && !defined(STENCIL_WRITE_USED)))
+layout(early_fragment_tests) in;
+#endif
+#endif // TEXTURE_STREAMING
 
 layout(location = 0) in vec3 vertex_interp;
 
@@ -897,6 +915,12 @@ layout(location = 2) in vec4 color_interp;
 
 #ifdef UV_USED
 layout(location = 3) in vec2 uv_interp;
+#endif
+
+#include "../scene_forward_streaming_inc.glsl"
+
+#ifdef STREAMING_LOD_USED
+float streaming_lod = 32.0; // Defaults to value past the coursest quality.
 #endif
 
 #if defined(UV2_USED) || defined(USE_LIGHTMAP)
@@ -922,64 +946,7 @@ layout(location = 9) in float dp_clip;
 layout(location = 10) in flat uint instance_index_interp;
 
 #ifdef USE_LIGHTMAP
-// w0, w1, w2, and w3 are the four cubic B-spline basis functions
-float w0(float a) {
-	return (1.0 / 6.0) * (a * (a * (-a + 3.0) - 3.0) + 1.0);
-}
-
-float w1(float a) {
-	return (1.0 / 6.0) * (a * a * (3.0 * a - 6.0) + 4.0);
-}
-
-float w2(float a) {
-	return (1.0 / 6.0) * (a * (a * (-3.0 * a + 3.0) + 3.0) + 1.0);
-}
-
-float w3(float a) {
-	return (1.0 / 6.0) * (a * a * a);
-}
-
-// g0 and g1 are the two amplitude functions
-float g0(float a) {
-	return w0(a) + w1(a);
-}
-
-float g1(float a) {
-	return w2(a) + w3(a);
-}
-
-// h0 and h1 are the two offset functions
-float h0(float a) {
-	return -1.0 + w1(a) / (w0(a) + w1(a));
-}
-
-float h1(float a) {
-	return 1.0 + w3(a) / (w2(a) + w3(a));
-}
-
-vec4 textureArray_bicubic(texture2DArray tex, vec3 uv, vec2 texture_size) {
-	vec2 texel_size = vec2(1.0) / texture_size;
-
-	uv.xy = uv.xy * texture_size + vec2(0.5);
-
-	vec2 iuv = floor(uv.xy);
-	vec2 fuv = fract(uv.xy);
-
-	float g0x = g0(fuv.x);
-	float g1x = g1(fuv.x);
-	float h0x = h0(fuv.x);
-	float h1x = h1(fuv.x);
-	float h0y = h0(fuv.y);
-	float h1y = h1(fuv.y);
-
-	vec2 p0 = (vec2(iuv.x + h0x, iuv.y + h0y) - vec2(0.5)) * texel_size;
-	vec2 p1 = (vec2(iuv.x + h1x, iuv.y + h0y) - vec2(0.5)) * texel_size;
-	vec2 p2 = (vec2(iuv.x + h0x, iuv.y + h1y) - vec2(0.5)) * texel_size;
-	vec2 p3 = (vec2(iuv.x + h1x, iuv.y + h1y) - vec2(0.5)) * texel_size;
-
-	return (g0(fuv.y) * (g0x * texture(sampler2DArray(tex, SAMPLER_LINEAR_CLAMP), vec3(p0, uv.z)) + g1x * texture(sampler2DArray(tex, SAMPLER_LINEAR_CLAMP), vec3(p1, uv.z)))) +
-			(g1(fuv.y) * (g0x * texture(sampler2DArray(tex, SAMPLER_LINEAR_CLAMP), vec3(p2, uv.z)) + g1x * texture(sampler2DArray(tex, SAMPLER_LINEAR_CLAMP), vec3(p3, uv.z))));
-}
+#include "../bicubic_filter_inc.glsl"
 #endif //USE_LIGHTMAP
 
 #ifdef USE_MULTIVIEW
@@ -1008,6 +975,16 @@ layout(location = 13) in vec4 specular_light_interp;
 
 #if defined(POINT_SIZE_USED) && defined(POINT_COORD_USED)
 layout(location = 14) in vec2 point_coord_interp;
+#endif
+
+#if defined(HYBRID_DEFERRED) && !defined(MODE_RENDER_DEPTH) && !defined(MODE_RENDER_GBUFFER) && !defined(MODE_UNSHADED) && !defined(USE_LIGHTMAP) && !defined(AMBIENT_LIGHT_DISABLED)
+#define USE_HYBRID_RECEIVER
+#endif
+#if defined(USE_HYBRID_RECEIVER) || defined(MODE_CACHE_CAPTURE)
+#include "../hybrid_deferred/gi_surface_inc.glsl"
+#endif
+#ifdef USE_HYBRID_RECEIVER
+#include "../hybrid_deferred/gi_resolve_inc.glsl"
 #endif
 
 //defines to keep compatibility with vertex
@@ -1068,8 +1045,8 @@ layout(location = 5) out vec2 motion_vector;
 
 #ifdef MODE_SEPARATE_SPECULAR
 
-layout(location = 0) out vec4 diffuse_buffer; //diffuse (rgb) and roughness
-layout(location = 1) out vec4 specular_buffer; //specular and SSS (subsurface scatter)
+layout(location = 0) out vec4 diffuse_buffer; // Diffuse RGB, signed SSS strength (negative for skin).
+layout(location = 1) out vec4 specular_buffer; // Specular RGB, metallic.
 #else
 
 layout(location = 0) out vec4 frag_color;
@@ -1094,9 +1071,8 @@ layout(location = 2) out vec2 motion_vector;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
-#include "../scene_forward_lights_inc.glsl"
-
 #include "../scene_forward_gi_inc.glsl"
+#include "../scene_forward_lights_inc.glsl"
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
@@ -1326,6 +1302,45 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #endif // MODE_RENDER_MATERIAL
 #endif // ALPHA_SCISSOR_USED
+
+#if defined(UV_USED) || defined(STREAMING_LOD_USED)
+#if defined(TEXTURE_STREAMING)
+#if !defined(MODE_RENDER_DEPTH)
+	if (sc_material_feedback()) {
+		// Instance has materials which require feedback.
+#if !defined(STREAMING_LOD_USED)
+		vec2 uv_ddx = dFdx(uv_interp);
+		vec2 uv_ddy = dFdy(uv_interp);
+#endif
+
+		if (!gl_HelperInvocation) {
+#if defined(STREAMING_LOD_USED)
+			// The shader supplied the level itself.
+			float footprint_sq = streaming_footprint_sq_from_lod(streaming_lod);
+#else
+			// Calculate the mip level needed for the current fragment based on UV derivatives.
+			float footprint_sq = streaming_footprint_sq(uv_ddx, uv_ddy);
+#endif
+
+			// Bitwise NOT inverts the ordering so that smaller footprint_sq (higher quality)
+			// maps to larger uint values, allowing atomicMax with a 0-cleared buffer.
+			uint required_mip = ~floatBitsToUint(footprint_sq);
+
+			// Reduce atomic contention using subgroup operations.
+			// Find maximum inverted mip level across all invocations in the subgroup, then only
+			// one invocation performs the atomic write.
+			// Right now this assumes all invocations will have the same instance index.
+			// If that is not true then probably need a subgroupAllEqual check first + fallback.
+			uint subgroup_max_mip = subgroupMax(required_mip);
+			if (subgroupElect()) {
+				const uint material_feedback_index = instances.data[instance_index].material_feedback_index;
+				atomicMax(material_feedback.data[material_feedback_index], subgroup_max_mip);
+			}
+		}
+	}
+#endif // MODE_RENDER_DEPTH
+#endif // TEXTURE_STREAMING
+#endif // UV_USED || STREAMING_LOD_USED
 
 // alpha hash can be used in unison with alpha antialiasing
 #ifdef ALPHA_HASH_USED
@@ -1571,11 +1586,29 @@ void fragment_shader(in SceneData scene_data) {
 	emission *= scene_data.emissive_exposure_normalization;
 #endif
 
-#if defined(HYBRID_DEFERRED) && !defined(MODE_RENDER_SDF) && !defined(MODE_CACHE_CAPTURE)
-#define USE_HYBRID_CACHE_AMBIENT
+#ifdef USE_HYBRID_RECEIVER
+	vec4 gi_diffuse = vec4(0.0);
+	vec4 gi_specular = vec4(0.0);
+	bool use_receiver = hybrid_cache.ambient_scale > 0.0 && (instances.data[instance_index].flags &
+			(INSTANCE_FLAGS_USE_LIGHTMAP | INSTANCE_FLAGS_USE_SH_LIGHTMAP | INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE | INSTANCE_FLAGS_USE_VOXEL_GI)) == 0u;
+	// Projection UV is region-local, while gl_FragCoord indexes the full-sized field.
+	vec4 receiver_clip = projection_matrix * vec4(vertex_interp, 1.0);
+	vec2 receiver_uv = receiver_clip.xy / max(receiver_clip.w, 1e-8) * 0.5 + 0.5;
+	vec2 receiver_pixel = fwidth(receiver_uv);
+	if (use_receiver) {
+#ifdef USE_MULTIVIEW
+		if (ViewIndex == 1) {
+			gi_read_forward(receiver_diffuse[1], receiver_specular[1], receiver_geometry[1], vertex_interp,
+					receiver_uv, receiver_pixel, inv_projection_matrix, roughness, gi_diffuse, gi_specular);
+		} else
+#endif
+		{
+			gi_read_forward(receiver_diffuse[0], receiver_specular[0], receiver_geometry[0], vertex_interp,
+					receiver_uv, receiver_pixel, inv_projection_matrix, roughness, gi_diffuse, gi_specular);
+		}
+	}
 #endif
 #include "../clustered_lighting_inc.glsl"
-#undef USE_HYBRID_CACHE_AMBIENT
 
 #ifdef USE_SHADOW_TO_OPACITY
 #ifndef MODE_RENDER_DEPTH
@@ -1624,20 +1657,24 @@ void fragment_shader(in SceneData scene_data) {
 		n = dot(n, n) > 1e-6 && !any(isinf(n)) ? normalize(n) : vec3(0.0, 1.0, 0.0);
 		vec3 hdr = clamp(mix(emission, vec3(0.0), isnan(emission)), vec3(0.0), vec3(65504.0));
 		uint plane = dot(world_face, world_face) > 0.0 ? cache_pack_plane(normalize(world_face), fract(local_pos * 8.0) - 0.5) : 0u;
-		uvec4 record = uvec4(packUnorm4x8(vec4(albedo, metallic)), packUnorm4x8(vec4(n * 0.5 + 0.5, alpha)), packHalf2x16(hdr.rg), packHalf2x16(vec2(hdr.b, 0.0)) | (plane << 16u));
-		atomicOr(capture_data.voxels[v].layers, instances.data[instance_index].layer_mask);
-		// Commutative overflow summary includes *all* contributors, not a race-selected prefix.
-		atomicMax(capture_data.voxels[v].fallback_material, record.x);
-		atomicMax(capture_data.voxels[v].fallback_normal, record.y);
-		atomicMax(capture_data.voxels[v].fallback_emission.x, floatBitsToUint(hdr.r));
-		atomicMax(capture_data.voxels[v].fallback_emission.y, floatBitsToUint(hdr.g));
-		atomicMax(capture_data.voxels[v].fallback_emission.z, floatBitsToUint(hdr.b));
+		// Store the transport coefficient while the full material is available.
+		vec3 reflectance = gi_transport_reflectance(albedo, metallic, specular, roughness);
+		uvec4 record = uvec4(packUnorm4x8(vec4(sqrt(reflectance), metallic)), packUnorm4x8(vec4(n * 0.5 + 0.5, alpha)), packHalf2x16(hdr.rg), packHalf2x16(vec2(hdr.b, 0.0)) | (plane << 16u));
 		uint slot = atomicAdd(capture_data.voxels[v].count, 1u);
 		if (slot < 16u) {
 			capture_data.voxels[v].records[slot] = record;
 			capture_data.voxels[v].record_layers[slot] = instances.data[instance_index].layer_mask;
-		} else if (slot == 16u) {
-			atomicOr(capture_data.diagnostics.x, 1u << brick);
+		} else if (slot <= CACHE_MAX_RECORDS) {
+			// Only the reduction pass follows links, after the raster/compute
+			// barrier. No spinning, torn records or order-dependent component maxima.
+			uint id = atomicAdd(capture_data.spill_counts[brick], 1u);
+			if (slot < CACHE_MAX_RECORDS && id < CACHE_SPILL_PER_BRICK) {
+				uint index = brick * CACHE_SPILL_PER_BRICK + id;
+				uint previous = atomicExchange(capture_data.voxels[v].spill_head, index + 1u);
+				capture_data.spill[index] = CacheSpill(record, instances.data[instance_index].layer_mask, previous);
+			} else {
+				atomicOr(capture_data.diagnostics.x, 1u << brick);
+			}
 		}
 	}
 #elif defined(MODE_RENDER_SDF)
@@ -1822,8 +1859,7 @@ void fragment_shader(in SceneData scene_data) {
 	alpha *= scene_data.pass_alpha_multiplier;
 
 #ifdef HYBRID_DEFERRED
-	// sc_packed_1 bit 6 is the transparent coverage replay specialization.
-	if ((sc_packed_1() & (1u << 6)) != 0u) {
+	if (sc_hybrid_route_mask()) {
 		if (alpha <= 0.0) {
 			discard;
 		}
@@ -1859,7 +1895,7 @@ void fragment_shader(in SceneData scene_data) {
 	vec2 position_uv = position_clip * vec2(0.5, 0.5);
 	vec2 prev_position_uv = prev_position_clip * vec2(0.5, 0.5);
 
-#ifdef RENDER_DRIVER_WEBGPU
+#if defined(RENDER_DRIVER_WEBGPU) && !defined(MODE_RENDER_GBUFFER)
 	motion_vector = vec4(prev_position_uv - position_uv, 0.0, 1.0);
 #else
 	motion_vector = prev_position_uv - position_uv;

@@ -78,7 +78,7 @@ Error MCPEditorUIActionExecutor::execute(const MCPEditorUITarget &p_target, cons
 		}
 		if (p_action == "click" && control) {
 			if (BaseButton *button = Object::cast_to<BaseButton>(control)) {
-				button->activate();
+				button->press();
 				return OK;
 			}
 		}

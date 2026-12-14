@@ -35,6 +35,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
+#include "core/io/resource_loader.h"
 #include "core/io/zip_io.h"
 #include "core/os/os.h"
 #include "editor/editor_string_names.h"
@@ -149,6 +150,11 @@ void EditorExportPlatformWeb::_fix_html(Vector<uint8_t> &p_html, const Ref<Edito
 	config["focusCanvas"] = p_preset->get("html/focus_canvas_on_start");
 	config["gdextensionLibs"] = libs;
 	config["executable"] = p_name;
+	config["mainPack"] = p_name + ".pck";
+	// Range loading cannot read encrypted entries. Custom templates also check godotThreaded at runtime.
+	const bool stream_pack = !p_preset->get_enc_pck();
+	config["streamPack"] = stream_pack;
+	config["progressiveTextureMips"] = stream_pack && !bool(p_preset->get("variant/thread_support"));
 	config["args"] = args;
 	// The base lookup resolves the preset's feature overrides (including .web).
 	const String rendering_method = get_project_setting(p_preset, "rendering/renderer/rendering_method");
@@ -409,7 +415,7 @@ void EditorExportPlatformWeb::get_export_options(List<ExportOption> *r_options) 
 
 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/preset", PROPERTY_HINT_ENUM, "Disabled,Lossless,Near-Lossless,Custom", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED), 0, true));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/cache_enabled"), true));
-	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/images/mode", PROPERTY_HINT_ENUM, "Keep Original,WebP (Lossless),WebP (Near-Lossless),Basis Universal (UASTC),Basis Universal (ETC1S),Auto (WebP + Basis UASTC)"), 0));
+	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/images/mode", PROPERTY_HINT_ENUM, "Keep Original,WebP (Lossless),WebP (Near-Lossless),Basis Universal (UASTC),Basis Universal (UASTC + RDO),Auto (WebP + Basis UASTC)"), 0));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::FLOAT, "asset_compression/images/quality", PROPERTY_HINT_RANGE, "0.1,1.0,0.01"), 0.88));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::INT, "asset_compression/images/max_size", PROPERTY_HINT_RANGE, "0,8192,64"), 0));
 	r_options->push_back(ExportOption(PropertyInfo(Variant::BOOL, "asset_compression/images/preserve_progressive_mips"), true));
@@ -471,7 +477,6 @@ WebAssetCompressor::Config EditorExportPlatformWeb::_get_asset_compression_confi
 	}
 	if (preset == WebAssetCompressor::PRESET_CUSTOM) {
 		config.image_mode = WebAssetCompressor::ImageMode(int(p_preset->get("asset_compression/images/mode")));
-		config.compress_binary_resources = p_preset->get("asset_compression/models/compress_binary_resources");
 		config.optimize_meshes = WebAssetCompressor::MeshOptimizeMode(int(p_preset->get("asset_compression/models/optimize_meshes")));
 		config.video_mode = WebAssetCompressor::VideoMode(int(p_preset->get("asset_compression/video/mode")));
 		config.wav_mode = WebAssetCompressor::WavMode(int(p_preset->get("asset_compression/audio/wav_compression")));
@@ -492,11 +497,30 @@ WebAssetCompressor::Config EditorExportPlatformWeb::_get_asset_compression_confi
 	return config;
 }
 
-Error EditorExportPlatformWeb::transform_export_file(const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, const String &p_type, const HashSet<String> &p_features, Vector<uint8_t> &r_data) {
-	if (active_asset_compressor == nullptr) {
+WebAssetCompressor EditorExportPlatformWeb::_make_asset_compressor(const Ref<EditorExportPreset> &p_preset) const {
+	WebAssetCompressor compressor(_get_asset_compression_config(p_preset));
+	compressor.set_cache_directory(ProjectSettings::get_singleton()->get_project_data_path().path_join("exported/web_asset_compress"));
+	return compressor;
+}
+
+Error EditorExportPlatformWeb::transform_export_file(const Ref<EditorExportPreset> &p_preset, bool p_debug, const SaveFileInfo &p_info, const HashSet<String> &p_features, Vector<uint8_t> &r_data) {
+	if (int(p_preset->get("asset_compression/preset")) == WebAssetCompressor::PRESET_DISABLED || !WebAssetCompressor::supports_path(p_info.path)) {
 		return OK;
 	}
-	return active_asset_compressor->transform_export_file(p_path, p_type, p_features, r_data);
+
+	// The source describes the resource, but the emitted path selects its actual encoding.
+	const String type = ResourceLoader::get_resource_type(p_info.source_path.is_empty() ? p_info.path : p_info.source_path);
+	if (active_asset_compressor) {
+		return active_asset_compressor->transform_export_file(p_info.path, type, p_features, r_data);
+	}
+
+	// Standalone packs and patches must transform the same bytes as a full Web export.
+	WebAssetCompressor compressor = _make_asset_compressor(p_preset);
+	const Error err = compressor.transform_export_file(p_info.path, type, p_features, r_data);
+	for (const String &warning : compressor.get_warnings()) {
+		add_message(EXPORT_MESSAGE_WARNING, TTR("Asset Compression"), warning);
+	}
+	return err;
 }
 
 String EditorExportPlatformWeb::get_name() const {
@@ -560,6 +584,9 @@ bool EditorExportPlatformWeb::has_valid_project_configuration(const Ref<EditorEx
 
 	if (p_preset->get("vram_texture_compression/for_mobile")) {
 		if (!ResourceImporterTextureSettings::should_import_etc2_astc()) {
+			if (EditorNode::is_cmdline_mode()) {
+				err += TTR("ETC2/ASTC texture compression is required for Web export. In the Project Settings, search for 'ETC2' in the search field, or enable 'Advanced Settings', and go to Rendering > Textures > VRAM Compression to enable 'Import ETC2 ASTC'.") + "\n";
+			}
 			valid = false;
 		}
 	}
@@ -612,12 +639,11 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 	// Export pck and shared objects
 	Vector<SharedObject> shared_objects;
 	String pck_path = base_path + ".pck";
-	WebAssetCompressor asset_compressor(_get_asset_compression_config(p_preset));
-	asset_compressor.set_cache_directory(ProjectSettings::get_singleton()->get_project_data_path().path_join("exported").path_join("web_asset_compress"));
-	asset_compressor.reset_stats();
+	WebAssetCompressor asset_compressor = _make_asset_compressor(p_preset);
+	WebAssetCompressor *previous_compressor = active_asset_compressor;
 	active_asset_compressor = &asset_compressor;
 	Error error = save_pack(p_preset, p_debug, pck_path, &shared_objects);
-	active_asset_compressor = nullptr;
+	active_asset_compressor = previous_compressor;
 	if (error != OK) {
 		add_message(EXPORT_MESSAGE_ERROR, TTR("Export"), vformat(TTR("Could not write file: \"%s\"."), pck_path));
 		return error;
@@ -658,15 +684,20 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 		const String wgsl_cache_abs = ProjectSettings::get_singleton()->globalize_path(wgsl_cache_src);
 		const String wgsl_cache_dest = base_path + ".wgslcache";
 		Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
-		Error copy_err = da.is_valid() ? da->copy(wgsl_cache_abs, wgsl_cache_dest) : ERR_CANT_CREATE;
+		Error copy_err = ERR_CANT_CREATE;
+		if (da.is_valid()) {
+			copy_err = da->is_equivalent(wgsl_cache_abs, wgsl_cache_dest) ? OK : da->copy(wgsl_cache_abs, wgsl_cache_dest);
+		}
 		if (copy_err != OK) {
 			add_message(EXPORT_MESSAGE_ERROR, TTR("WebGPU"), vformat(TTR("Could not copy precompiled WGSL shader cache \"%s\" to \"%s\"."), wgsl_cache_src, wgsl_cache_dest));
 			return copy_err;
 		}
 		f = FileAccess::open(wgsl_cache_dest, FileAccess::READ);
-		if (f.is_valid()) {
-			file_sizes[base_name + ".wgslcache"] = (uint64_t)f->get_length();
+		if (f.is_null()) {
+			add_message(EXPORT_MESSAGE_ERROR, TTR("WebGPU"), vformat(TTR("Could not read WGSL shader cache: %s"), wgsl_cache_dest));
+			return ERR_FILE_CANT_READ;
 		}
+		file_sizes[base_name + ".wgslcache"] = f->get_length();
 	}
 
 	// Read the HTML shell file (custom or from template).
@@ -704,7 +735,10 @@ Error EditorExportPlatformWeb::export_project(const Ref<EditorExportPreset> &p_p
 		for (const String &sidecar_source : sidecar_sources) {
 			uint64_t original_size = 0;
 			uint64_t gzip_size = 0;
-			asset_compressor.precompress_file_gzip(sidecar_source, original_size, gzip_size);
+			const Error gzip_error = asset_compressor.precompress_file_gzip(sidecar_source, original_size, gzip_size);
+			if (gzip_error != OK && gzip_error != ERR_UNAVAILABLE && gzip_error != ERR_FILE_NOT_FOUND) {
+				add_message(EXPORT_MESSAGE_WARNING, TTR("Asset Compression"), vformat(TTR("Could not create gzip sidecar for %s."), sidecar_source));
+			}
 		}
 	}
 
@@ -928,23 +962,14 @@ Error EditorExportPlatformWeb::run(const Ref<EditorExportPreset> &p_preset, int 
 			switch (p_option) {
 				// Run in Browser.
 				case 0: {
-					Error err = _export_project(p_preset, p_debug_flags);
-					if (err != OK) {
-						return err;
-					}
-					err = _start_server(bind_host, bind_port, use_tls);
-					if (err != OK) {
-						return err;
-					}
+					RETURN_IF_ERROR(_export_project(p_preset, p_debug_flags));
+					RETURN_IF_ERROR(_start_server(bind_host, bind_port, use_tls));
 					return _launch_browser(bind_host, bind_port, use_tls);
 				} break;
 
 				// Start HTTP Server.
 				case 1: {
-					Error err = _export_project(p_preset, p_debug_flags);
-					if (err != OK) {
-						return err;
-					}
+					RETURN_IF_ERROR(_export_project(p_preset, p_debug_flags));
 					return _start_server(bind_host, bind_port, use_tls);
 				} break;
 
@@ -958,10 +983,7 @@ Error EditorExportPlatformWeb::run(const Ref<EditorExportPreset> &p_preset, int 
 			switch (p_option) {
 				// Run in Browser.
 				case 0: {
-					Error err = _export_project(p_preset, p_debug_flags);
-					if (err != OK) {
-						return err;
-					}
+					RETURN_IF_ERROR(_export_project(p_preset, p_debug_flags));
 					return _launch_browser(bind_host, bind_port, use_tls);
 				} break;
 
@@ -1053,6 +1075,14 @@ Ref<Texture2D> EditorExportPlatformWeb::get_run_icon() const {
 	return run_icon;
 }
 
+String EditorExportPlatformWeb::get_debug_protocol() const {
+#ifdef WEB_ENABLED
+	return "messageport://";
+#else
+	return "ws://";
+#endif
+}
+
 void EditorExportPlatformWeb::initialize() {
 	if (EditorNode::get_singleton()) {
 		server.instantiate();
@@ -1060,10 +1090,10 @@ void EditorExportPlatformWeb::initialize() {
 		Ref<Image> img = memnew(Image);
 		const bool upsample = !Math::is_equal_approx(Math::round(EDSCALE), EDSCALE);
 
-		ImageLoaderSVG::create_image_from_string(img, _web_logo_svg, EDSCALE, upsample, false);
+		ImageLoaderSVG::create_image_from_string(img, _web_logo_svg, EDSCALE, upsample, HashMap<Color, Color>());
 		logo = ImageTexture::create_from_image(img);
 
-		ImageLoaderSVG::create_image_from_string(img, _web_run_icon_svg, EDSCALE, upsample, false);
+		ImageLoaderSVG::create_image_from_string(img, _web_run_icon_svg, EDSCALE, upsample, HashMap<Color, Color>());
 		run_icon = ImageTexture::create_from_image(img);
 
 		Ref<Theme> theme = EditorNode::get_singleton()->get_editor_theme();

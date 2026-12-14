@@ -2,14 +2,14 @@
 
 [English](README.md) | **简体中文**
 
-本文档说明基于 **Godot 4.7.3-rc** 构建的自定义 WebGPU `RenderingDevice` 渲染驱动（`drivers/webgpu/`）及 Web 流式加载运行时（`platform/web/`）。
+本文档说明基于 **Godot 4.8** 构建的自定义 WebGPU `RenderingDevice` 渲染驱动（`drivers/webgpu/`）及 Web 流式加载运行时（`platform/web/`）。
 
 ## 构建与工具链版本
 
 | 组件 | 版本 / 要求 | 位置 |
 | --- | --- | --- |
-| **Godot 上游基线** | `4.7.3-rc`（`upstream/4.7` @ `fde53e7e59`） | `version.py` |
-| **Emscripten SDK** | `>= 4.0.11`（已验证 `4.0.11`，启用 `--use-port=emdawnwebgpu`） | `platform/web/detect.py` |
+| **Godot 上游基线** | `4.8`（`4.8-stable` @ `6b1d9928da`） | `version.py` |
+| **Emscripten SDK** | 建议使用 `6.0.12+`（`--use-port=emdawnwebgpu`） | `platform/web/detect.py` |
 | **SPIRV-Tools** | `v2026.2`（`3605cce5b11f6a085107fd400f1721cd2a59c49e`） | `thirdparty/spirv-tools/` |
 | **Dawn Tint** | 上游 `main` 精简提取 + 6 个 Godot 定制补丁（`C++20`） | `thirdparty/tint/` |
 
@@ -29,7 +29,7 @@
 
 ## 构建导出模板
 
-请先在终端激活 Emscripten `>= 4.0.11` 环境，然后在仓库根目录执行：
+请先在终端激活 Emscripten `6.0.12+` 环境，然后在仓库根目录执行：
 
 ```bash
 # 单线程 WebGPU Release 导出模板（含内置着色器预编译）
@@ -43,6 +43,27 @@ scons platform=web target=template_release threads=no dlink_enabled=yes webgpu=y
 - `webgpu=yes|no`：启用 `WEBGPU_ENABLED`、`RD_ENABLED` 与 `--use-port=emdawnwebgpu`（仅限 Web 平台，自动禁用 `proxy_to_pthread`）。
 - `webgpu_precompile_shaders=yes|no`：构建期运行 `drivers/webgpu/wgsl_precompile.py` 生成并内嵌 `webgpu_shader_cache.gen.h`（`WEBGPU_PRECOMPILED_SHADERS`）。
 - `dlink_enabled=yes|no`：开启 WebAssembly 动态链接以支持 GDExtension。
+
+### 精简模板与资源压缩
+
+Godot 4.8 的最低要求是 Emscripten 6.0.1；同时开启线程与动态链接时需要 **6.0.12+**。下列[精简配置](../../platform/web/slim_webgpu.py)只保留 WebGPU，禁用 WebGL2 回退，改用 `text_server_fb`。在命令行指定 `optimize=speed` 可覆盖 Web 默认的体积优化。
+
+```bash
+scons platform=web target=template_release threads=yes profile=platform/web/slim_webgpu.py optimize=speed
+```
+
+在 Web 导出预设中将 `asset_compression/preset` 设为 **Custom**，再将 `asset_compression/images/mode` 设为 **Basis Universal (UASTC + RDO)**。这是有损的导出阶段转换，不是 ETC1S。要保留渐进式 mip 加载，请开启 `preserve_progressive_mips`。
+
+### 离线着色器计划
+
+4.8 使用 `WGP2` 容器。请用本分支的 Vulkan 构建加 `--generate-spirv-debug-info` 重新运行项目，指定新生成的 ShaderRD 缓存目录；不要混入旧版缓存。
+
+```bash
+python -B drivers/webgpu/tint_cli/build.py
+python -B drivers/webgpu/wgsl_precompile.py --capture game path/to/shader_cache --bundle game.wgslcache
+```
+
+将 `game.wgslcache` 放在同名 Web 导出文件旁。外层格式仍为 `GDWGCACH` v1，默认使用 gzip，`--uncompressed` 可输出原始数据。`webgpu_precompile_shaders=yes` 内嵌引擎计划；`no` 只生成编译器指纹，不构建主机 Tint。两种模式都校验 WGP2 指纹、SPIR-V 摘要和编译选项；未命中时在运行时编译。
 
 ### 本地预览服务（支持 HTTP Range 与 ETag）
 
@@ -62,6 +83,6 @@ python platform/web/serve.py --root <导出目录> --port 8076 --no-browser
 | 驱动与提交管线 | `drivers/webgpu/rendering_device_driver_webgpu.*`、`rendering_context_driver_webgpu.*`、`webgpu_submission.cpp` |
 | 管线、BindGroup 与 Pass | `drivers/webgpu/webgpu_pipelines.cpp`、`webgpu_bind_groups.cpp`、`webgpu_passes.cpp`、`webgpu_draw_dispatch.cpp` |
 | 缓冲、纹理与格式 | `drivers/webgpu/webgpu_buffers.cpp`、`webgpu_textures.cpp`、`webgpu_formats.cpp` |
-| 着色器编译与预编译 | `drivers/webgpu/tint_wrapper.cpp`、`spirv_preprocess.cpp`、`wgsl_precompile.py`、`rendering_shader_container_webgpu.cpp` |
+| 着色器编译与预编译 | `drivers/webgpu/tint_wrapper.cpp`、`spirv/spirv_compile.cpp`、`wgsl_precompile.py`、`rendering_shader_container_webgpu.cpp` |
 | Web 流式加载与 HTML 壳 | `platform/web/web_pack_stream.*`、`platform/web/js/engine/{preloader,config,engine}.js`、`platform/web/serve.py`、`misc/dist/html/full-size.html` |
 | 内嵌 Tint 补丁详情 | [thirdparty/tint/patches/README.md](../../thirdparty/tint/patches/README.md) |

@@ -68,6 +68,14 @@ WGPUTextureDimension base_dimension(Rdc::TextureType p_type) {
 																									 : WGPUTextureDimension_2D;
 }
 
+constexpr uint32_t ATTACHMENT_USAGE = Rdc::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | Rdc::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | Rdc::TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT;
+
+bool supports_four_samples(const RDD::TextureFormat &p_format, const TextureFormatInfo &p_info) {
+	return p_info.valid() && p_info.renderable && p_info.multisample && (p_format.usage_bits & ATTACHMENT_USAGE) &&
+			!(p_format.usage_bits & (Rdc::TEXTURE_USAGE_STORAGE_BIT | Rdc::TEXTURE_USAGE_STORAGE_ATOMIC_BIT)) &&
+			p_format.texture_type == Rdc::TEXTURE_TYPE_2D && p_format.mipmaps == 1 && p_format.array_layers == 1 && !p_format.is_subsampled;
+}
+
 TextureFormatInfo view_format(const DeviceState &p_state, const TextureBacking &p_backing, const TextureFormatInfo &p_source, const RDD::TextureView &p_view) {
 	const auto logical_format = p_view.format == Rdc::DATA_FORMAT_MAX ? p_source.logical_format : p_view.format;
 	if (logical_format == p_source.logical_format && texture_swizzle_is_identity(p_view)) {
@@ -171,6 +179,15 @@ Error TextureResource::initialize_views() {
 
 } // namespace godot::webgpu
 
+RDD::TextureSamples RenderingDeviceDriverWebGPU::texture_get_nearest_supported_samples(const TextureFormat &p_format) {
+	ERR_FAIL_INDEX_V(p_format.samples, TEXTURE_SAMPLES_MAX, TEXTURE_SAMPLES_1);
+	if (p_format.samples < TEXTURE_SAMPLES_4) {
+		return TEXTURE_SAMPLES_1;
+	}
+	const TextureFormatInfo info = texture_format(*state, p_format.format, (p_format.usage_bits & TEXTURE_USAGE_STORAGE_BIT) != 0);
+	return supports_four_samples(p_format, info) ? TEXTURE_SAMPLES_4 : TEXTURE_SAMPLES_1;
+}
+
 RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &p_format, const TextureView &p_view) {
 	state->assert_owner();
 	auto backing = std::make_shared<TextureBacking>();
@@ -181,16 +198,17 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 	info = texture_format(*state, p_format.format, storage);
 	ERR_FAIL_COND_V_MSG(!info.valid(), {}, "Texture format/usage is not supported by the enabled WebGPU device features.");
 	ERR_FAIL_COND_V_MSG(!bake_texture_swizzle(info, p_view, storage), {}, "This WebGPU texture swizzle requires a shader view transform.");
+	ERR_FAIL_COND_V_MSG(p_format.samples != TEXTURE_SAMPLES_1 && (p_format.samples != TEXTURE_SAMPLES_4 || !supports_four_samples(p_format, info)),
+			{}, "Unsupported WebGPU texture sample count for the requested format, dimensions, and usage.");
 	const uint32_t samples = 1u << p_format.samples;
 	const auto dimension = view_dimension(p_format.texture_type);
 	backing->dimension = base_dimension(p_format.texture_type);
-	const uint32_t attachment_bits = TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | TEXTURE_USAGE_DEPTH_RESOLVE_ATTACHMENT_BIT;
-	const bool render = (p_format.usage_bits & attachment_bits) != 0;
+	const bool render = (p_format.usage_bits & ATTACHMENT_USAGE) != 0;
 	ERR_FAIL_COND_V_MSG(render && storage && info.format != texture_format(*state, p_format.format, false).format, {},
 			"A physically promoted storage texture cannot also be used as an attachment of the logical format.");
 	ERR_FAIL_COND_V_MSG(dimension == WGPUTextureViewDimension_Undefined || p_format.is_subsampled || (render && !info.renderable) ||
-					(render && backing->dimension != WGPUTextureDimension_2D) || (samples != 1 && (samples != 4 || !info.multisample || storage || atomic || p_format.mipmaps != 1 || p_format.array_layers != 1 || dimension != WGPUTextureViewDimension_2D)),
-			{}, "Unsupported WebGPU texture dimensions, sample count, or attachment usage.");
+					(render && backing->dimension != WGPUTextureDimension_2D),
+			{}, "Unsupported WebGPU texture dimensions or attachment usage.");
 	if (info.compressed && backing->dimension != WGPUTextureDimension_2D) {
 		ERR_FAIL_V_MSG({}, "This backend currently supports only 2D-family block-compressed textures.");
 	}
@@ -214,7 +232,6 @@ RDD::TextureID RenderingDeviceDriverWebGPU::texture_create(const TextureFormat &
 		backing->usage |= WGPUTextureUsage_StorageBinding;
 	}
 	if (samples > 1) {
-		ERR_FAIL_COND_V(!render, {});
 		// RD uses CAN_COPY_FROM on MSAA resources to permit resolves, not buffer copies.
 		backing->usage &= ~(WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst);
 	}

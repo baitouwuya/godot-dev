@@ -30,19 +30,27 @@ env.drivers_sources.extend(env_spirv.Object(compiler_sources["godot_spirv"]))
 
 env_driver = env.Clone()
 env_driver.Prepend(CPPPATH=[headers])
-driver_sources = [node for node in Glob("*.cpp") if node.name != "tint_wrapper.cpp"]
+driver_sources = [node for node in Glob("*.cpp") if node.name not in ("tint_wrapper.cpp", "webgpu_shader_plan_cache.cpp")]
+
+
+def generate_cache_header(target, source, env):
+    mode = "--embed" if env["webgpu_precompile_shaders"] else "--fingerprint-header"
+    return subprocess.call([sys.executable, "-B", source[0].abspath, mode, target[0].abspath], cwd=Dir("#").abspath)
+
+
+# Bundles and IndexedDB need the same compiler fingerprint even without embedded plans.
+# Only --embed runs the host compiler. Both modes preserve an unchanged header's mtime.
 if env["webgpu_precompile_shaders"]:
-    def precompile(target, source, env):
-        return subprocess.call([sys.executable, "-B", File("#drivers/webgpu/wgsl_precompile.py").abspath,
-                                "--embed", target[0].abspath], cwd=Dir("#").abspath)
-
-    # Always invoke the host builder (which tracks its object/header dependencies)
-    # so generated tables never survive a change to an included compiler or GLSL file.
-    header = env.Command("webgpu_shader_cache.gen.h", "wgsl_precompile.py", Action(precompile, "Precompiling WebGPU shader plans"))
-    env.AlwaysBuild(header)
     env_driver.Append(CPPDEFINES=["WEBGPU_PRECOMPILED_SHADERS"])
-    for source in driver_sources:
-        if source.name == "webgpu_shader_plan_cache.cpp":
-            env.Depends(source, header)
+    header_name = "webgpu_shader_cache.gen.h"
+    action_text = "Precompiling WebGPU shader plans"
+else:
+    header_name = "webgpu_shader_fingerprint.gen.h"
+    action_text = "Fingerprinting the WebGPU shader compiler"
 
+header = env.Command(header_name, "wgsl_precompile.py", Action(generate_cache_header, action_text))
+env.AlwaysBuild(header)
+cache_object = env_driver.Object("webgpu_shader_plan_cache.cpp")
+env.Depends(cache_object, header)
+env.drivers_sources.extend(cache_object)
 env.drivers_sources.extend(env_driver.Object(driver_sources))

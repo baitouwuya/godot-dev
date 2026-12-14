@@ -13,6 +13,8 @@ layout(set = 0, binding = 0, std140) uniform RadianceFrame {
 } gi;
 
 const float GI_PI = 3.14159265359;
+const float GI_SKIPPED_RAY = -1.0;
+const float GI_UNRESOLVED_RAY = -2.0;
 const vec3 GI_LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 #include "gi_surface_inc.glsl"
@@ -85,7 +87,7 @@ ivec2 gi_previous_pixel(vec2 uv, int stride) {
 bool gi_reprojection_valid(ivec2 pixel, uvec4 surface, vec2 previous_uv, ivec2 previous_pixel,
 		uvec4 previous, utexture2D history_geometry, out bool depth_motion) {
 	depth_motion = false;
-	if (!gi_valid(surface) || any(notEqual(surface.xy, previous.xy)) || dot(gi_normal(surface), gi_normal(previous)) < 0.85) {
+	if (!gi_has_owner(surface) || any(notEqual(surface.xy, previous.xy)) || dot(gi_normal(surface), gi_normal(previous)) < 0.85) {
 		return false;
 	}
 	vec3 current_view = gi_position(pixel, gi_depth(surface));

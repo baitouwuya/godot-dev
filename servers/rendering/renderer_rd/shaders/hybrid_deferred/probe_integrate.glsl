@@ -15,6 +15,7 @@ layout(set = 0, binding = 2) uniform utexture2DArray placement;
 layout(set = 0, binding = 3) uniform texture2DArray probe_irradiance;
 layout(set = 0, binding = 4) uniform texture2D hiz;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D diffuse;
+layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D broad_reflection;
 
 #include "probe_sampling_inc.glsl"
 #define CACHE_SET 1
@@ -27,21 +28,61 @@ vec3 probe_weights(float offset) {
 	return vec3(0.5 * left * left, 0.75 - offset * offset, 0.5 * right * right);
 }
 
+// An 8x8 signal workgroup covers one 16x16 tile (half rate) or a
+// quadrant of one (full rate). All lanes therefore use the same 3x3
+// sites and two layers. Decode each anchor once, not once per receiver.
+const int ANCHORS = 3 * 3 * 2;
+shared uvec4 anchor_geometry[ANCHORS];
+shared ivec2 anchor_pixel[ANCHORS];
+shared vec3 anchor_position[ANCHORS];
+shared vec3 anchor_normal[ANCHORS];
+shared vec4 anchor_sh[8][ANCHORS];
+
+void load_anchor(int index, ivec2 tile, ivec2 size) {
+	ivec2 grid_size = textureSize(placement, 0).xy;
+	ivec2 offset = ivec2((index / 2) % 3, index / 6) - 1;
+	ivec2 site = clamp(tile + offset, ivec2(0), grid_size - 1);
+	int layer = index & 1;
+	uint origin = texelFetch(placement, ivec3(site, layer), 0).r;
+	if (origin == 0u) {
+		anchor_geometry[index] = uvec4(0u);
+		return;
+	}
+	ivec2 pixel = ivec2(int(origin - 1u) % size.x, int(origin - 1u) / size.x);
+	uvec4 probe = texelFetch(geometry, pixel, 0);
+	anchor_geometry[index] = probe;
+	anchor_pixel[index] = pixel;
+	anchor_position[index] = gi_position(pixel, gi_depth(probe));
+	anchor_normal[index] = gi_normal(probe);
+	for (int band = 0; band < 4; ++band) {
+		ivec3 at = ivec3(site, layer * 4 + band);
+		anchor_sh[band][index] = texelFetch(probe_irradiance, at, 0);
+		anchor_sh[band + 4][index] = texelFetch(probe_irradiance, at + ivec3(0, grid_size.y, 0), 0);
+	}
+}
+
 void main() {
 	ivec2 sig_pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 sig_size = imageSize(diffuse);
+	int scale = max(1, int(round(gi.settings.w)));
+	ivec2 size = textureSize(geometry, 0);
+	if (gl_LocalInvocationIndex < uint(ANCHORS)) {
+		load_anchor(int(gl_LocalInvocationIndex), ivec2(gl_WorkGroupID.xy) * scale / 2, size);
+	}
+	barrier(); // Edge lanes also participate before returning.
 	if (any(greaterThanEqual(sig_pixel, sig_size))) {
 		return;
 	}
-	int scale = max(1, int(round(gi.settings.w)));
-	ivec2 size = textureSize(geometry, 0);
 	ivec2 pixel = min(sig_pixel * scale, size - 1);
 	uvec4 surface = texelFetch(geometry, pixel, 0);
-	vec3 sum = vec3(0.0);
+	vec4 sum = vec4(0.0);
+	vec4 reflected_sum = vec4(0.0);
 	float total = 0.0;
-	vec3 seam_sum = vec3(0.0);
+	vec4 seam_sum = vec4(0.0);
+	vec4 seam_reflected = vec4(0.0);
 	float seam_total = 0.0;
 	vec4 result = vec4(0.0);
+	vec4 broad = vec4(0.0);
 	if (gi_valid(surface)) {
 		vec3 p = gi_position(pixel, gi_depth(surface));
 		vec3 n = gi_normal(surface);
@@ -50,41 +91,49 @@ void main() {
 		// Convert the 1.5-tile spline support to surface distance. A fixed
 		// minimum in metres spans unrelated features on close-up receivers.
 		vec3 view = gi.projection[2][3] == 0.0 ? vec3(0, 0, 1) : normalize(gi.eye_offset.xyz - p);
-		float facing = abs(dot(n, mat3(gi.inverse_view) * view));
+		mat3 inv_view_rot = mat3(gi.inverse_view);
+		vec3 world_view = inv_view_rot * view;
+		float facing = abs(dot(n, world_view));
+		float roughness = gi_roughness(surface);
+		// Match the clustered dominant-direction convention. This term is
+		// local only; the full-rate shading normal steers sky/probe IBL later.
+		vec3 dominant = mix(reflect(-world_view, n), n, roughness * roughness);
 		float seam_radius = 24.0 * footprint / max(facing, 0.25);
 		// A tile-centered quadratic B-spline has zero weight and slope at
 		// the edge of its support, where the 3x3 tap window changes tiles.
 		vec2 grid = (vec2(pixel) + 0.5) / 16.0;
-		ivec2 tile = ivec2(grid);
 		vec2 offset = fract(grid) - 0.5;
 		vec3 weights_x = probe_weights(offset.x);
 		vec3 weights_y = probe_weights(offset.y);
-		ivec2 last_tile = textureSize(placement, 0).xy - 1;
 		for (int y = 0; y < 3; ++y) {
 			for (int x = 0; x < 3; ++x) {
 				float spatial_weight = weights_x[x] * weights_y[y];
 				if (spatial_weight == 0.0) {
 					continue;
 				}
-				ivec2 neighbor = clamp(tile + ivec2(x - 1, y - 1), ivec2(0), last_tile);
-				vec3 site_sum = vec3(0.0);
+				vec4 site_sum = vec4(0.0);
+				vec4 site_reflected = vec4(0.0);
 				float site_total = 0.0;
 				float site_support = 0.0;
 				for (int layer = 0; layer < 2; ++layer) {
-					uint origin = texelFetch(placement, ivec3(neighbor, layer), 0).r;
-					if (origin == 0u) {
+					int index = (y * 3 + x) * 2 + layer;
+					uvec4 probe = anchor_geometry[index];
+					if (!gi_valid(probe)) {
 						continue;
 					}
-					ivec2 anchor = ivec2(int(origin - 1u) % size.x, int(origin - 1u) / size.x);
-					uvec4 probe = texelFetch(geometry, anchor, 0);
-					vec3 probe_n = gi_normal(probe);
+					ivec2 anchor = anchor_pixel[index];
+					vec3 probe_n = anchor_normal[index];
 					float alignment = dot(n, probe_n);
-					bool same_owner = all(equal(surface.xy, probe.xy));
-					if (alignment < 0.0 || (!same_owner && (gi_dynamic(surface) || gi_dynamic(probe)))) {
+					bool same_group = gi_spatial_match(surface.xy, gi_dynamic(surface), probe);
+					if (alignment < 0.0 || (!same_group && (gi_dynamic(surface) || gi_dynamic(probe)))) {
 						continue;
 					}
-					vec3 q = gi_position(anchor, gi_depth(probe));
-					vec3 delta = mat3(gi.inverse_view) * (q - p);
+					vec4 sky = anchor_sh[0][index];
+					if (sky.a == 0.0) {
+						continue; // Entire hemisphere unresolved, not black.
+					}
+					vec3 q = anchor_position[index];
+					vec3 delta = inv_view_rot * (q - p);
 					float error = max(abs(dot(n, delta)), abs(dot(probe_n, delta)));
 					float weight = (1.0 - smoothstep(0.0, tolerance, error)) * smoothstep(0.72, 1.0, alignment);
 					// Collect local crease support in the same gather. Both estimates
@@ -94,22 +143,35 @@ void main() {
 						seam = (1.0 - weight) * gi_seam_weight(delta, n, probe_n, tolerance, seam_radius);
 					}
 					if ((weight <= 0.0 && seam <= 0.0) ||
-							!probe_visible(pixel, p, n, anchor, q, probe_n, tolerance, same_owner ? surface.xy : uvec2(0))) {
+							!probe_visible(pixel, p, n, anchor, q, probe_n, tolerance, same_group ? surface.xy : uvec2(0))) {
 						continue;
 					}
-					int base_layer = layer * 4;
-					vec3 l0 = texelFetch(probe_irradiance, ivec3(neighbor, base_layer), 0).rgb;
+					vec4 local = anchor_sh[4][index];
 					// Do not extrapolate L1 across a crease.
-					seam_sum += l0 * (spatial_weight * seam);
+					seam_sum += vec4(sky.rgb + local.rgb, local.a) * (spatial_weight * seam);
+					seam_reflected += local * (spatial_weight * seam);
 					seam_total += spatial_weight * seam;
 					if (weight <= 0.0) {
 						continue;
 					}
-					vec3 l1x = texelFetch(probe_irradiance, ivec3(neighbor, base_layer + 1), 0).rgb;
-					vec3 l1y = texelFetch(probe_irradiance, ivec3(neighbor, base_layer + 2), 0).rgb;
-					vec3 l1z = texelFetch(probe_irradiance, ivec3(neighbor, base_layer + 3), 0).rgb;
-					vec3 eval = probe_evaluate(l0, l1x, l1y, l1z, n - probe_n);
-					site_sum += eval * weight;
+					// L0 is the exact integral at the anchor. On flat receivers
+					// the sky gradient vanishes from the evaluation; only a tilted
+					// reflection still needs the three local moments.
+					bool tilted = n != probe_n;
+					vec4 incident = local;
+					vec4 reflected = local;
+					if (tilted || dominant != probe_n) {
+						vec4 x1 = anchor_sh[5][index];
+						vec4 y1 = anchor_sh[6][index];
+						vec4 z1 = anchor_sh[7][index];
+						incident = probe_evaluate(local, x1, y1, z1, n - probe_n);
+						reflected = probe_evaluate(local, x1, y1, z1, dominant - probe_n);
+					}
+					if (tilted) {
+						sky = probe_evaluate(sky, anchor_sh[1][index], anchor_sh[2][index], anchor_sh[3][index], n - probe_n);
+					}
+					site_reflected += reflected * weight;
+					site_sum += vec4(incident.rgb + sky.rgb, incident.a) * weight;
 					site_total += weight;
 					site_support = max(site_support, weight);
 				}
@@ -117,6 +179,7 @@ void main() {
 					// Alternate probes share the same lattice site and its weight.
 					float weight = spatial_weight * site_support;
 					sum += (site_sum / site_total) * weight;
+					reflected_sum += (site_reflected / site_total) * weight;
 					total += weight;
 				}
 			}
@@ -128,18 +191,21 @@ void main() {
 		sum += seam_sum * residual;
 		total += seam_total * residual;
 		if (total > 0.0) {
-			result = vec4(min(sum / total, vec3(65504.0)), 1.0);
+			result = vec4(min(sum.rgb / total, vec3(65504.0)), 1.0 + clamp(sum.a / total, 0.0, 1.0));
+			broad = (reflected_sum + residual * seam_reflected) / total;
+			// Keep RGB premultiplied even if the truncated lobe overshoots.
+			broad = broad.a > 0.0 ? broad / max(1.0, broad.a) : vec4(0.0);
 		}
 		if (result.a <= 0.0 && cache_frame.ambient_scale > 0.0) {
 			vec3 world = (gi.inverse_view * vec4(p, 1.0)).xyz;
-			result = hybrid_receiver_irradiance(world, n);
+			// No matching lattice support. Recover both fields together, not
+			// a fabricated reflection of the combined diffuse irradiance.
+			trace_missing_lobes(world, n, dominant, gi.settings.x, true, false, result, broad);
 			if (result.a <= 0.0) {
-				// Measure unsupported lattice texels BEFORE temporal filtering.
-				// A fragment-only fixup cannot seed history or adjacent taps.
-				vec4 unused_glossy = vec4(0.0);
-				trace_missing_lobes(world, n, vec3(0.0), gi.settings.x, true, false, result, unused_glossy);
+				result = hybrid_receiver_irradiance(world, n);
 			}
 		}
 	}
-	imageStore(diffuse, sig_pixel, result);
+	imageStore(diffuse, sig_pixel, min(result, vec4(65504.0)));
+	imageStore(broad_reflection, sig_pixel, min(broad, vec4(65504.0)));
 }

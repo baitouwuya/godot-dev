@@ -2,14 +2,14 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-This document covers the custom WebGPU `RenderingDevice` driver (`drivers/webgpu/`) and Web streaming runtime (`platform/web/`) built on top of **Godot 4.7.3-rc**.
+This document covers the custom WebGPU `RenderingDevice` driver (`drivers/webgpu/`) and Web streaming runtime (`platform/web/`) built on top of **Godot 4.8**.
 
 ## Build & Toolchain Versions
 
 | Component | Version / Requirement | Location |
 | --- | --- | --- |
-| **Godot Base** | `4.7.3-rc` (`upstream/4.7` @ `fde53e7e59`) | `version.py` |
-| **Emscripten SDK** | `>= 4.0.11` (verified on `4.0.11`, `--use-port=emdawnwebgpu`) | `platform/web/detect.py` |
+| **Godot Base** | `4.8` (`4.8-stable` @ `6b1d9928da`) | `version.py` |
+| **Emscripten SDK** | `6.0.12+` recommended (`--use-port=emdawnwebgpu`) | `platform/web/detect.py` |
 | **SPIRV-Tools** | `v2026.2` (`3605cce5b11f6a085107fd400f1721cd2a59c49e`) | `thirdparty/spirv-tools/` |
 | **Dawn Tint** | Upstream `main` extract + 6 Godot patches (`C++20`) | `thirdparty/tint/` |
 
@@ -29,7 +29,7 @@ This document covers the custom WebGPU `RenderingDevice` driver (`drivers/webgpu
 
 ## Building Export Templates
 
-Activate Emscripten `>= 4.0.11` in your shell first, then run SCons from the repository root:
+Activate Emscripten `6.0.12+` in your shell first, then run SCons from the repository root:
 
 ```bash
 # Single-threaded WebGPU release template with precompiled engine shaders
@@ -43,6 +43,27 @@ scons platform=web target=template_release threads=no dlink_enabled=yes webgpu=y
 - `webgpu=yes|no`: Enables `WEBGPU_ENABLED`, `RD_ENABLED`, and `--use-port=emdawnwebgpu` (Web platform only; disables `proxy_to_pthread`).
 - `webgpu_precompile_shaders=yes|no`: Runs `drivers/webgpu/wgsl_precompile.py` on the host to generate and embed `webgpu_shader_cache.gen.h` (`WEBGPU_PRECOMPILED_SHADERS`).
 - `dlink_enabled=yes|no`: Enables WebAssembly dynamic linking for GDExtensions.
+
+### Slim templates and asset compression
+
+Godot 4.8 requires Emscripten 6.0.1 or newer; threads plus dynamic linking require **6.0.12+**. The [slim profile](../../platform/web/slim_webgpu.py) selects WebGPU only, drops WebGL2 fallback and uses `text_server_fb`. Pass `optimize=speed` on the command line to override the Web size default.
+
+```bash
+scons platform=web target=template_release threads=yes profile=platform/web/slim_webgpu.py optimize=speed
+```
+
+In the Web export preset, set `asset_compression/preset` to **Custom** and `asset_compression/images/mode` to **Basis Universal (UASTC + RDO)**. This lossy export transform is not ETC1S. Leave `preserve_progressive_mips` enabled for progressive mip loading.
+
+### Offline shader plans
+
+Godot 4.8 uses the `WGP2` WebGPU container. Run the project on this fork with Vulkan and `--generate-spirv-debug-info` in a fresh ShaderRD cache directory. Do not mix in older captures.
+
+```bash
+python -B drivers/webgpu/tint_cli/build.py
+python -B drivers/webgpu/wgsl_precompile.py --capture game path/to/shader_cache --bundle game.wgslcache
+```
+
+Place `game.wgslcache` beside the matching Web export. The outer format remains `GDWGCACH` v1, gzip by default; `--uncompressed` writes raw bytes. `webgpu_precompile_shaders=yes` embeds engine plans; `no` generates only the compiler fingerprint without building host Tint. Both modes check the WGP2 fingerprint, SPIR-V hashes and compile options. Cache misses compile at runtime.
 
 ### Local Serving (with HTTP Range & ETag)
 
@@ -62,6 +83,6 @@ python platform/web/serve.py --root <export_dir> --port 8076 --no-browser
 | Driver & Submission | `drivers/webgpu/rendering_device_driver_webgpu.*`, `rendering_context_driver_webgpu.*`, `webgpu_submission.cpp` |
 | Pipelines, Bind Groups & Passes | `drivers/webgpu/webgpu_pipelines.cpp`, `webgpu_bind_groups.cpp`, `webgpu_passes.cpp`, `webgpu_draw_dispatch.cpp` |
 | Buffers, Textures & Formats | `drivers/webgpu/webgpu_buffers.cpp`, `webgpu_textures.cpp`, `webgpu_formats.cpp` |
-| Shader Compiler & Precompiler | `drivers/webgpu/tint_wrapper.cpp`, `spirv_preprocess.cpp`, `wgsl_precompile.py`, `rendering_shader_container_webgpu.cpp` |
+| Shader Compiler & Precompiler | `drivers/webgpu/tint_wrapper.cpp`, `spirv/spirv_compile.cpp`, `wgsl_precompile.py`, `rendering_shader_container_webgpu.cpp` |
 | Web Streaming & Shell | `platform/web/web_pack_stream.*`, `platform/web/js/engine/{preloader,config,engine}.js`, `platform/web/serve.py`, `misc/dist/html/full-size.html` |
 | Vendored Tint Patches | [thirdparty/tint/patches/README.md](../../thirdparty/tint/patches/README.md) |

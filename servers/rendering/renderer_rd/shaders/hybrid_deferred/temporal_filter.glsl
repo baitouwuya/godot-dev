@@ -27,7 +27,7 @@ bool compatible_history(ivec2 pixel, uvec4 surface, vec2 uv, ivec2 prev, out boo
 	uvec4 previous = texelFetch(previous_geometry, prev, 0);
 #ifdef MODE_SPECULAR
 	// Inactive broad tiles have no temporal glossy signal.
-	if (!gi_same_lobe(gi_roughness(surface), gi_roughness(previous))) {
+	if (gi_broad_weight(gi_roughness(previous)) >= 1.0 || !gi_same_lobe(gi_roughness(surface), gi_roughness(previous))) {
 		return false;
 	}
 #endif
@@ -58,9 +58,9 @@ void main() {
 	float hit_dist = 0.0;
 #ifdef MODE_SPECULAR
 	hit_dist = texelFetch(hit_distance, sig_pixel, 0).r;
-	if (roughness >= GI_ROUGH_REFLECTION_END) {
-		// The broad lobe is already filtered diffuse. A second history makes
-		// it trail the diffuse result and survive disocclusions.
+	if (gi_broad_weight(roughness) >= 1.0) {
+		// The broad lobe has its own probe quadrature history. Do not
+		// integrate the same batches again across disocclusions.
 		float luma = gi_signal_luma(signal);
 		imageStore(next_signal, sig_pixel, signal);
 		imageStore(next_moments, sig_pixel, vec4(luma, luma * luma, 1.0, hit_dist));
@@ -73,7 +73,7 @@ void main() {
 	vec4 history_signal = vec4(0.0);
 	vec4 old = vec4(0.0);
 	bool depth_motion = false;
-	if (gi.state.y != 0u && gi_inside(prev)) {
+	if (gi_has_owner(surface) && gi.state.y != 0u && gi_inside(prev)) {
 		bool compatible = compatible_history(pixel, surface, uv, prev, depth_motion);
 		if (!compatible) {
 			// A subpixel shift can put the nearest sample on the other side
@@ -105,7 +105,7 @@ void main() {
 				old.xy = vec2(old_luma, old_luma * old_luma);
 			}
 #ifdef MODE_SPECULAR
-			if (roughness <= GI_MIRROR_ROUGHNESS && abs(old.w - hit_dist) >= max(0.18, hit_dist * 0.06)) {
+			if (hit_dist >= 0.0 && roughness <= GI_MIRROR_ROUGHNESS && abs(old.w - hit_dist) >= max(0.18, hit_dist * 0.06)) {
 				old.z = 0.0;
 			}
 #else
@@ -119,7 +119,20 @@ void main() {
 #ifdef MODE_SPECULAR
 	// No new ray: transport the validated premultiplied signal, distance
 	// and moments as a unit. Never count an interpolated neighbor as a ray.
-	if (hit_dist < 0.0) {
+	if (hit_dist == GI_UNRESOLVED_RAY) {
+		// Reuse only a compatible previously measured hit, with current
+		// visibility. A previous miss cannot supply local outgoing radiance.
+		if (old.z > 1.0 && history_signal.a > 0.0) {
+			signal.rgb = min(history_signal.rgb * (signal.a / history_signal.a), vec3(65504.0));
+			old.z -= 1.0;
+		} else {
+			old = vec4(0.0); // Adjacent compatible hits may fill the hole.
+		}
+		imageStore(next_signal, sig_pixel, signal);
+		imageStore(next_moments, sig_pixel, old);
+		return;
+	}
+	if (hit_dist == GI_SKIPPED_RAY) {
 		imageStore(next_signal, sig_pixel, history_signal);
 		imageStore(next_moments, sig_pixel, old);
 		return;
@@ -154,11 +167,11 @@ void main() {
 				}
 				ivec2 tap = tap_sig * scale;
 				uvec4 neighbor = texelFetch(geometry, tap, 0);
-				if (any(notEqual(neighbor.xy, surface.xy))) {
+				if (!gi_valid(neighbor) || !gi_spatial_match(surface.xy, gi_dynamic(surface), neighbor)) {
 					continue;
 				}
 #ifdef MODE_SPECULAR
-				if (!gi_same_lobe(roughness, gi_roughness(neighbor))) {
+				if (gi_broad_weight(gi_roughness(neighbor)) >= 1.0 || !gi_same_lobe(roughness, gi_roughness(neighbor))) {
 					continue;
 				}
 				float distance_to_hit = texelFetch(hit_distance, tap_sig, 0).r;
@@ -180,6 +193,12 @@ void main() {
 		}
 	}
 
+	// Reject stale low-frequency transport if the current hemisphere opens
+	// or closes, even on static receivers next to a moving occluder.
+#ifndef MODE_SPECULAR
+	float visibility_agreement = 1.0 - abs(gi_coverage(signal) - gi_coverage(history_signal));
+	old.z *= visibility_agreement * visibility_agreement;
+#endif
 	float weight = old.z / (old.z + 1.0);
 	if (count > 1.0 && history_signal.a > 0.0) {
 		neighborhood /= count;
@@ -208,11 +227,8 @@ void main() {
 		if (roughness > GI_MIRROR_ROUGHNESS && hit_mass > 0.0) {
 			hit_dist = mix(hit_dist * signal.a, old.w * history_signal.a, weight) / hit_mass;
 		}
-		signal = mix(signal, history_signal, weight);
-#else
-		float coverage = mix(signal.a, history_signal.a, weight);
-		signal = vec4(mix(signal.rgb * signal.a, history_signal.rgb * history_signal.a, weight) / coverage, coverage);
 #endif
+		signal = mix(signal, history_signal, weight);
 	}
 	imageStore(next_signal, sig_pixel, signal);
 	imageStore(next_moments, sig_pixel, vec4(moments, min(old.z + 1.0, 32.0), hit_dist));

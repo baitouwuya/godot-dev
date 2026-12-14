@@ -10,16 +10,21 @@ Import("env")
 # The HTTP server "targets". Run with "scons p=web serve", or "scons p=web run"
 if "serve" in COMMAND_LINE_TARGETS or "run" in COMMAND_LINE_TARGETS:
     import os
+    import sys
 
     from serve import serve
 
     port = os.environ.get("GODOT_WEB_TEST_PORT", 8060)
+    run = "run" in COMMAND_LINE_TARGETS
+    https = os.environ.get("GODOT_WEB_TEST_SSL", "").lower() in ["1", "true"]
+    key = os.environ.get("GODOT_WEB_TEST_SSL_KEY", "")
+    cert = os.environ.get("GODOT_WEB_TEST_SSL_CERT", "")
     try:
         port = int(port)
     except Exception:
         print_error("GODOT_WEB_TEST_PORT must be a valid integer")
         sys.exit(255)
-    serve(env.Dir(env.GetTemplateZipPath()).abspath, port, "run" in COMMAND_LINE_TARGETS)
+    serve(env.Dir(env.GetTemplateZipPath()).abspath, port, https, run, key=key, cert=cert)
     sys.exit(0)
 
 web_files = [
@@ -28,6 +33,7 @@ web_files = [
     "display_server_web.cpp",
     "http_client_web.cpp",
     "javascript_bridge_singleton.cpp",
+    "remote_debugger_peer_messageport.cpp",
     "web_main.cpp",
     "web_pack_stream.cpp",
     "os_web.cpp",
@@ -37,15 +43,29 @@ if env["target"] == "editor":
     env.add_source_files(web_files, "editor/*.cpp")
 
 sys_env = env.Clone()
-rendering_drivers = [name for option, name in (("webgpu", "webgpu"), ("opengl3", "opengl3")) if env[option]]
+
+# Publish only the compiled rendering options to the Engine's startup negotiation.
+rendering_drivers = []
+rendering_methods = []
+if env["webgpu"]:
+    rendering_drivers.append("webgpu")
+    if env["forward_plus_renderer"]:
+        rendering_methods.append("forward_plus")
+    if env["forward_mobile_renderer"]:
+        rendering_methods.append("mobile")
+if env["opengl3"]:
+    rendering_drivers.append("opengl3")
+    rendering_methods.append("gl_compatibility")
 backend_config = env.Textfile(
     "#bin/godot${PROGSUFFIX}.backends.js",
     [
         f"Module['godotRenderingDrivers'] = {json.dumps(rendering_drivers)};",
-        f"Module['godotThreaded'] = {json.dumps(bool(env['threads']))};",
+        f"Module['godotRenderingMethods'] = {json.dumps(rendering_methods)};",
+        f"Module['godotThreaded'] = {json.dumps(env['threads'])};",
     ],
 )
 sys_env.Append(JS_PRE=backend_config)
+
 sys_env.AddJSLibraries([
     "js/libs/library_godot_audio.js",
     "js/libs/library_godot_display.js",
@@ -56,6 +76,7 @@ sys_env.AddJSLibraries([
     "js/libs/library_godot_runtime.js",
     "js/libs/library_godot_input.js",
     "js/libs/library_godot_webgl2.js",
+    "js/libs/library_godot_debugger.js",
 ])
 sys_env.AddJSExterns([
     "js/libs/library_godot_webgl2.externs.js",
@@ -67,6 +88,8 @@ sys_env.AddJSPost([
 
 if env["javascript_eval"]:
     sys_env.AddJSLibraries(["js/libs/library_godot_javascript_singleton.js"])
+if env["target"] == "editor":
+    sys_env.AddJSLibraries(["js/libs/library_godot_editor_debugger.js"])
 if env["webgpu"]:
     sys_env.AddJSLibraries([
         "js/libs/library_godot_webgpu.js",
@@ -74,22 +97,25 @@ if env["webgpu"]:
     ])
 
 for lib in sys_env["JS_LIBS"]:
-    sys_env.Append(LINKFLAGS=["--js-library", lib.abspath.replace("\\", "/")])
+    sys_env.Append(LINKFLAGS=["--js-library", lib.abspath])
 for js in sys_env["JS_PRE"]:
-    sys_env.Append(LINKFLAGS=["--pre-js", js.abspath.replace("\\", "/")])
+    sys_env.Append(LINKFLAGS=["--pre-js", js.abspath])
 for js in sys_env["JS_POST"]:
-    sys_env.Append(LINKFLAGS=["--post-js", js.abspath.replace("\\", "/")])
+    sys_env.Append(LINKFLAGS=["--post-js", js.abspath])
 
 # Add JS externs to Closure.
 sys_env["ENV"]["EMCC_CLOSURE_ARGS"] = sys_env["ENV"].get("EMCC_CLOSURE_ARGS", "")
 for ext in sys_env["JS_EXTERNS"]:
-    sys_env["ENV"]["EMCC_CLOSURE_ARGS"] += " --externs " + ext.abspath.replace("\\", "/")
+    sys_env["ENV"]["EMCC_CLOSURE_ARGS"] += " --externs " + ext.abspath
 sys_env["ENV"]["EMCC_CLOSURE_ARGS"] = sys_env["ENV"]["EMCC_CLOSURE_ARGS"].strip()
 
 if len(env["EXPORTED_FUNCTIONS"]):
     sys_env.Append(LINKFLAGS=["-sEXPORTED_FUNCTIONS=" + repr(sorted(list(set(env["EXPORTED_FUNCTIONS"]))))])
 if len(env["EXPORTED_RUNTIME_METHODS"]):
     sys_env.Append(LINKFLAGS=["-sEXPORTED_RUNTIME_METHODS=" + repr(sorted(list(set(env["EXPORTED_RUNTIME_METHODS"]))))])
+
+# Wrap the JavaScript support code around a closure named Godot.
+sys_env.Append(LINKFLAGS=["-sMODULARIZE=1", "-sEXPORT_NAME='Godot'"])
 
 build = []
 build_targets = ["#bin/godot${PROGSUFFIX}.js", "#bin/godot${PROGSUFFIX}.wasm"]
@@ -101,12 +127,14 @@ if env["dlink_enabled"]:
     # Configure it as a main module (dynamic linking support).
     sys_env["CCFLAGS"].remove("-sSIDE_MODULE=2")
     sys_env["LINKFLAGS"].remove("-sSIDE_MODULE=2")
-    sys_env.Append(CCFLAGS=["-s", "MAIN_MODULE=1"])
-    sys_env.Append(LINKFLAGS=["-s", "MAIN_MODULE=1"])
-    sys_env.Append(LINKFLAGS=["-s", "EXPORT_ALL=1"])
-    sys_env.Append(LINKFLAGS=["-s", "WARN_ON_UNDEFINED_SYMBOLS=0"])
+    sys_env.Append(CCFLAGS=["-sMAIN_MODULE=1"])
+    sys_env.Append(LINKFLAGS=["-sMAIN_MODULE=1"])
+    sys_env.Append(LINKFLAGS=["-sEXPORT_ALL=1"])
+    sys_env.Append(LINKFLAGS=["-sWARN_ON_UNDEFINED_SYMBOLS=0"])
     sys_env["CCFLAGS"].remove("-fvisibility=hidden")
     sys_env["LINKFLAGS"].remove("-fvisibility=hidden")
+    sys_env.Append(CCFLAGS=["-fwasm-exceptions"])
+    sys_env.Append(LINKFLAGS=["-fwasm-exceptions"])
 
     # The main emscripten runtime, with exported standard libraries.
     sys = sys_env.add_program(build_targets, ["web_runtime.cpp"])
@@ -130,6 +158,9 @@ engine = [
     "js/engine/config.js",
     "js/engine/engine.js",
 ]
+if env["target"] == "editor":
+    engine += ["js/engine/iframe.js"]
+
 externs = [env.File("#platform/web/js/engine/engine.externs.js")]
 js_engine = env.CreateEngineFile("#bin/godot${PROGSUFFIX}.engine.js", engine, externs, env["threads"])
 env.Depends(js_engine, externs)

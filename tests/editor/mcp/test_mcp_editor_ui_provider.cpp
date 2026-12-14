@@ -389,23 +389,21 @@ TEST_CASE("[MCP][UI] BaseButton semantic activation preserves toggle state and s
 	SIGNAL_WATCH(&button, "pressed");
 	SIGNAL_WATCH(&button, "toggled");
 
-	button.activate();
+	button.press();
 	CHECK(button.is_pressed());
 	Array empty_signal_args = { {} };
 	SIGNAL_CHECK("pressed", empty_signal_args);
 	Array toggled_args = { { true } };
 	SIGNAL_CHECK("toggled", toggled_args);
 
-	button.activate();
+	button.press();
 	CHECK_FALSE(button.is_pressed());
 	SIGNAL_CHECK("pressed", empty_signal_args);
 	toggled_args = { { false } };
 	SIGNAL_CHECK("toggled", toggled_args);
 
 	button.set_disabled(true);
-	ERR_PRINT_OFF;
-	button.activate();
-	ERR_PRINT_ON;
+	button.press();
 	CHECK_FALSE(button.is_pressed());
 
 	Button radio;
@@ -414,7 +412,7 @@ TEST_CASE("[MCP][UI] BaseButton semantic activation preserves toggle state and s
 	group.instantiate();
 	radio.set_button_group(group);
 	radio.set_pressed(true);
-	radio.activate();
+	radio.press();
 	CHECK(radio.is_pressed());
 }
 

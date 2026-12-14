@@ -15,12 +15,19 @@ if env["metal"]:
 
 thirdparty_obj = []
 
+# fsr2.h provides the inline WEB_ENABLED stub, which needs no AMD SDK.
 if env["platform"] != "web":
     thirdparty_dir = "#thirdparty/amd-fsr2/"
     thirdparty_sources = ["ffx_assert.cpp", "ffx_fsr2.cpp"]
     thirdparty_sources = [thirdparty_dir + file for file in thirdparty_sources]
 
     env_effects.Prepend(CPPPATH=[thirdparty_dir])
+    # This flag controls FSR2 symbol exports, not compiler selection.
+    env_effects.Append(CPPDEFINES=["FFX_GCC"])
+    env_thirdparty = env_effects.Clone()
+    env_thirdparty.disable_warnings()
+    env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
+    env.servers_sources += thirdparty_obj
 
 
 def areatex_builder(target, source, env):
@@ -34,7 +41,7 @@ def areatex_builder(target, source, env):
 #define AREATEX_SIZE (AREATEX_HEIGHT * AREATEX_PITCH)
 
 inline constexpr const unsigned char area_tex_png[] = {{
-{methods.format_buffer(buffer, 1)}
+	{methods.format_buffer(buffer, 1)}
 }};
 """)
 
@@ -53,31 +60,26 @@ def searchtex_builder(target, source, env):
 #define SEARCHTEX_SIZE (SEARCHTEX_HEIGHT * SEARCHTEX_PITCH)
 
 inline constexpr const unsigned char search_tex_png[] = {{
-{methods.format_buffer(buffer, 1)}
+	{methods.format_buffer(buffer, 1)}
 }};
 """)
 
 
 env.CommandNoCache("smaa_search_tex.gen.h", "#thirdparty/smaa/SearchTex.png", env.Run(searchtex_builder))
 
-# This flag doesn't actually control anything GCC specific in FSR2. It determines
-# if symbols should be exported, which is not required for Godot.
-env_effects.Append(CPPDEFINES=["FFX_GCC"])
-
-if env["platform"] != "web":
-    env_thirdparty = env_effects.Clone()
-    env_thirdparty.disable_warnings()
-    env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
-    env.servers_sources += thirdparty_obj
-
 # Keep the FSR 3 headers and C symbols isolated from the older FSR 2 SDK.
 if env["platform"] != "web" and (env["vulkan"] or env["d3d12"]):
     fsr3_dir = "#thirdparty/amd-fsr3/"
-    env_fsr3 = env_effects.Clone()
+    env_fsr3 = env.Clone()  # Do not inherit the FSR 2 include directory or FFX_GCC.
     env_fsr3.Prepend(CPPPATH=[fsr3_dir + "include", fsr3_dir])
+    env_fsr3.Append(
+        CPPDEFINES=[
+            ("ffxAssertReport", "godot_fsr3AssertReport"),
+            ("ffxAssertSetPrintingCallback", "godot_fsr3AssertSetPrintingCallback"),
+        ]
+    )
     env_fsr3_vendor = env_fsr3.Clone()
     env_fsr3_vendor.disable_warnings()
-    env_fsr3_vendor.Append(CPPDEFINES=[("ffxAssertReport", "godot_fsr3AssertReport"), ("ffxAssertSetPrintingCallback", "godot_fsr3AssertSetPrintingCallback")])
     fsr3_sources = ["ffx_assert.cpp", "ffx_message.cpp", "ffx_object_management.cpp", "ffx_fsr3upscaler.cpp"]
     env_fsr3_vendor.add_source_files(env.servers_sources, [fsr3_dir + f for f in fsr3_sources])
     env_fsr3.add_source_files(env.servers_sources, "fsr3.cpp")

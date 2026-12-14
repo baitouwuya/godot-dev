@@ -342,32 +342,30 @@ bool get_completion_limit(const Dictionary &p_arguments, int &r_value, String &r
 	return true;
 }
 
-int completion_kind(ScriptLanguage::CodeCompletionKind p_kind) {
+int completion_kind(EditorLanguage::CompletionKind p_kind) {
 	switch (p_kind) {
-		case ScriptLanguage::CODE_COMPLETION_KIND_ENUM:
+		case EditorLanguage::CompletionKind::ENUM:
 			return LSP::CompletionItemKind::Enum;
-		case ScriptLanguage::CODE_COMPLETION_KIND_CLASS:
+		case EditorLanguage::CompletionKind::CLASS:
 			return LSP::CompletionItemKind::Class;
-		case ScriptLanguage::CODE_COMPLETION_KIND_MEMBER:
+		case EditorLanguage::CompletionKind::MEMBER_VARIABLE:
 			return LSP::CompletionItemKind::Property;
-		case ScriptLanguage::CODE_COMPLETION_KIND_FUNCTION:
+		case EditorLanguage::CompletionKind::FUNCTION:
 			return LSP::CompletionItemKind::Method;
-		case ScriptLanguage::CODE_COMPLETION_KIND_SIGNAL:
+		case EditorLanguage::CompletionKind::SIGNAL:
 			return LSP::CompletionItemKind::Event;
-		case ScriptLanguage::CODE_COMPLETION_KIND_CONSTANT:
+		case EditorLanguage::CompletionKind::CONSTANT:
 			return LSP::CompletionItemKind::Constant;
-		case ScriptLanguage::CODE_COMPLETION_KIND_VARIABLE:
+		case EditorLanguage::CompletionKind::VARIABLE:
 			return LSP::CompletionItemKind::Variable;
-		case ScriptLanguage::CODE_COMPLETION_KIND_FILE_PATH:
+		case EditorLanguage::CompletionKind::FILE_PATH:
 			return LSP::CompletionItemKind::File;
-		case ScriptLanguage::CODE_COMPLETION_KIND_NODE_PATH:
+		case EditorLanguage::CompletionKind::NODE_PATH:
 			return LSP::CompletionItemKind::Snippet;
-		case ScriptLanguage::CODE_COMPLETION_KIND_KEYWORD:
+		case EditorLanguage::CompletionKind::KEYWORD:
 			return LSP::CompletionItemKind::Keyword;
-		case ScriptLanguage::CODE_COMPLETION_KIND_PLAIN_TEXT:
+		case EditorLanguage::CompletionKind::PLAIN_TEXT:
 			return LSP::CompletionItemKind::Text;
-		case ScriptLanguage::CODE_COMPLETION_KIND_MAX:
-			break;
 	}
 	return LSP::CompletionItemKind::Text;
 }

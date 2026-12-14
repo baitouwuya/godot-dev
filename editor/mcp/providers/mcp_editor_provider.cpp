@@ -106,14 +106,14 @@ Dictionary MCPEditorProvider::get_state(const Dictionary &, const Dictionary &) 
 	PackedStringArray open_scripts;
 	PackedStringArray unsaved_scripts;
 	ScriptEditor *script_editor = ScriptEditor::get_singleton();
-	if (script_editor) {
+	if (script_editor && script_editor->get_script_container()) {
 		const Vector<Ref<Script>> scripts = script_editor->get_open_scripts();
 		for (const Ref<Script> &script : scripts) {
 			if (script.is_valid() && !script->get_path().is_empty()) {
 				open_scripts.push_back(script->get_path());
 			}
 		}
-		unsaved_scripts = script_editor->get_unsaved_scripts();
+		unsaved_scripts = script_editor->get_script_container()->get_unsaved_scripts();
 	}
 	PackedStringArray unsaved_scenes;
 	EditorInterface *editor_interface = EditorInterface::get_singleton();

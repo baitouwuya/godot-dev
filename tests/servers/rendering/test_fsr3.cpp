@@ -267,6 +267,7 @@ TEST_CASE("[FSR3] Interface can dispatch and destroy independent eye contexts") 
 	CHECK(implementation.destroyed[1]);
 }
 
+#if defined(RD_ENABLED) && !defined(WEB_ENABLED) && (defined(VULKAN_ENABLED) || defined(D3D12_ENABLED))
 TEST_CASE("[FSR3] ffx_api project setting defaults on and accepts overrides") {
 	ProjectSettings *settings = ProjectSettings::get_singleton();
 	const StringName name = "rendering/scaling_3d/fsr3_use_ffx_api";
@@ -279,6 +280,7 @@ TEST_CASE("[FSR3] ffx_api project setting defaults on and accepts overrides") {
 	CHECK(settings->get_setting_with_override(name) == Variant(true));
 	settings->set_setting(name, previous);
 }
+#endif
 
 TEST_CASE("[FSR3] ffx_api orders compatible versions independently of provider IDs") {
 	const uint64_t native_effect = uint64_t(0xf5a5ca1e) << 32;

@@ -27,10 +27,7 @@ layout(set = 0, binding = 8, std430) restrict writeonly buffer Irradiance { vec4
 
 void main() {
 	uvec3 g = gl_GlobalInvocationID;
-	uint slot = g.z >> 3u;
-	uint b = jobs[CACHE_RELIGHT_LIST + slot];
-	ivec3 p = ivec3(cache_brick(b)) * 8 + ivec3(g & 7u);
-	p.x += int(g.x >> 3u) * 64;
+	ivec3 p = cache_relight_address(g);
 	uvec4 surface = texelFetch(cache_surface, p, 0);
 	if ((surface.y >> 24u) == 0u) {
 		return;
@@ -86,5 +83,5 @@ void main() {
 			E += light.energy_attenuation.rgb * weight;
 		}
 	}
-	direct[g.x + 16u * g.y + 128u * g.z] = vec4(max(E, vec3(0.0)), 0.0);
+	direct[cache_relight_index(g)] = vec4(max(E, vec3(0.0)), 0.0);
 }

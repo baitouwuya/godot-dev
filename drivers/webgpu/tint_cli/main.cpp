@@ -2,7 +2,8 @@
 #include "tint_wrapper.h"
 
 #include <json/json.h>
-#include <mbedtls/sha256.h>
+#include <psa/crypto.h>
+#include <psa/crypto_extra.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -29,7 +30,8 @@ std::optional<Stage> stage_of(const std::string &p_name) {
 
 std::string byte_hash(const std::string &p_bytes) {
 	std::array<unsigned char, 32> digest{};
-	if (mbedtls_sha256(reinterpret_cast<const unsigned char *>(p_bytes.data()), p_bytes.size(), digest.data(), 0) != 0) {
+	size_t written = 0;
+	if (psa_hash_compute(PSA_ALG_SHA_256, reinterpret_cast<const uint8_t *>(p_bytes.data()), p_bytes.size(), digest.data(), digest.size(), &written) != PSA_SUCCESS || written != digest.size()) {
 		throw std::runtime_error("SHA-256 computation failed");
 	}
 	constexpr char hex[] = "0123456789abcdef";
@@ -89,10 +91,17 @@ CompileOptions read_options(const Json::Value &p_value) {
 		throw std::runtime_error("Unknown subgroup lowering profile: " + subgroup);
 	}
 	for (const auto &item : p_value["specialization"]) {
-		options.specialization.emplace(required_u32(item["id"], "id"), required_u32(item["bits"], "bits"));
+		const uint32_t id = required_u32(item["id"], "id");
+		std::optional<uint32_t> bits;
+		if (!item["bits"].isNull()) {
+			bits = required_u32(item["bits"], "bits");
+		}
+		if (!options.specialization.emplace(id, bits).second) {
+			throw std::runtime_error("Duplicate specialization ID");
+		}
 	}
 	for (const auto &item : p_value["immutable_samplers"]) {
-		options.immutable_samplers.emplace(read_key(item, Role::SAMPLER), required_u32(item["descriptor"], "descriptor"));
+		options.immutable_samplers.emplace(read_key(item, Role::SAMPLER), required_u32(item["equivalence"], "equivalence"));
 	}
 	for (const auto &item : p_value["raw_depth"]) {
 		options.raw_depth.push_back(read_key(item, Role::TEXTURE));
@@ -242,6 +251,10 @@ Json::Value run_job(const Json::Value &p_job, const fs::path &p_dir) {
 				auto &output = record["stages"][stage_names[static_cast<size_t>(stage.stage)]];
 				output["entry_point"] = stage.entry_point;
 				output["wgsl_sha256"] = byte_hash(stage.wgsl);
+				output["override_ids"] = Json::Value(Json::arrayValue);
+				for (uint32_t id : stage.override_ids) {
+					output["override_ids"].append(id);
+				}
 				output["wgsl"] = std::move(stage.wgsl);
 			}
 		}
@@ -273,8 +286,13 @@ int main(int argc, char **argv) {
 		std::cerr << "Invalid manifest (expected nonempty jobs array): " << errors << '\n';
 		return 1;
 	}
+	if (psa_crypto_init() != PSA_SUCCESS) {
+		std::cerr << "PSA Crypto initialization failed\n";
+		return 1;
+	}
 	Json::Value response(Json::objectValue);
 	response["schema"] = SHADER_PLAN_VERSION;
+	response["container"] = "WGP2";
 	response["jobs"] = Json::Value(Json::arrayValue);
 	bool success = true;
 	for (const auto &job : request["jobs"]) {
@@ -282,6 +300,7 @@ int main(int argc, char **argv) {
 		success &= result["ok"].asBool();
 		response["jobs"].append(std::move(result));
 	}
+	mbedtls_psa_crypto_free();
 	std::ofstream out(fs::u8path(argv[4]), std::ios::binary);
 	Json::StreamWriterBuilder writer;
 	writer["indentation"] = "";

@@ -34,6 +34,7 @@
 #include "godot_lsp.h"
 
 #include "core/error/error_macros.h"
+#include "core/object/editor_language.h"
 #include "core/variant/variant.h"
 
 class GDScriptAnalysisSession;
@@ -75,9 +76,6 @@ protected:
 	void apply_new_signal(Object *obj, String function, PackedStringArray args);
 
 public:
-	String root;
-	String root_uri;
-
 	HashMap<StringName, ClassMembers> native_members;
 
 public:
@@ -89,8 +87,8 @@ public:
 	void publish_diagnostics(const String &p_path);
 	void publish_diagnostics(const String &p_path, const Array &p_diagnostics, int p_client_id = -1);
 	void publish_diagnostics(const Ref<GDScriptAnalysisSession> &p_session, const String &p_path, int p_client_id = -1);
-	void completion(const LSP::CompletionParams &p_params, List<ScriptLanguage::CodeCompletionOption> *r_options);
-	void completion(const Ref<GDScriptAnalysisSession> &p_session, const LSP::CompletionParams &p_params, List<ScriptLanguage::CodeCompletionOption> *r_options);
+	void completion(const LSP::CompletionParams &p_params, List<EditorLanguage::CompletionOption> *r_options);
+	void completion(const Ref<GDScriptAnalysisSession> &p_session, const LSP::CompletionParams &p_params, List<EditorLanguage::CompletionOption> *r_options);
 
 	const LSP::DocumentSymbol *resolve_symbol(const LSP::TextDocumentPositionParams &p_doc_pos, const String &p_symbol_name = "", bool p_func_required = false);
 	const LSP::DocumentSymbol *resolve_symbol(const Ref<GDScriptAnalysisSession> &p_session, const LSP::TextDocumentPositionParams &p_doc_pos, const String &p_symbol_name = "", bool p_func_required = false);
@@ -101,7 +99,7 @@ public:
 	Dictionary generate_script_api(const String &p_path);
 	Dictionary generate_script_api(const Ref<GDScriptAnalysisSession> &p_session, const String &p_path);
 	Error resolve_signature(const LSP::TextDocumentPositionParams &p_doc_pos, LSP::SignatureHelp &r_signature);
-	Error resolve_signature(const Ref<GDScriptAnalysisSession> &p_session, const LSP::TextDocumentPositionParams &p_doc_pos, LSP::SignatureHelp &r_signature);
+	Error resolve_signature(const Ref<GDScriptAnalysisSession> &p_session, const LSP::TextDocumentPositionParams &p_doc_pos, const HashSet<String> &p_allowed_html_tags, LSP::SignatureHelp &r_signature);
 	Dictionary rename(const LSP::TextDocumentPositionParams &p_doc_pos, const String &new_name);
 	Dictionary rename(const Ref<GDScriptAnalysisSession> &p_session, const LSP::TextDocumentPositionParams &p_doc_pos, const String &new_name);
 	bool can_rename(const LSP::TextDocumentPositionParams &p_doc_pos, LSP::DocumentSymbol &r_symbol, LSP::Range &r_range);

@@ -14,15 +14,15 @@ layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
 
+#include "../area_lights_inc.glsl"
 #include "../cluster_data_inc.glsl"
 #include "../light_data_inc.glsl"
 #include "../oct_inc.glsl"
 
-#include "../area_lights_inc.glsl"
-
 #ifdef ENABLE_WORLD_CACHE
 #define CACHE_AMBIENT_SET 1
 #define CACHE_AMBIENT_BINDING 0
+#include "../hybrid_deferred/cache_plane_inc.glsl"
 #include "../hybrid_deferred/cache_ambient_inc.glsl"
 layout(set = 1, binding = 3) uniform utexture3D fog_cache_occupancy;
 #endif
@@ -96,7 +96,7 @@ struct VoxelGIData {
 	bool blend_ambient; // 4 - 92
 	uint mipmaps; // 4 - 96
 
-	vec3 pad; // 12 - 108
+	vec3 octree_size; // 12 - 108
 	float exposure_normalization; // 4 - 112
 };
 
@@ -193,7 +193,8 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	float temporal_blend;
 
 	vec2 sky_border_size;
-	vec2 pad;
+	float sky_radiance_scale;
+	float pad;
 
 	mat3x4 cam_rotation;
 	mat4 to_prev_view;
@@ -297,12 +298,12 @@ const vec3 halton_map[TEMPORAL_FRAMES] = vec3[](
 		vec3(0.03125, 0.59259259, 0.32));
 
 #ifdef ENABLE_WORLD_CACHE
-// Fog consumes the spherical mean of incident radiance (SDFGI's L0), not
-// the premultiplied surface correction used by forward materials. Follow
-// each axis independently so one contact doesn't hide the other five cones.
-vec3 fog_cache_ambient(vec3 world) {
+// Only light returned by a surface belongs to GI injection. A miss has zero
+// local radiance, but still occupies its solid angle in the phase integral.
+// Normalize the six-point quadrature so constant radiance stays constant.
+vec3 fog_cache_bounce(vec3 world, vec3 view_ray) {
 	vec3 sum = vec3(0.0);
-	mat3 rotation = mat3(hybrid_cache.sky_rotation[0].xyz, hybrid_cache.sky_rotation[1].xyz, hybrid_cache.sky_rotation[2].xyz);
+	float normalization = 0.0;
 	for (int i = 0; i < 6; ++i) {
 		ivec3 axis = CACHE_AXES[i];
 		vec4 incident = vec4(0.0);
@@ -325,19 +326,11 @@ vec3 fog_cache_ambient(vec3 world) {
 				}
 			}
 		}
-		vec3 environment = hybrid_cache.ambient.rgb;
-		if (incident.a < 1.0 && hybrid_cache.ambient.w > 0.0) {
-			vec2 uv = vec3_to_oct_with_border(rotation * vec3(axis), params.sky_border_size);
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-			vec3 sky = textureLod(sampler2DArray(sky_texture, linear_sampler_with_mipmaps), vec3(uv, MAX_SKY_LOD), 0.0).rgb;
-#else
-			vec3 sky = textureLod(sampler2D(sky_texture, linear_sampler_with_mipmaps), uv, MAX_SKY_LOD).rgb;
-#endif
-			environment += sky * hybrid_cache.ambient.w;
-		}
-		sum += incident.rgb + environment * (1.0 - incident.a);
+		float weight = henyey_greenstein(dot(view_ray, vec3(axis)), params.phase_g);
+		sum += incident.rgb * weight;
+		normalization += weight;
 	}
-	return sum * (hybrid_cache.ambient_scale / 6.0);
+	return sum / max(normalization, 1e-8);
 }
 #endif
 
@@ -507,10 +500,8 @@ void main() {
 				isotropic = textureLod(sampler2D(sky_texture, linear_sampler_with_mipmaps), vec3_to_oct_with_border(vec3(0.0, 1.0, 0.0), params.sky_border_size), mip_bias).rgb;
 				anisotropic = textureLod(sampler2D(sky_texture, linear_sampler_with_mipmaps), vec3_to_oct_with_border(scatter_direction, params.sky_border_size), mip_bias).rgb;
 #endif //USE_RADIANCE_OCTMAP_ARRAY
-#ifdef ENABLE_WORLD_CACHE
-				isotropic *= hybrid_cache.sky_rotation[1].w;
-				anisotropic *= hybrid_cache.sky_rotation[1].w;
-#endif
+				isotropic *= params.sky_radiance_scale;
+				anisotropic *= params.sky_radiance_scale;
 			}
 
 			total_light += mix(params.ambient_color, mix(isotropic, anisotropic, abs(params.phase_g)), params.sky_contribution) * params.ambient_inject;
@@ -769,7 +760,7 @@ void main() {
 #ifdef ENABLE_WORLD_CACHE
 				voxel_covered = true;
 #endif
-				position /= voxel_gi_instances.data[i].bounds;
+				position /= voxel_gi_instances.data[i].octree_size;
 
 				vec4 light = vec4(0.0);
 				for (uint j = 0; j < voxel_gi_instances.data[i].mipmaps; j++) {
@@ -785,11 +776,11 @@ void main() {
 		}
 
 #ifdef ENABLE_WORLD_CACHE
-		if (!voxel_covered && hybrid_cache.ambient_scale > 0.0) {
+		if (!voxel_covered) {
 			// The stock VoxelGI transform consumes camera-relative world coordinates.
 			// The toroidal cache consumes absolute world coordinates.
 			vec3 camera_origin = vec3(params.cam_rotation[0].w, params.cam_rotation[1].w, params.cam_rotation[2].w);
-			total_light += fog_cache_ambient(world_pos + camera_origin) * params.gi_inject;
+			total_light += fog_cache_bounce(world_pos + camera_origin, safe_normalize(world_pos)) * params.gi_inject;
 		}
 #endif
 

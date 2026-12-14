@@ -27,9 +27,7 @@ void main() {
 	int base_layer = tile.z * 4;
 	uint origin = texelFetch(placement, tile, 0).r;
 	if (origin == 0u) {
-		for (int b = 0; b < 4; ++b) {
-			imageStore(probe_sh_out, ivec3(tile.xy, base_layer + b), vec4(0.0));
-		}
+		// No consumer samples unplaced sites.
 		return;
 	}
 	ivec2 full_size = textureSize(geometry, 0);
@@ -39,10 +37,12 @@ void main() {
 	vec3 n = gi_normal(center_surface);
 	float tolerance = max(0.01, gi_pixel_size(p.z));
 
-	vec3 sh0 = texelFetch(probe_sh_in, ivec3(tile.xy, base_layer + 0), 0).rgb;
-	vec3 sh1 = texelFetch(probe_sh_in, ivec3(tile.xy, base_layer + 1), 0).rgb;
-	vec3 sh2 = texelFetch(probe_sh_in, ivec3(tile.xy, base_layer + 2), 0).rgb;
-	vec3 sh3 = texelFetch(probe_sh_in, ivec3(tile.xy, base_layer + 3), 0).rgb;
+	vec4 sh[8];
+	for (int i = 0; i < 8; ++i) {
+		ivec2 at = tile.xy + ivec2(0, (i / 4) * grid_size.y);
+		sh[i] = texelFetch(probe_sh_in, ivec3(at, base_layer + (i % 4)), 0);
+	}
+	sh[1].a = 0.0; // Discard the temporal ring tag.
 	float total_w = 1.0;
 
 	for (int dy = -1; dy <= 1; ++dy) {
@@ -64,33 +64,51 @@ void main() {
 				uvec4 n_surface = texelFetch(geometry, n_pixel, 0);
 				vec3 nn = gi_normal(n_surface);
 				float align = dot(n, nn);
-				bool same_owner = all(equal(center_surface.xy, n_surface.xy));
-				if (align < 0.8 || (!same_owner && (gi_dynamic(center_surface) || gi_dynamic(n_surface)))) {
+				bool same_group = gi_spatial_match(center_surface.xy, gi_dynamic(center_surface), n_surface);
+				if (align < 0.8 || (!same_group && (gi_dynamic(center_surface) || gi_dynamic(n_surface)))) {
 					continue;
 				}
 				vec3 q = gi_position(n_pixel, gi_depth(n_surface));
 				float err = gi_plane_error(p, n, q, nn);
 				if (err >= tolerance ||
-						!probe_visible(center_pixel, p, n, n_pixel, q, nn, tolerance, same_owner ? center_surface.xy : uvec2(0))) {
+						!probe_visible(center_pixel, p, n, n_pixel, q, nn, tolerance, same_group ? center_surface.xy : uvec2(0))) {
 					continue;
 				}
 				float w = spatial * (1.0 - smoothstep(0.0, tolerance, err)) * smoothstep(0.8, 1.0, align);
 				int nbase = layer * 4;
-				vec3 l0 = texelFetch(probe_sh_in, ivec3(ntile, nbase + 0), 0).rgb;
-				vec3 l1x = texelFetch(probe_sh_in, ivec3(ntile, nbase + 1), 0).rgb;
-				vec3 l1y = texelFetch(probe_sh_in, ivec3(ntile, nbase + 2), 0).rgb;
-				vec3 l1z = texelFetch(probe_sh_in, ivec3(ntile, nbase + 3), 0).rgb;
-				sh0 += probe_evaluate(l0, l1x, l1y, l1z, n - nn) * w;
-				sh1 += l1x * w;
-				sh2 += l1y * w;
-				sh3 += l1z * w;
+				for (int field = 0; field < 2; ++field) {
+					ivec2 at = ntile + ivec2(0, field * grid_size.y);
+					vec4 l0 = texelFetch(probe_sh_in, ivec3(at, nbase), 0);
+					vec4 l1x = texelFetch(probe_sh_in, ivec3(at, nbase + 1), 0);
+					vec4 l1y = texelFetch(probe_sh_in, ivec3(at, nbase + 2), 0);
+					vec4 l1z = texelFetch(probe_sh_in, ivec3(at, nbase + 3), 0);
+					if (field == 0) {
+						l1x.a = 0.0;
+					}
+					sh[field * 4] += probe_evaluate(l0, l1x, l1y, l1z, n - nn) * w;
+					sh[field * 4 + 1] += l1x * w;
+					sh[field * 4 + 2] += l1y * w;
+					sh[field * 4 + 3] += l1z * w;
+				}
 				total_w += w;
 			}
 		}
 	}
 	float inv_w = 1.0 / total_w;
-	imageStore(probe_sh_out, ivec3(tile.xy, base_layer + 0), vec4(min(sh0 * inv_w, vec3(65504.0)), 1.0));
-	imageStore(probe_sh_out, ivec3(tile.xy, base_layer + 1), vec4(sh1 * inv_w, 0.0));
-	imageStore(probe_sh_out, ivec3(tile.xy, base_layer + 2), vec4(sh2 * inv_w, 0.0));
-	imageStore(probe_sh_out, ivec3(tile.xy, base_layer + 3), vec4(sh3 * inv_w, 0.0));
+	// Impute only blocked, unmeasured mass from the conditional mean of
+	// measured hits on compatible planes. Never renormalize the visible sky.
+	float missing = min(sh[0].a, max(0.0, total_w - sh[4].a));
+	if (sh[4].a > 0.0) {
+		sh[4].rgb += sh[4].rgb * (missing / sh[4].a);
+	}
+	sh[0].a = float(sh[4].a > 0.0 || missing < total_w);
+	sh[4].a += missing;
+	for (int i = 0; i < 8; ++i) {
+		ivec2 at = tile.xy + ivec2(0, (i / 4) * grid_size.y);
+		vec4 value = clamp(sh[i] * inv_w, vec4(-65504.0), vec4(65504.0));
+		if (i == 0) {
+			value.a = sh[0].a;
+		}
+		imageStore(probe_sh_out, ivec3(at, base_layer + (i % 4)), value);
+	}
 }

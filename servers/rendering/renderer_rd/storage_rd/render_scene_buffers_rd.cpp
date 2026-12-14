@@ -31,6 +31,7 @@
 #include "render_scene_buffers_rd.h"
 #include "render_scene_buffers_rd.compat.inc"
 
+#include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
@@ -42,6 +43,8 @@
 #include "servers/rendering/rendering_server.h" // IWYU pragma: keep // Needed to bind RSE enums.
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/rendering_server_globals.h"
+
+#include "modules/modules_enabled.gen.h"
 
 RenderSceneBuffersRD::RenderSceneBuffersRD() {
 }
@@ -170,7 +173,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	internal_size = p_config->get_internal_size();
 	view_count = p_config->get_view_count();
 
-	scaling_3d_mode = p_config->get_scaling_3d_mode();
+	scaling_3d_mode = get_supported_scaling_3d_mode(p_config->get_scaling_3d_mode());
 	temporal_upscaler = nullptr;
 	if (RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode)) {
 		const auto *scene = RSG::rasterizer->get_scene();
@@ -182,11 +185,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 			temporal_upscaler = nullptr;
 		}
 	}
-	if (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && !RendererRD::FSR2Effect::is_supported()) {
-		WARN_PRINT_ONCE("FSR2 is not supported by this rendering device. Using bilinear 3D scaling.");
-		scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
-	}
-	msaa_3d = p_config->get_msaa_3d();
+	msaa_3d = get_nearest_supported_msaa_3d(p_config->get_msaa_3d(), can_be_storage);
 	screen_space_aa = p_config->get_screen_space_aa();
 
 	fsr_sharpness = p_config->get_fsr_sharpness();
@@ -363,11 +362,14 @@ RID RenderSceneBuffersRD::create_texture_from_format(const StringName &p_context
 		return named_textures[key].texture;
 	}
 
-	// Add a new entry..
+	// Don't cache a failed allocation as a usable target. Temporal dispatch may retry next frame.
+	const RID texture = RD::get_singleton()->texture_create(p_texture_format, p_view);
+	ERR_FAIL_COND_V(texture.is_null(), RID());
+
 	NamedTexture &named_texture = named_textures[key];
 	named_texture.format = p_texture_format;
 	named_texture.is_unique = p_unique;
-	named_texture.texture = RD::get_singleton()->texture_create(p_texture_format, p_view);
+	named_texture.texture = texture;
 
 	Array arr = { p_context, p_texture_name };
 	RD::get_singleton()->set_resource_name(named_texture.texture, String("RenderBuffer {0}/{1}").format(arr));
@@ -472,19 +474,20 @@ RID RenderSceneBuffersRD::get_texture_slice_view(const StringName &p_context, co
 
 	// asking the whole thing? just return the original
 	RD::TextureView default_view = RD::TextureView();
-	if (p_layer == 0 && p_mipmap == 0 && named_texture.format.array_layers == p_layers && named_texture.format.mipmaps == p_mipmaps && p_view == default_view) {
+	RD::TextureSliceType slice_type = (p_layers > 1 ? RD::TEXTURE_SLICE_2D_ARRAY : RD::TEXTURE_SLICE_2D);
+	if (p_layer == 0 && p_mipmap == 0 && named_texture.format.array_layers == p_layers && named_texture.format.mipmaps == p_mipmaps && p_view == default_view && ((named_texture.format.texture_type == RD::TEXTURE_TYPE_2D && slice_type == RD::TEXTURE_SLICE_2D) || (named_texture.format.texture_type == RD::TEXTURE_TYPE_2D_ARRAY && slice_type == RD::TEXTURE_SLICE_2D_ARRAY))) {
 		return named_texture.texture;
 	}
 
 	// see if we have this
-	NTSliceKey slice_key(p_layer, p_layers, p_mipmap, p_mipmaps, p_view);
+	NTSliceKey slice_key(p_layer, p_layers, p_mipmap, p_mipmaps, p_view, slice_type);
 	if (named_texture.slices.has(slice_key)) {
 		return named_texture.slices[slice_key];
 	}
 
 	// create our slice
 	RID &slice = named_texture.slices[slice_key];
-	slice = RD::get_singleton()->texture_create_shared_from_slice(p_view, named_texture.texture, p_layer, p_mipmap, p_mipmaps, p_layers > 1 ? RD::TEXTURE_SLICE_2D_ARRAY : RD::TEXTURE_SLICE_2D, p_layers);
+	slice = RD::get_singleton()->texture_create_shared_from_slice(p_view, named_texture.texture, p_layer, p_mipmap, p_mipmaps, slice_type, p_layers);
 
 	Array arr = {
 		p_context,
@@ -539,9 +542,9 @@ void RenderSceneBuffersRD::clear_context(const StringName &p_context) {
 
 // Allocate shared buffers
 StringName RenderSceneBuffersRD::allocate_blur_textures(Size2i p_size) {
-	const Size2i default_size = RSE::scaling_3d_mode_type(scaling_3d_mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL ? target_size : internal_size;
+	const Size2i default_size = get_default_blur_size();
 	const Size2i blur_size = p_size == Size2i() ? default_size : p_size;
-	// Retain a separate internal-resolution chain for a modular upscaler's fallback frames.
+	// Retain a separate internal-resolution chain for temporal fallback frames.
 	const StringName scope = blur_size == default_size ? RB_SCOPE_BUFFERS : SNAME("temporal_fallback_blur");
 	if (has_texture(scope, RB_TEX_BLUR_0)) {
 		return scope;
@@ -850,6 +853,48 @@ RD::DataFormat RenderSceneBuffersRD::get_depth_format(bool p_resolve, bool p_msa
 
 		return RD::get_singleton()->texture_is_format_supported_for_usage(preferred_formats[0], get_depth_usage_bits(p_resolve, p_msaa, p_storage)) ? preferred_formats[0] : preferred_formats[1];
 	}
+}
+
+RSE::ViewportScaling3DMode RenderSceneBuffersRD::get_supported_scaling_3d_mode(RSE::ViewportScaling3DMode p_mode) {
+	if (p_mode == RSE::VIEWPORT_SCALING_3D_MODE_FSR2 && !RendererRD::FSR2Effect::is_supported()) {
+		WARN_PRINT_ONCE("FSR2 is not supported by this rendering device. Using bilinear 3D scaling.");
+		return RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
+	}
+	return p_mode;
+}
+
+bool RenderSceneBuffersRD::is_material_feedback_enabled() {
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+	// Feedback requires subgroupMax and subgroupElect in the fragment stage.
+	// WebGPU's clustered subgroup lowering does not provide these operations.
+	const RD *rd = RD::get_singleton();
+	constexpr uint64_t operations = RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_ARITHMETIC_BIT;
+	return GLOBAL_GET_CACHED(bool, "rendering/textures/streaming/enabled") &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_FRAGMENT_BIT) &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & operations) == operations;
+#else
+	return false;
+#endif
+}
+
+RSE::ViewportMSAA RenderSceneBuffersRD::get_nearest_supported_msaa(RSE::ViewportMSAA p_msaa, RD::DataFormat p_format, uint32_t p_usage_bits) {
+	if (p_msaa == RSE::VIEWPORT_MSAA_DISABLED) {
+		return p_msaa;
+	}
+
+	RD::TextureFormat tf;
+	tf.format = p_format;
+	tf.usage_bits = p_usage_bits;
+	tf.samples = msaa_to_samples(p_msaa);
+	RD::TextureSamples samples = RD::get_singleton()->texture_get_nearest_supported_samples(tf);
+	if (samples != tf.samples && is_print_verbose_enabled()) {
+		print_verbose(vformat("MSAA %dx is not supported by the current hardware. Falling back to %dx.", 1 << tf.samples, 1 << samples));
+	}
+	return samples_to_msaa(samples);
+}
+
+RSE::ViewportMSAA RenderSceneBuffersRD::get_nearest_supported_msaa_3d(RSE::ViewportMSAA p_msaa, bool p_storage) {
+	return get_nearest_supported_msaa(p_msaa, get_depth_format(false, true, p_storage), get_depth_usage_bits(false, true, p_storage));
 }
 
 uint32_t RenderSceneBuffersRD::get_depth_usage_bits(bool p_resolve, bool p_msaa, bool p_storage) {

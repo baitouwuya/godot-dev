@@ -30,7 +30,7 @@
 
 #pragma once
 
-#include "core/object/script_language.h"
+#include "core/object/editor_language.h"
 #include "core/string/ustring.h"
 #include "core/templates/list.h"
 #include "core/templates/vector.h"
@@ -46,7 +46,7 @@ public:
 	Dictionary metadata() const;
 	Dictionary diagnostics(const Array &p_diagnostics) const;
 	Dictionary document_symbols() const;
-	Dictionary completion(const List<ScriptLanguage::CodeCompletionOption> &p_options, int p_limit) const;
+	Dictionary completion(const List<EditorLanguage::CompletionOption> &p_options, int p_limit) const;
 	Dictionary hover(const LSP::DocumentSymbol *p_symbol) const;
 	Dictionary symbol_resolution(const LSP::DocumentSymbol *p_symbol, bool p_declaration) const;
 	Dictionary locations(const Vector<LSP::Location> &p_locations, const LSP::DocumentSymbol *p_symbol = nullptr) const;

@@ -23,7 +23,7 @@ using RetireQueue = std::multimap<SubmitSerial, std::shared_ptr<const void>>;
 
 class DeviceState : public std::enable_shared_from_this<DeviceState> {
 	struct Completion;
-	static void work_done(WGPUQueueWorkDoneStatus p_status, void *p_userdata, void *);
+	static void work_done(WGPUQueueWorkDoneStatus p_status, WGPUStringView, void *p_userdata, void *);
 	RetireQueue retired;
 	SubmitSerial submit_serial = 0;
 	SubmitSerial completed_serial = 0;
@@ -35,6 +35,7 @@ public:
 	DeviceHandle device;
 	QueueHandle queue;
 	WGPULimits limits = WGPU_LIMITS_INIT;
+	WGPUCompatibilityModeLimits compatibility_limits = WGPU_COMPATIBILITY_MODE_LIMITS_INIT;
 	std::set<WGPUFeatureName> features;
 	RenderingContextDriver::Device description;
 	bool has_read_write_storage_textures = false;

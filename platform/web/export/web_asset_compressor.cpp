@@ -5,18 +5,22 @@
 #include "web_asset_compressor.h"
 
 #include "core/crypto/crypto_core.h"
+#include "core/io/compression.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/file_access_memory.h"
+#include "core/io/image.h"
+#include "core/io/marshalls.h"
 #include "core/io/resource_format_binary.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
+#include "core/io/resource_uid.h"
 #include "core/os/os.h"
 #include "editor/file_system/editor_paths.h"
-#include "scene/resources/audio_stream_wav.h"
+#include "scene/resources/audio/audio_stream_wav.h"
 #include "scene/resources/compressed_texture.h"
-#include "scene/resources/surface_tool.h"
 #include "scene/resources/mesh.h"
+#include "scene/resources/surface_tool.h"
 
 #include <cstring>
 
@@ -26,6 +30,16 @@ static bool _web_write_bytes(const String &p_path, const Vector<uint8_t> &p_data
 		return false;
 	}
 	return file->store_buffer(p_data.ptr(), p_data.size());
+}
+
+// Saving to an editor temp file must not change the identity of the exported resource.
+static Error _web_save_resource(const Ref<Resource> &p_resource, const String &p_input, const String &p_output, uint32_t p_flags) {
+	RETURN_IF_ERROR(ResourceSaver::save(p_resource, p_output, p_flags));
+	const ResourceUID::ID uid = ResourceLoader::get_resource_uid(p_input);
+	if (uid != ResourceUID::INVALID_ID && uid != ResourceLoader::get_resource_uid(p_output)) {
+		RETURN_IF_ERROR(ResourceSaver::set_uid(p_output, uid));
+	}
+	return OK;
 }
 
 // Adjusts absolute file offsets inside a post-"RSRC" binary resource payload by -4 so they
@@ -38,8 +52,7 @@ static bool _adjust_rsrc_offsets_for_rscc(Vector<uint8_t> &r_payload) {
 		if (pos + 4 > total_size) {
 			return false;
 		}
-		const uint8_t *p = r_payload.ptr() + pos;
-		r_val = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+		r_val = decode_uint32(r_payload.ptr() + pos);
 		pos += 4;
 		return true;
 	};
@@ -47,16 +60,8 @@ static bool _adjust_rsrc_offsets_for_rscc(Vector<uint8_t> &r_payload) {
 		if (p_at + 8 > total_size) {
 			return false;
 		}
-		const uint8_t *p = r_payload.ptr() + p_at;
-		r_val = uint64_t(p[0]) | (uint64_t(p[1]) << 8) | (uint64_t(p[2]) << 16) | (uint64_t(p[3]) << 24) |
-				(uint64_t(p[4]) << 32) | (uint64_t(p[5]) << 40) | (uint64_t(p[6]) << 48) | (uint64_t(p[7]) << 56);
+		r_val = decode_uint64(r_payload.ptr() + p_at);
 		return true;
-	};
-	auto write_u64_at = [&](uint64_t p_at, uint64_t p_val) {
-		uint8_t *p = r_payload.ptrw() + p_at;
-		for (int i = 0; i < 8; i++) {
-			p[i] = uint8_t(p_val >> (i * 8));
-		}
 	};
 	auto skip_unicode_string = [&]() -> bool {
 		uint32_t len = 0;
@@ -75,7 +80,8 @@ static bool _adjust_rsrc_offsets_for_rscc(Vector<uint8_t> &r_payload) {
 	if (!read_u32(big_endian) || !read_u32(use_real64) || !read_u32(ver_major) || !read_u32(ver_minor) || !read_u32(ver_format)) {
 		return false;
 	}
-	if (big_endian != 0) {
+	// ResourceLoaderBinary's current layout is version 6. Leave unknown layouts untouched.
+	if (big_endian != 0 || ver_format > 6) {
 		return false;
 	}
 	if (!skip_unicode_string()) { // resource type
@@ -91,7 +97,7 @@ static bool _adjust_rsrc_offsets_for_rscc(Vector<uint8_t> &r_payload) {
 		if (importmd_ofs < 4 || importmd_ofs - 4 >= total_size) {
 			return false;
 		}
-		write_u64_at(importmd_pos, importmd_ofs - 4);
+		encode_uint64(importmd_ofs - 4, r_payload.ptrw() + importmd_pos);
 	}
 
 	uint32_t flags = 0;
@@ -159,7 +165,7 @@ static bool _adjust_rsrc_offsets_for_rscc(Vector<uint8_t> &r_payload) {
 		if (int_ofs < 4 || int_ofs - 4 >= total_size) {
 			return false;
 		}
-		write_u64_at(ofs_pos, int_ofs - 4);
+		encode_uint64(int_ofs - 4, r_payload.ptrw() + ofs_pos);
 	}
 	return true;
 }
@@ -202,12 +208,9 @@ WebAssetCompressor::Config WebAssetCompressor::Config::for_preset(Preset p_prese
 	return config;
 }
 
-bool WebAssetCompressor::_is_internal_metadata(const String &p_path) {
-	const String path = p_path.simplify_path();
-	return path.ends_with(".import") || path.ends_with(".remap") ||
-			path.ends_with("/project.binary") || path == "project.binary" ||
-			path.ends_with("/uid_cache.bin") || path == "uid_cache.bin" ||
-			path.ends_with("/global_script_class_cache.cfg") || path == "global_script_class_cache.cfg";
+bool WebAssetCompressor::supports_path(const String &p_path) {
+	const String extension = p_path.get_extension().to_lower();
+	return extension == "ctex" || extension == "ogv" || _is_binary_resource_path(p_path);
 }
 
 bool WebAssetCompressor::_is_binary_resource_path(const String &p_path) {
@@ -228,42 +231,34 @@ bool WebAssetCompressor::_is_rscc(const Vector<uint8_t> &p_data) {
 }
 
 void WebAssetCompressor::_append_u32(Vector<uint8_t> &r_data, uint32_t p_value) {
-	const int offset = r_data.size();
+	const int64_t offset = r_data.size();
 	r_data.resize(offset + 4);
-	r_data.write[offset + 0] = uint8_t(p_value);
-	r_data.write[offset + 1] = uint8_t(p_value >> 8);
-	r_data.write[offset + 2] = uint8_t(p_value >> 16);
-	r_data.write[offset + 3] = uint8_t(p_value >> 24);
-}
-
-bool WebAssetCompressor::_read_u32(const Vector<uint8_t> &p_data, int p_offset, uint32_t &r_value) {
-	if (p_offset < 0 || p_offset + 4 > p_data.size()) {
-		return false;
-	}
-	r_value = uint32_t(p_data[p_offset + 0]) | (uint32_t(p_data[p_offset + 1]) << 8) | (uint32_t(p_data[p_offset + 2]) << 16) | (uint32_t(p_data[p_offset + 3]) << 24);
-	return true;
+	encode_uint32(p_value, r_data.ptrw() + offset);
 }
 
 Error WebAssetCompressor::_unwrap_rscc(const Vector<uint8_t> &p_data, Vector<uint8_t> &r_raw) {
-	uint32_t mode = 0;
-	uint32_t block_size = 0;
-	uint32_t total_size = 0;
-	if (!_is_rscc(p_data) || !_read_u32(p_data, 4, mode) || !_read_u32(p_data, 8, block_size) || !_read_u32(p_data, 12, total_size) || block_size == 0) {
+	if (!_is_rscc(p_data) || p_data.size() < 20) {
+		return ERR_FILE_CORRUPT;
+	}
+	const uint32_t mode = decode_uint32(p_data.ptr() + 4);
+	const uint32_t block_size = decode_uint32(p_data.ptr() + 8);
+	const uint32_t total_size = decode_uint32(p_data.ptr() + 12);
+	if (block_size == 0 || total_size == 0 || mode > Compression::MODE_BROTLI) {
 		return ERR_FILE_CORRUPT;
 	}
 
 	const uint64_t block_count = uint64_t(total_size) / block_size + 1;
 	const uint64_t table_end = 16 + block_count * 4;
-	if (table_end > uint64_t(p_data.size())) {
+	if (table_end + 4 > uint64_t(p_data.size())) {
 		return ERR_FILE_CORRUPT;
 	}
 
-	r_raw.resize(total_size);
+	RETURN_IF_ERROR(r_raw.resize(total_size));
 	uint64_t source_offset = table_end;
 	uint64_t destination_offset = 0;
 	for (uint64_t block = 0; block < block_count; block++) {
-		uint32_t compressed_size = 0;
-		if (!_read_u32(p_data, 16 + int(block * 4), compressed_size) || source_offset + compressed_size > uint64_t(p_data.size())) {
+		const uint32_t compressed_size = decode_uint32(p_data.ptr() + 16 + block * 4);
+		if (source_offset + compressed_size > uint64_t(p_data.size())) {
 			return ERR_FILE_CORRUPT;
 		}
 		const uint32_t raw_size = block == block_count - 1 ? total_size % block_size : block_size;
@@ -277,13 +272,17 @@ Error WebAssetCompressor::_unwrap_rscc(const Vector<uint8_t> &p_data, Vector<uin
 		destination_offset += raw_size;
 	}
 
-	if (source_offset + 4 > uint64_t(p_data.size()) || p_data[source_offset + 0] != 'R' || p_data[source_offset + 1] != 'S' || p_data[source_offset + 2] != 'C' || p_data[source_offset + 3] != 'C') {
+	if (source_offset + 4 != uint64_t(p_data.size()) || memcmp(p_data.ptr() + source_offset, "RSCC", 4) != 0) {
 		return ERR_FILE_CORRUPT;
 	}
 	return OK;
 }
 
 Error WebAssetCompressor::_wrap_rscc(const Vector<uint8_t> &p_raw, Vector<uint8_t> &r_data) {
+	// FileAccessCompressed stores a 32-bit uncompressed length and a final block even for exact multiples.
+	if (p_raw.is_empty() || p_raw.size() > UINT32_MAX) {
+		return ERR_INVALID_DATA;
+	}
 	constexpr uint32_t block_size = 4096;
 	const uint64_t block_count = uint64_t(p_raw.size()) / block_size + 1;
 	Vector<uint32_t> block_sizes;
@@ -297,9 +296,9 @@ Error WebAssetCompressor::_wrap_rscc(const Vector<uint8_t> &p_raw, Vector<uint8_
 		if (max_compressed_size < 0 || max_compressed_size > INT32_MAX || blocks.write[int(block)].resize(int(max_compressed_size)) != OK) {
 			return ERR_OUT_OF_MEMORY;
 		}
-		const uint8_t *source = raw_size ? p_raw.ptr() + block * block_size : nullptr;
+		const uint8_t *source = p_raw.ptr() + block * block_size;
 		const int64_t compressed_size = Compression::compress(blocks.write[int(block)].ptrw(), source, raw_size, Compression::MODE_ZSTD);
-		if (compressed_size < 0 || compressed_size > UINT32_MAX) {
+		if (compressed_size < 0 || compressed_size > max_compressed_size) {
 			return ERR_FILE_CANT_WRITE;
 		}
 		blocks.write[int(block)].resize(int(compressed_size));
@@ -319,14 +318,14 @@ Error WebAssetCompressor::_wrap_rscc(const Vector<uint8_t> &p_raw, Vector<uint8_
 	for (int i = 0; i < blocks.size(); i++) {
 		r_data.append_array(blocks[i]);
 	}
-	const int magic_offset = r_data.size();
+	const int64_t magic_offset = r_data.size();
 	r_data.resize(magic_offset + 4);
 	memcpy(r_data.ptrw() + magic_offset, magic, 4);
 	return OK;
 }
 
 String WebAssetCompressor::_cache_key(const String &p_path, const String &p_type, const HashSet<String> &p_features, const Vector<uint8_t> &p_data) const {
-	String settings = "web_asset_compressor_v3|" + itos(config.preset) + "|" + itos(config.cache_enabled) + "|" +
+	String settings = "web_asset_compressor_v4|" + itos(config.preset) + "|" + itos(config.cache_enabled) + "|" +
 			itos(config.image_mode) + "|" + rtos(config.image_quality) + "|" + itos(config.image_max_size) + "|" +
 			itos(config.preserve_progressive_mips) + "|" + itos(config.skip_normal_maps) + "|" +
 			itos(config.compress_binary_resources) + "|" + itos(config.optimize_meshes) + "|" + rtos(config.mesh_simplify_ratio) + "|" +
@@ -341,15 +340,13 @@ String WebAssetCompressor::_cache_key(const String &p_path, const String &p_type
 	for (const String &feature : feature_list) {
 		settings += "|" + feature;
 	}
-	CharString encoded = settings.utf8();
-	Vector<uint8_t> material;
-	material.resize(encoded.length() + p_data.size());
-	memcpy(material.ptrw(), encoded.get_data(), encoded.length());
-	if (!p_data.is_empty()) {
-		memcpy(material.ptrw() + encoded.length(), p_data.ptr(), p_data.size());
-	}
+	const CharString encoded = settings.utf8();
+	CryptoCore::SHA256Context context;
 	unsigned char hash[32];
-	ERR_FAIL_COND_V(CryptoCore::sha256(material.ptr(), material.size(), hash) != OK, String());
+	ERR_FAIL_COND_V(context.start() != OK, String());
+	ERR_FAIL_COND_V(context.update(reinterpret_cast<const uint8_t *>(encoded.get_data()), encoded.length() + 1) != OK, String());
+	ERR_FAIL_COND_V(context.update(p_data.ptr(), p_data.size()) != OK, String());
+	ERR_FAIL_COND_V(context.finish(hash) != OK, String());
 	return String::hex_encode_buffer(hash, 32);
 }
 
@@ -393,11 +390,11 @@ Error WebAssetCompressor::_transform_binary_resource(const String &p_path, Vecto
 	if (_has_magic(r_data, "RSRC")) {
 		// ResourceLoaderBinary reads the 4-byte "RSRC"/"RSCC" magic first and then
 		// expects FileAccessCompressed to decompress starting at the post-magic payload.
-		const int payload_size = r_data.size() - 4;
-		if (payload_size <= 0) {
+		const int64_t payload_size = r_data.size() - 4;
+		if (payload_size <= 0 || payload_size > UINT32_MAX) {
 			return OK;
 		}
-		raw.resize(payload_size);
+		RETURN_IF_ERROR(raw.resize(payload_size));
 		memcpy(raw.ptrw(), r_data.ptr() + 4, payload_size);
 		if (!_adjust_rsrc_offsets_for_rscc(raw)) {
 			return OK;
@@ -405,17 +402,14 @@ Error WebAssetCompressor::_transform_binary_resource(const String &p_path, Vecto
 	} else if (_is_rscc(r_data)) {
 		Error err = _unwrap_rscc(r_data, raw);
 		if (err != OK) {
-			return OK;
+			return err == ERR_FILE_CORRUPT ? OK : err;
 		}
 	} else {
 		return OK;
 	}
 
 	Vector<uint8_t> compressed;
-	Error err = _wrap_rscc(raw, compressed);
-	if (err != OK) {
-		return err;
-	}
+	RETURN_IF_ERROR(_wrap_rscc(raw, compressed));
 	if (compressed.size() >= r_data.size()) {
 		return OK;
 	}
@@ -446,182 +440,145 @@ String WebAssetCompressor::_make_temp_path(const String &p_extension, const Vect
 }
 
 Error WebAssetCompressor::_transform_ctex(const String &p_path, Vector<uint8_t> &r_data) {
-	if (p_path.get_extension().to_lower() != "ctex" || config.image_mode == IMAGE_KEEP || r_data.size() < 52 || !_has_magic(r_data, "GST2")) {
+	// GST2 v1 has a 36-byte outer header and a 16-byte nested image header.
+	constexpr int outer_size = 36;
+	constexpr int payload_offset = outer_size + 16;
+	if (config.image_mode == IMAGE_KEEP || r_data.size() < payload_offset || !_has_magic(r_data, "GST2")) {
 		return OK;
 	}
-
-	auto read_u32_at = [&](int p_offset, uint32_t &r_value) {
-		return _read_u32(r_data, p_offset, r_value);
-	};
-	uint32_t version = 0;
-	uint32_t width = 0;
-	uint32_t height = 0;
-	uint32_t flags = 0;
-	uint32_t limit = 0;
-	uint32_t data_format = 0;
-	uint32_t image_format = 0;
-	// Outer GST2 header is 36 bytes (magic + version + width + height + flags + limit + 3 reserved u32s).
-	// Nested payload starts at byte 36: data_format(u32@36), width(u16@40), height(u16@42), mipmaps(u32@44), image_format(u32@48).
-	if (!read_u32_at(4, version) || !read_u32_at(8, width) || !read_u32_at(12, height) || !read_u32_at(16, flags) ||
-			!read_u32_at(20, limit) || !read_u32_at(36, data_format) || !read_u32_at(48, image_format)) {
+	const uint8_t *header = r_data.ptr();
+	if (decode_uint32(header + 4) != CompressedTexture2D::FORMAT_VERSION) {
+		return OK; // Do not rewrite unfamiliar texture versions.
+	}
+	const uint32_t flags = decode_uint32(header + 16);
+	const uint32_t data_format = decode_uint32(header + outer_size);
+	const int width = decode_uint16(header + 40);
+	const int height = decode_uint16(header + 42);
+	const uint32_t mipmaps = decode_uint32(header + 44);
+	const uint32_t image_format = decode_uint32(header + 48);
+	if (!width || !height || int64_t(width) * height > Image::MAX_PIXELS || image_format >= Image::FORMAT_MAX) {
 		return ERR_FILE_CORRUPT;
 	}
-	if (version != CompressedTexture2D::FORMAT_VERSION || width == 0 || height == 0) {
-		return ERR_FILE_CORRUPT;
-	}
-
 	const Image::Format format = Image::Format(image_format);
-	const bool hdr_or_float = format == Image::FORMAT_RF || format == Image::FORMAT_RGF || format == Image::FORMAT_RGBF ||
-			format == Image::FORMAT_RGBAF || format == Image::FORMAT_RH || format == Image::FORMAT_RGH ||
-			format == Image::FORMAT_RGBH || format == Image::FORMAT_RGBAH || format == Image::FORMAT_RGBE9995 ||
-			format == Image::FORMAT_BPTC_RGBFU || format == Image::FORMAT_BPTC_RGBF;
+	if (mipmaps > uint32_t(Image::get_image_required_mipmaps(width, height, format))) {
+		return ERR_FILE_CORRUPT;
+	}
+	// FORMAT_BIT_DETECT_NORMAL requests detection, not an indication that the texture is a normal map.
 	const bool normal_format = format == Image::FORMAT_RGTC_RG || format == Image::FORMAT_DXT5_RA_AS_RG;
-	// Note: FORMAT_BIT_DETECT_NORMAL means "not yet detected as a normal map" (set on ordinary
-	// albedo textures with compress/normal_map=Detect and cleared once imported as a normal map).
-	if (hdr_or_float || (config.skip_normal_maps && normal_format)) {
+	if ((config.skip_normal_maps && normal_format) || (format >= Image::FORMAT_RF && format <= Image::FORMAT_RGBE9995) ||
+			format == Image::FORMAT_BPTC_RGBF || format == Image::FORMAT_BPTC_RGBFU || format == Image::FORMAT_ASTC_4x4_HDR ||
+			format == Image::FORMAT_ASTC_6x6_HDR || format == Image::FORMAT_ASTC_8x8_HDR || (format >= Image::FORMAT_R16 && format <= Image::FORMAT_RGBA16I)) {
 		return OK;
 	}
 
-	const bool has_mipmaps = (flags & CompressedTexture2D::FORMAT_BIT_HAS_MIPMAPS) != 0;
-	const bool needs_resize = config.image_max_size > 0 && (width > uint32_t(config.image_max_size) || height > uint32_t(config.image_max_size));
-	if (config.preserve_progressive_mips && data_format == CompressedTexture2D::DATA_FORMAT_IMAGE && has_mipmaps && !needs_resize) {
+	const bool has_mipmaps = mipmaps > 0 || (flags & CompressedTexture2D::FORMAT_BIT_HAS_MIPMAPS);
+	if (data_format == CompressedTexture2D::DATA_FORMAT_IMAGE) {
+		// The Range loader requires the original contiguous mip chain, including when a size cap was requested.
+		if (config.preserve_progressive_mips && has_mipmaps) {
+			if (config.image_max_size > 0 && MAX(width, height) > config.image_max_size) {
+				warnings.push_back(vformat("Skipped resizing %s to preserve its raw progressive mip chain.", p_path));
+			}
+			return OK;
+		}
+		if (Image::get_image_data_size(width, height, format, mipmaps > 0) != r_data.size() - payload_offset) {
+			return ERR_FILE_CORRUPT;
+		}
+	} else if (data_format == CompressedTexture2D::DATA_FORMAT_PNG || data_format == CompressedTexture2D::DATA_FORMAT_WEBP || data_format == CompressedTexture2D::DATA_FORMAT_BASIS_UNIVERSAL) {
+		if ((data_format == CompressedTexture2D::DATA_FORMAT_PNG && !Image::png_unpacker) ||
+				(data_format == CompressedTexture2D::DATA_FORMAT_WEBP && !Image::webp_unpacker) ||
+				(data_format == CompressedTexture2D::DATA_FORMAT_BASIS_UNIVERSAL && !Image::basis_universal_unpacker)) {
+			return OK;
+		}
+		// The loader allocates each encoded block using its length prefix.
+		int64_t offset = payload_offset;
+		const uint32_t last_block = data_format == CompressedTexture2D::DATA_FORMAT_BASIS_UNIVERSAL ? 0 : mipmaps;
+		for (uint32_t i = 0; i <= last_block; i++) {
+			if (offset + 4 > r_data.size()) {
+				return ERR_FILE_CORRUPT;
+			}
+			const uint32_t length = decode_uint32(header + offset);
+			offset += 4 + int64_t(length);
+			if (!length || offset > r_data.size()) {
+				return ERR_FILE_CORRUPT;
+			}
+		}
+	} else {
 		return OK;
 	}
 
 	Ref<FileAccessMemory> memory;
 	memory.instantiate();
-	if (memory->open_custom(r_data.ptr(), r_data.size()) != OK) {
-		return ERR_FILE_CORRUPT;
-	}
-	memory->seek(36);
-	if ((data_format == CompressedTexture2D::DATA_FORMAT_WEBP && !Image::webp_unpacker) ||
-			(data_format == CompressedTexture2D::DATA_FORMAT_BASIS_UNIVERSAL && !Image::basis_universal_unpacker)) {
+	RETURN_IF_ERROR(memory->open_custom(r_data.ptr(), r_data.size()));
+	memory->seek(outer_size);
+	Ref<Image> image = CompressedTexture2D::load_image_from_file(memory);
+	if (image.is_null() || image->is_empty() || (image->is_compressed() && image->decompress() != OK)) {
 		return OK;
 	}
-	Ref<Image> image = CompressedTexture2D::load_image_from_file(memory, 0);
-	if (image.is_null() || image->is_empty()) {
-		return OK;
+	if (image->get_format() > Image::FORMAT_RGB565) {
+		return OK; // The Web export modes below encode LDR color only.
 	}
 	const bool had_mipmaps = image->has_mipmaps() || has_mipmaps;
-	if (image->is_compressed() && image->decompress() != OK) {
-		return OK;
-	}
+	const int longest_side = MAX(image->get_width(), image->get_height());
+	const bool needs_resize = config.image_max_size > 0 && longest_side > config.image_max_size;
 	if (needs_resize) {
-		const float scale = MIN(float(config.image_max_size) / float(image->get_width()), float(config.image_max_size) / float(image->get_height()));
-		const int new_width = MAX(1, int(Math::floor(image->get_width() * scale)));
-		const int new_height = MAX(1, int(Math::floor(image->get_height() * scale)));
+		const int new_width = MAX(1, image->get_width() * config.image_max_size / longest_side);
+		const int new_height = MAX(1, image->get_height() * config.image_max_size / longest_side);
 		image->clear_mipmaps();
 		image->resize(new_width, new_height, Image::INTERPOLATE_LANCZOS);
-		if (had_mipmaps) {
-			image->generate_mipmaps(false);
-		}
-	} else if (had_mipmaps && !image->has_mipmaps()) {
-		image->generate_mipmaps(false);
+	}
+	if (had_mipmaps && !image->has_mipmaps() && (image->get_width() > 1 || image->get_height() > 1)) {
+		RETURN_IF_ERROR(image->generate_mipmaps(normal_format));
 	}
 
 	ImageMode mode = config.image_mode;
 	if (mode == IMAGE_AUTO_WEBP_BASIS) {
 		mode = image->has_mipmaps() && Image::basis_universal_packer ? IMAGE_BASIS_UASTC : IMAGE_WEBP_LOSSY;
 	}
-	if ((mode == IMAGE_WEBP_LOSSLESS || mode == IMAGE_WEBP_LOSSY) && (image->get_width() > 16383 || image->get_height() > 16383)) {
-		return OK;
-	}
-	Vector<uint8_t> payload;
-	uint32_t encoded_format = image->get_format();
-	if (mode == IMAGE_WEBP_LOSSLESS || (mode == IMAGE_WEBP_LOSSY && config.image_quality >= 0.999f)) {
-		if (!Image::webp_lossless_packer) {
-			return OK;
-		}
-		const int mip_count = image->get_mipmap_count();
-		Vector<Vector<uint8_t>> mips;
-		mips.resize(mip_count + 1);
-		for (int i = 0; i <= mip_count; i++) {
-			mips.write[i] = Image::webp_lossless_packer(i ? image->get_image_from_mipmap(i) : image);
-			if (mips[i].is_empty()) {
-				return OK;
-			}
-		}
-		Vector<uint8_t> nested;
-		_append_u32(nested, CompressedTexture2D::DATA_FORMAT_WEBP);
-		nested.resize(nested.size() + 2);
-		nested.write[4] = uint8_t(image->get_width());
-		nested.write[5] = uint8_t(image->get_width() >> 8);
-		nested.resize(nested.size() + 2);
-		nested.write[6] = uint8_t(image->get_height());
-		nested.write[7] = uint8_t(image->get_height() >> 8);
-		_append_u32(nested, mip_count);
-		_append_u32(nested, encoded_format);
-		for (int i = 0; i < mips.size(); i++) {
-			_append_u32(nested, mips[i].size());
-			nested.append_array(mips[i]);
-		}
-		payload = nested;
-	} else if (mode == IMAGE_WEBP_LOSSY) {
-		if (!Image::webp_lossy_packer) {
-			return OK;
-		}
-		const int mip_count = image->get_mipmap_count();
-		Vector<uint8_t> nested;
-		_append_u32(nested, CompressedTexture2D::DATA_FORMAT_WEBP);
-		nested.resize(nested.size() + 2);
-		nested.write[4] = uint8_t(image->get_width());
-		nested.write[5] = uint8_t(image->get_width() >> 8);
-		nested.resize(nested.size() + 2);
-		nested.write[6] = uint8_t(image->get_height());
-		nested.write[7] = uint8_t(image->get_height() >> 8);
-		_append_u32(nested, mip_count);
-		_append_u32(nested, encoded_format);
-		for (int i = 0; i <= mip_count; i++) {
-			Vector<uint8_t> mip = Image::webp_lossy_packer(i ? image->get_image_from_mipmap(i) : image, config.image_quality);
-			if (mip.is_empty()) {
-				return OK;
-			}
-			_append_u32(nested, mip.size());
-			nested.append_array(mip);
-		}
-		payload = nested;
-	} else if (mode == IMAGE_BASIS_UASTC || mode == IMAGE_BASIS_ETC1S) {
+	const bool basis = mode == IMAGE_BASIS_UASTC || mode == IMAGE_BASIS_UASTC_RDO;
+	const bool lossless = mode == IMAGE_WEBP_LOSSLESS || (mode == IMAGE_WEBP_LOSSY && config.image_quality >= 0.999f);
+	if (basis) {
 		if (!Image::basis_universal_packer) {
+			warnings.push_back(vformat("Basis Universal encoding is unavailable; kept %s unchanged.", p_path));
 			return OK;
 		}
-		// This branch is deliberately conservative: this tree's registered
-		// Basis packer exposes UASTC only, with no ETC1S parameter.
-		Image::BasisUniversalPackerParams params;
-		params.uastc_level = mode == IMAGE_BASIS_ETC1S ? 4 : 0;
-		params.rdo_quality_loss = mode == IMAGE_BASIS_ETC1S ? 1.0f : 0.0f;
-		Vector<uint8_t> encoded = Image::basis_universal_packer(image, image->detect_used_channels(), params);
-		if (encoded.is_empty()) {
-			return OK;
-		}
-		_append_u32(payload, CompressedTexture2D::DATA_FORMAT_BASIS_UNIVERSAL);
-		payload.resize(payload.size() + 2);
-		payload.write[4] = uint8_t(image->get_width());
-		payload.write[5] = uint8_t(image->get_width() >> 8);
-		payload.resize(payload.size() + 2);
-		payload.write[6] = uint8_t(image->get_height());
-		payload.write[7] = uint8_t(image->get_height() >> 8);
-		_append_u32(payload, image->get_mipmap_count());
-		_append_u32(payload, encoded_format);
-		_append_u32(payload, encoded.size());
-		payload.append_array(encoded);
-	} else {
+	} else if (image->get_width() > 16383 || image->get_height() > 16383 || (lossless ? !Image::webp_lossless_packer : !Image::webp_lossy_packer)) {
 		return OK;
 	}
 
+	// Preserve the logical dimensions, flags, mip limit and reserved words verbatim.
 	Vector<uint8_t> transformed;
-	const uint8_t gst2[4] = { 'G', 'S', 'T', '2' };
-	transformed.resize(4);
-	memcpy(transformed.ptrw(), gst2, 4);
-	_append_u32(transformed, CompressedTexture2D::FORMAT_VERSION);
-	_append_u32(transformed, width);
-	_append_u32(transformed, height);
-	_append_u32(transformed, flags & ~CompressedTexture2D::FORMAT_BIT_STREAM);
-	_append_u32(transformed, limit);
-	_append_u32(transformed, 0);
-	_append_u32(transformed, 0);
-	_append_u32(transformed, 0);
-	transformed.append_array(payload);
-	if (transformed.is_empty() || (transformed.size() >= r_data.size() && !needs_resize)) {
+	RETURN_IF_ERROR(transformed.resize(payload_offset));
+	uint8_t *out = transformed.ptrw();
+	memcpy(out, header, outer_size);
+	encode_uint32(basis ? CompressedTexture2D::DATA_FORMAT_BASIS_UNIVERSAL : CompressedTexture2D::DATA_FORMAT_WEBP, out + outer_size);
+	encode_uint16(image->get_width(), out + 40);
+	encode_uint16(image->get_height(), out + 42);
+	encode_uint32(image->get_mipmap_count(), out + 44);
+	encode_uint32(image->get_format(), out + 48);
+
+	// Basis stores one KTX2 block for the entire chain. WebP stores each level separately.
+	const int last_block = basis ? 0 : image->get_mipmap_count();
+	for (int i = 0; i <= last_block; i++) {
+		Vector<uint8_t> encoded;
+		if (basis) {
+			Image::BasisUniversalPackerParams params;
+			if (mode == IMAGE_BASIS_UASTC_RDO) {
+				params.uastc_level = 4;
+				params.rdo_quality_loss = 1.0f;
+			}
+			const Image::UsedChannels channels = image->detect_used_channels(normal_format ? Image::COMPRESS_SOURCE_NORMAL : Image::COMPRESS_SOURCE_GENERIC);
+			encoded = Image::basis_universal_packer(image, channels, params);
+		} else {
+			const Ref<Image> mip = i ? image->get_image_from_mipmap(i) : image;
+			encoded = lossless ? Image::webp_lossless_packer(mip) : Image::webp_lossy_packer(mip, config.image_quality);
+		}
+		if (encoded.is_empty() || encoded.size() > UINT32_MAX) {
+			return OK;
+		}
+		_append_u32(transformed, encoded.size());
+		transformed.append_array(encoded);
+	}
+	if (transformed.size() >= r_data.size() && !needs_resize) {
 		return OK;
 	}
 	_record_transformed(image_stats, r_data.size(), transformed.size());
@@ -641,15 +598,23 @@ Error WebAssetCompressor::_transform_mesh_resource(const String &p_path, Vector<
 		return OK;
 	}
 	Error load_error = OK;
-	Ref<Resource> loaded = ResourceLoader::load(input_path, "ArrayMesh", ResourceLoader::CACHE_MODE_IGNORE, &load_error);
+	Ref<Resource> loaded = ResourceLoader::load(input_path, "ArrayMesh", ResourceFormatLoader::CACHE_MODE_IGNORE, &load_error);
 	Ref<ArrayMesh> source = loaded;
-	if (load_error != OK || source.is_null() || source->get_blend_shape_count() != 0) {
+	if (load_error != OK || source.is_null() || source->get_script_instance() || source->get_blend_shape_count() != 0 || source->get_shadow_mesh().is_valid()) {
 		DirAccess::remove_absolute(input_path);
 		return OK;
 	}
 
 	Ref<ArrayMesh> optimized;
 	optimized.instantiate();
+	List<StringName> metadata;
+	source->get_meta_list(&metadata);
+	for (const StringName &key : metadata) {
+		optimized->set_meta(key, source->get_meta(key));
+	}
+	optimized->set_name(source->get_name());
+	optimized->set_local_to_scene(source->is_local_to_scene());
+	optimized->set_lightmap_size_hint(source->get_lightmap_size_hint());
 	optimized->set_blend_shape_mode(source->get_blend_shape_mode());
 	bool changed = false;
 	for (int surface_idx = 0; surface_idx < source->get_surface_count(); surface_idx++) {
@@ -660,7 +625,7 @@ Error WebAssetCompressor::_transform_mesh_resource(const String &p_path, Vector<
 			return OK;
 		}
 		Array arrays = source->surface_get_arrays(surface_idx);
-		if (arrays.size() <= Mesh::ARRAY_VERTEX || arrays[Mesh::ARRAY_VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY ||
+		if (arrays.size() != Mesh::ARRAY_MAX || arrays[Mesh::ARRAY_VERTEX].get_type() != Variant::PACKED_VECTOR3_ARRAY ||
 				arrays[Mesh::ARRAY_INDEX].get_type() != Variant::PACKED_INT32_ARRAY) {
 			DirAccess::remove_absolute(input_path);
 			return OK;
@@ -672,41 +637,62 @@ Error WebAssetCompressor::_transform_mesh_resource(const String &p_path, Vector<
 			return OK;
 		}
 
-		SurfaceTool tool;
-		tool.create_from_arrays(arrays, Mesh::PRIMITIVE_TRIANGLES);
-		if (SurfaceTool::optimize_vertex_cache_func) {
-			tool.optimize_indices_for_cache();
-			changed = true;
+		for (int32_t index : indices) {
+			if (index < 0 || index >= vertices.size()) {
+				DirAccess::remove_absolute(input_path);
+				return OK;
+			}
 		}
-		Array optimized_arrays = tool.commit_to_arrays();
-		if (config.optimize_meshes == MESH_OPT_NEAR_LOSSLESS && config.mesh_simplify_ratio > 0.0f && SurfaceTool::simplify_func) {
-			const int target_count = MAX(3, int(indices.size() * (1.0f - CLAMP(config.mesh_simplify_ratio, 0.0f, 0.9f))));
+
+		// Only replace the index buffer. Round-tripping all attributes through SurfaceTool
+		// would lose custom channel formats, and generate_lod() is deprecated.
+		const Dictionary lods = source->surface_get_lods(surface_idx);
+		if (config.optimize_meshes == MESH_OPT_NEAR_LOSSLESS && config.mesh_simplify_ratio > 0.0f && lods.is_empty() && SurfaceTool::simplify_func) {
+			const int64_t target_count = MAX(int64_t(3), int64_t(indices.size() * (1.0 - config.mesh_simplify_ratio)));
 			if (target_count < indices.size()) {
-				Vector<int> lod = tool.generate_lod(0.0f, target_count);
-				if (!lod.is_empty()) {
-					PackedInt32Array simplified;
-					simplified.resize(lod.size());
-					for (int i = 0; i < lod.size(); i++) {
-						simplified.write[i] = lod[i];
-					}
-					optimized_arrays[Mesh::ARRAY_INDEX] = simplified;
+				// meshoptimizer always takes packed float positions, including in double-precision editors.
+				Vector<float> positions;
+				positions.resize(vertices.size() * 3);
+				for (int64_t i = 0; i < vertices.size(); i++) {
+					positions.write[i * 3] = vertices[i].x;
+					positions.write[i * 3 + 1] = vertices[i].y;
+					positions.write[i * 3 + 2] = vertices[i].z;
+				}
+				PackedInt32Array simplified;
+				simplified.resize(indices.size());
+				const size_t count = SurfaceTool::simplify_func(reinterpret_cast<unsigned int *>(simplified.ptrw()), reinterpret_cast<const unsigned int *>(indices.ptr()),
+						indices.size(), positions.ptr(), vertices.size(), 3 * sizeof(float), target_count, 0.0f, SurfaceTool::SIMPLIFY_LOCK_BORDER, nullptr);
+				if (count > 0 && count < size_t(indices.size()) && count % 3 == 0) {
+					simplified.resize(count);
+					indices = simplified;
 					changed = true;
 				}
 			}
 		}
-		BitField<Mesh::ArrayFormat> save_flags = 0;
-		if (config.optimize_meshes == MESH_OPT_NEAR_LOSSLESS && !(format & Mesh::ARRAY_FLAG_COMPRESS_ATTRIBUTES)) {
-			// The renderer's documented packing flag is safe here because this
-			// path already rejected skinning and 2D vertex layouts.
-			save_flags = Mesh::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+		if (SurfaceTool::optimize_vertex_cache_func) {
+			PackedInt32Array reordered;
+			reordered.resize(indices.size());
+			SurfaceTool::optimize_vertex_cache_func(reinterpret_cast<unsigned int *>(reordered.ptrw()), reinterpret_cast<const unsigned int *>(indices.ptr()), indices.size(), vertices.size());
+			indices = reordered;
 			changed = true;
 		}
-		optimized->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, optimized_arrays, TypedArray<Array>(), source->surface_get_lods(surface_idx), save_flags);
+		arrays[Mesh::ARRAY_INDEX] = indices;
+		BitField<Mesh::ArrayFormat> save_flags = format;
+		if (config.optimize_meshes == MESH_OPT_NEAR_LOSSLESS && !format.has_flag(Mesh::ARRAY_FLAG_COMPRESS_ATTRIBUTES) &&
+				(!format.has_flag(Mesh::ARRAY_FORMAT_TANGENT) || format.has_flag(Mesh::ARRAY_FORMAT_NORMAL))) {
+			save_flags.set_flag(Mesh::ARRAY_FLAG_COMPRESS_ATTRIBUTES);
+			changed = true;
+		}
+		optimized->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays, TypedArray<Array>(), lods, save_flags);
+		if (optimized->get_surface_count() != surface_idx + 1) {
+			DirAccess::remove_absolute(input_path);
+			return OK;
+		}
 		optimized->surface_set_material(surface_idx, source->surface_get_material(surface_idx));
 		optimized->surface_set_name(surface_idx, source->surface_get_name(surface_idx));
 	}
 	optimized->set_custom_aabb(source->get_custom_aabb());
-	if (!changed || ResourceSaver::save(optimized, output_path, ResourceSaver::FLAG_COMPRESS) != OK) {
+	if (!changed || _web_save_resource(optimized, input_path, output_path, ResourceSaver::FLAG_COMPRESS) != OK) {
 		DirAccess::remove_absolute(input_path);
 		DirAccess::remove_absolute(output_path);
 		return OK;
@@ -738,9 +724,9 @@ Error WebAssetCompressor::_transform_audio_resource(const String &p_path, Vector
 		return OK;
 	}
 	Error load_error = OK;
-	Ref<Resource> loaded = ResourceLoader::load(input_path, "AudioStreamWAV", ResourceLoader::CACHE_MODE_IGNORE, &load_error);
+	Ref<Resource> loaded = ResourceLoader::load(input_path, "AudioStreamWAV", ResourceFormatLoader::CACHE_MODE_IGNORE, &load_error);
 	AudioStreamWAV *source = loaded.is_valid() ? Object::cast_to<AudioStreamWAV>(loaded.ptr()) : nullptr;
-	if (load_error != OK || source == nullptr || (source->get_format() != AudioStreamWAV::FORMAT_8_BITS && source->get_format() != AudioStreamWAV::FORMAT_16_BITS) || source->save_to_wav(wav_path) != OK) {
+	if (load_error != OK || source == nullptr || source->get_script_instance() || (source->get_format() != AudioStreamWAV::FORMAT_8_BITS && source->get_format() != AudioStreamWAV::FORMAT_16_BITS) || source->save_to_wav(wav_path) != OK) {
 		DirAccess::remove_absolute(input_path);
 		DirAccess::remove_absolute(wav_path);
 		return OK;
@@ -748,18 +734,17 @@ Error WebAssetCompressor::_transform_audio_resource(const String &p_path, Vector
 	Dictionary options;
 	options["compress/mode"] = config.wav_mode == WAV_QOA ? 2 : 1;
 	Ref<AudioStreamWAV> compressed = AudioStreamWAV::load_from_file(wav_path, options);
-	if (compressed.is_null()) {
+	if (compressed.is_null() || compressed->get_mix_rate() != source->get_mix_rate() || compressed->is_stereo() != source->is_stereo()) {
 		DirAccess::remove_absolute(input_path);
 		DirAccess::remove_absolute(wav_path);
 		return OK;
 	}
-	compressed->set_mix_rate(source->get_mix_rate());
-	compressed->set_stereo(source->is_stereo());
-	compressed->set_loop_mode(source->get_loop_mode());
-	compressed->set_loop_begin(source->get_loop_begin());
-	compressed->set_loop_end(source->get_loop_end());
-	const BitField<ResourceSaver::SaverFlags> save_flags = config.compress_binary_resources ? ResourceSaver::FLAG_COMPRESS : 0;
-	if (ResourceSaver::save(compressed, output_path, save_flags) != OK) {
+	// Keep the original loop points, sample rate, stereo layout and resource metadata.
+	source->set_format(compressed->get_format());
+	source->set_data(compressed->get_data());
+	const uint32_t save_flags = config.compress_binary_resources ? ResourceSaver::FLAG_COMPRESS : ResourceSaver::FLAG_NONE;
+	if (_web_save_resource(loaded, input_path, output_path, save_flags) != OK) {
+		DirAccess::remove_absolute(output_path);
 		DirAccess::remove_absolute(input_path);
 		DirAccess::remove_absolute(wav_path);
 		return OK;
@@ -858,28 +843,27 @@ void WebAssetCompressor::reset_stats() {
 }
 
 Error WebAssetCompressor::transform_export_file(const String &p_path, const String &p_type, const HashSet<String> &p_features, Vector<uint8_t> &r_data) {
-	if (config.preset == PRESET_DISABLED || _is_internal_metadata(p_path)) {
-		_record_skipped(model_stats);
+	if (config.preset == PRESET_DISABLED || r_data.is_empty() || !supports_path(p_path)) {
 		return OK;
 	}
 
 	const uint64_t original_size = r_data.size();
 	const String extension = p_path.get_extension().to_lower();
+	CategoryStats *category = &model_stats;
+	if (extension == "ctex") {
+		category = &image_stats;
+	} else if (extension == "ogv") {
+		category = &video_stats;
+	} else if (extension == "sample") {
+		category = &audio_stats;
+	}
 	if (extension == "ogv" && config.video_mode == VIDEO_THEORA_FFMPEG) {
 		_check_ffmpeg();
 	}
-	const String key = _cache_key(p_path, p_type, p_features, r_data);
+	const String key = config.cache_enabled && !cache_directory.is_empty() ? _cache_key(p_path, p_type, p_features, r_data) : String();
 	Vector<uint8_t> cached_data;
 	if (_load_cached(key, original_size, cached_data)) {
 		r_data = cached_data;
-		CategoryStats *category = &model_stats;
-		if (extension == "ctex") {
-			category = &image_stats;
-		} else if (extension == "ogv") {
-			category = &video_stats;
-		} else if (extension == "sample") {
-			category = &audio_stats;
-		}
 		category->cached++;
 		category->original_bytes += original_size;
 		category->compressed_bytes += uint64_t(r_data.size());
@@ -888,6 +872,7 @@ Error WebAssetCompressor::transform_export_file(const String &p_path, const Stri
 		return OK;
 	}
 
+	const uint64_t previous_transforms = stats.transformed;
 	Error err = OK;
 	if (extension == "ctex") {
 		err = _transform_ctex(p_path, r_data);
@@ -912,15 +897,7 @@ Error WebAssetCompressor::transform_export_file(const String &p_path, const Stri
 
 	if (uint64_t(r_data.size()) < original_size) {
 		_store_cached(key, r_data);
-	} else {
-		CategoryStats *category = &model_stats;
-		if (extension == "ctex") {
-			category = &image_stats;
-		} else if (extension == "ogv") {
-			category = &video_stats;
-		} else if (extension == "sample") {
-			category = &audio_stats;
-		}
+	} else if (stats.transformed == previous_transforms) {
 		_record_skipped(*category);
 	}
 	return OK;
@@ -929,13 +906,16 @@ Error WebAssetCompressor::transform_export_file(const String &p_path, const Stri
 Error WebAssetCompressor::precompress_file_gzip(const String &p_src_path, uint64_t &r_original_size, uint64_t &r_gzip_size) {
 	r_original_size = 0;
 	r_gzip_size = 0;
-	if (p_src_path.get_extension().to_lower() == "pck") {
-		// A whole-file gzip stream is incompatible with byte-range PCK reads.
+	const String extension = p_src_path.get_extension().to_lower();
+	if (extension == "pck" || extension == "wgslcache" || extension == "gz") {
+		// Serve range packs and shader bundles with identity encoding.
 		return ERR_UNAVAILABLE;
 	}
-	const Vector<uint8_t> source = FileAccess::get_file_as_bytes(p_src_path);
-	if (source.is_empty() && !FileAccess::exists(p_src_path)) {
-		return ERR_FILE_NOT_FOUND;
+	Error read_error;
+	const Vector<uint8_t> source = FileAccess::get_file_as_bytes(p_src_path, &read_error);
+	RETURN_IF_ERROR(read_error);
+	if (source.is_empty() || source.size() > INT32_MAX) {
+		return ERR_UNAVAILABLE;
 	}
 	r_original_size = source.size();
 	const int64_t max_size = Compression::get_max_compressed_buffer_size(source.size(), Compression::MODE_GZIP);
@@ -943,7 +923,7 @@ Error WebAssetCompressor::precompress_file_gzip(const String &p_src_path, uint64
 		return ERR_OUT_OF_MEMORY;
 	}
 	Vector<uint8_t> compressed;
-	compressed.resize(int(max_size));
+	RETURN_IF_ERROR(compressed.resize(max_size));
 	const int64_t compressed_size = Compression::compress(compressed.ptrw(), source.ptr(), source.size(), Compression::MODE_GZIP);
 	if (compressed_size < 0) {
 		return ERR_FILE_CANT_WRITE;
@@ -954,14 +934,11 @@ Error WebAssetCompressor::precompress_file_gzip(const String &p_src_path, uint64
 	}
 	Ref<FileAccess> output = FileAccess::open(p_src_path + ".gz", FileAccess::WRITE);
 	ERR_FAIL_COND_V(output.is_null(), ERR_CANT_CREATE);
-	output->store_buffer(compressed.ptr(), compressed.size());
+	if (!output->store_buffer(compressed.ptr(), compressed.size())) {
+		return ERR_FILE_CANT_WRITE;
+	}
 	r_gzip_size = compressed.size();
-	sidecar_stats.transformed++;
-	sidecar_stats.original_bytes += r_original_size;
-	sidecar_stats.compressed_bytes += r_gzip_size;
-	stats.transformed++;
-	stats.original_bytes += r_original_size;
-	stats.compressed_bytes += r_gzip_size;
+	_record_transformed(sidecar_stats, r_original_size, r_gzip_size);
 	return OK;
 }
 

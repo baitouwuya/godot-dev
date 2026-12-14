@@ -110,7 +110,7 @@ SMAA::SMAA() {
 		tf.height = SEARCHTEX_HEIGHT;
 		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
 
-		smaa.search_tex = RD::get_singleton()->texture_create(tf, RD::TextureView(), Vector<Vector<unsigned char>>{ Image(search_tex_png).get_data() });
+		smaa.search_tex = RD::get_singleton()->texture_create(tf, RD::TextureView(), Vector<Vector<unsigned char>>{ Image(search_tex_png, sizeof(search_tex_png)).get_data() });
 	}
 
 	{
@@ -121,7 +121,7 @@ SMAA::SMAA() {
 		tf.height = AREATEX_HEIGHT;
 		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT;
 
-		smaa.area_tex = RD::get_singleton()->texture_create(tf, RD::TextureView(), Vector<Vector<unsigned char>>{ Image(area_tex_png).get_data() });
+		smaa.area_tex = RD::get_singleton()->texture_create(tf, RD::TextureView(), Vector<Vector<unsigned char>>{ Image(area_tex_png, sizeof(area_tex_png)).get_data() });
 	}
 
 	{
@@ -164,7 +164,9 @@ void SMAA::process(Ref<RenderSceneBuffersRD> p_render_buffers, RID p_source_colo
 	memset(&smaa.weight_push_constant, 0, sizeof(SMAAWeightPushConstant));
 	memset(&smaa.blend_push_constant, 0, sizeof(SMAABlendPushConstant));
 
+	// An allocated temporal target can be stale if this frame fell back to spatial scaling.
 	const Size2i size = p_size;
+	ERR_FAIL_COND(size != p_render_buffers->get_internal_size() && size != p_render_buffers->get_target_size());
 	Size2 inv_size = Size2(1.0f / (float)size.x, 1.0f / (float)size.y);
 
 	smaa.edge_push_constant.inv_size[0] = inv_size.x;

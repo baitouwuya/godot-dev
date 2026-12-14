@@ -35,8 +35,8 @@ void main() {
 	vec4 center = texelFetch(signal_in, sig_pixel, 0);
 	float roughness = gi_roughness(surface);
 #ifdef MODE_SPECULAR
-	bool filter_pixel = roughness > GI_MIRROR_ROUGHNESS && roughness < GI_ROUGH_REFLECTION_END &&
-			float(params.step_size) <= mix(1.0, 8.0, smoothstep(0.08, GI_ROUGH_REFLECTION_START, roughness));
+	bool filter_pixel = roughness > GI_MIRROR_ROUGHNESS && gi_broad_weight(roughness) < 1.0 &&
+			float(params.step_size) <= mix(1.0, 8.0, gi_broad_weight(roughness));
 #else
 	// An unsupported center is not a measurement of black. Only the first
 	// (adjacent) stencil may fill it; wider steps must not jump an occluder.
@@ -47,7 +47,16 @@ void main() {
 		return;
 	}
 	vec4 statistics = texelFetch(moments, sig_pixel, 0);
-	float deviation = sqrt(max(0.0, statistics.y - statistics.x * statistics.x) + 0.012 + 0.055 / max(1.0, statistics.z));
+	float variance = max(0.0, statistics.y - statistics.x * statistics.x);
+#ifndef MODE_SPECULAR
+	// Every off-center weight in a wider diffuse pass contains variance.
+	// A converged center can skip the entire stencil, not the first pass.
+	if (params.step_size > 1 && variance == 0.0) {
+		imageStore(signal_out, sig_pixel, center);
+		return;
+	}
+#endif
+	float deviation = sqrt(variance + 0.012 + 0.055 / max(1.0, statistics.z));
 	float center_luma = gi_signal_luma(center);
 	vec3 position = gi_position(pixel, gi_depth(surface));
 	vec3 normal = gi_normal(surface);
@@ -58,7 +67,6 @@ void main() {
 	bool supported = statistics.z > 0.0;
 #else
 	bool supported = center.a > 0.0;
-	center.rgb *= center.a;
 #endif
 	float total = supported ? kernel[0] * kernel[0] : 0.0;
 	vec4 sum = center * total;
@@ -73,14 +81,18 @@ void main() {
 				continue;
 			}
 			uvec4 neighbor = texelFetch(geometry, tap, 0);
+			if (!gi_valid(neighbor)) {
+				continue; // Zero ID also identifies forward receivers; depth distinguishes empty taps.
+			}
 			vec3 other = gi_position(tap, gi_depth(neighbor));
 			vec3 other_normal = gi_normal(neighbor);
 			float plane_error = gi_plane_error(position, normal, other, other_normal);
 			float alignment = clamp(dot(normal, other_normal), 0.0, 1.0);
+			bool same_group = gi_spatial_match(surface.xy, gi_dynamic(surface), neighbor);
 			bool hole_fill = false;
 #ifndef MODE_SPECULAR
-			hole_fill = !supported && params.step_size == 1 && gi_valid(neighbor) &&
-					(all(equal(neighbor.xy, surface.xy)) || (!gi_dynamic(neighbor) && !gi_dynamic(surface)));
+			hole_fill = !supported && params.step_size == 1 &&
+					(same_group || (!gi_dynamic(neighbor) && !gi_dynamic(surface)));
 #endif
 			float geom_weight;
 			if (hole_fill) {
@@ -90,19 +102,19 @@ void main() {
 					continue;
 				}
 			} else {
-				if (any(notEqual(neighbor.xy, surface.xy)) || plane_error >= tolerance || alignment < 0.85) {
+				if (!same_group || plane_error >= tolerance || alignment < 0.85) {
 					continue;
 				}
 				geom_weight = 1.0 - smoothstep(0.0, tolerance, plane_error);
 			}
 #ifdef MODE_SPECULAR
-			if (!gi_same_lobe(roughness, gi_roughness(neighbor))) {
+			if (gi_broad_weight(gi_roughness(neighbor)) >= 1.0 || !gi_same_lobe(roughness, gi_roughness(neighbor))) {
 				continue;
 			}
 #endif
 			vec4 sample_signal = texelFetch(signal_in, tap_sig, 0);
 			// A low-confidence estimate must not gate a well-supported neighbor.
-			float delta_luma = abs(gi_signal_luma(sample_signal) - center_luma) * min(center.a, sample_signal.a);
+			float delta_luma = abs(gi_signal_luma(sample_signal) - center_luma) * min(1.0, min(center.a, sample_signal.a));
 			float weight = kernel[abs(x)] * kernel[abs(y)] * geom_weight * exp2(-delta_luma / deviation);
 #ifdef MODE_SPECULAR
 			vec4 other_statistics = texelFetch(moments, tap_sig, 0);
@@ -114,22 +126,32 @@ void main() {
 			if (center.a > 0.0 && sample_signal.a > 0.0) {
 				weight *= exp2(-abs(other_statistics.w - statistics.w) / max(0.2, statistics.w * roughness));
 			}
+			if (!supported) {
+				if (sample_signal.a <= 0.0 || params.step_size > 1) {
+					continue;
+				}
+				sample_signal.rgb = min(sample_signal.rgb * (center.a / sample_signal.a), vec3(65504.0));
+				sample_signal.a = center.a;
+			}
 			weight *= smoothstep(GI_MIRROR_ROUGHNESS, 0.22, roughness);
 #else
 			if (sample_signal.a <= 0.0) {
 				continue;
 			}
 			weight *= hole_fill ? 1.0 : pow(alignment, 16.0);
-			sample_signal.rgb *= sample_signal.a;
+			if (supported) {
+				// Visibility boundaries survive even when two sides have equal
+				// luminance. Widen the kernel only for uncertain signals.
+				float difference = abs(gi_coverage(sample_signal) - gi_coverage(center));
+				weight *= exp2(-difference * float(params.step_size) / deviation);
+				if (params.step_size > 1) {
+					weight *= variance / (deviation * deviation);
+				}
+			}
 #endif
 			sum += sample_signal * weight;
 			total += weight;
 		}
 	}
-#ifdef MODE_SPECULAR
-	imageStore(signal_out, sig_pixel, total > 0.0 ? sum / total : vec4(0.0));
-#else
-	// Filter coverage once; only diffuse returns to straight RGB.
-	imageStore(signal_out, sig_pixel, sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a / total) : vec4(0.0));
-#endif
+	imageStore(signal_out, sig_pixel, total > 0.0 ? sum / total : center);
 }

@@ -67,22 +67,31 @@ private:
 		uint64_t dirty_since = 0;
 		uint32_t generation = 0;
 		bool invalidate = true;
-		bool occupied = false;
+		int32_t occupants = 0;
 		bool dominant_only = false;
 	};
 	struct Snapshot {
 		AABB bounds;
 		uint64_t version;
 		uint32_t layers;
+		bool seen;
+		uint64_t last_deform_frame = 0;
+	};
+	struct LightHistory {
+		Vector3 reference;
+		Vector3 energy;
+		AABB bounds;
+		uint64_t last_seen;
+		bool directional;
 	};
 	Brick bricks[BRICKS];
 	HashMap<RID, Snapshot> previous;
+	bool rebuild_occupancy = true;
 	RendererSceneRender::WorldRegionResult pending;
 	RID scenario;
 	uint64_t query_pass = 0;
 	uint64_t frame = 0;
 	uint32_t rolling = 0;
-	uint32_t throttle = 0;
 	// Physical brick -> capture slot + invalidation bit + relight slot;
 	// then compact relight and surface-update lists. See cache_work_inc.glsl.
 	uint32_t jobs[BRICKS + RELIGHT_BUDGET + BRICKS] = {};
@@ -95,13 +104,24 @@ private:
 	uint32_t light_capacity = 0;
 	bool allocation_failed = false;
 	float cache_exposure = 1.0f;
+	RID lighting_sky;
+	float reference_sky_energy = 0.0f;
+	Vector3 reference_ambient;
+	HashMap<RID, LightHistory> light_history;
+	AABB lighting_region;
+	uint32_t relight_recovery_remaining = 0;
+	uint64_t lighting_reset_frame = 0;
 	bool allocate();
 	void _reset_history();
 	void _schedule_brick_jobs();
-	void mark(const AABB &p_bounds, bool p_changed, bool p_present = true);
+	void _schedule_rolling_relight();
+	static bool _lighting_changed(const Vector3 &p_reference, const Vector3 &p_current);
+	bool _track_light(RID p_light, const Vector3 &p_energy, const AABB &p_bounds, bool p_directional);
+	bool _update_lighting_history(RID p_sky, float p_sky_energy, const Vector3 &p_ambient, float p_exposure, const AABB &p_region, bool p_lights_changed);
+	void mark(const AABB &p_bounds, bool p_changed, int p_delta, int p_max_cascade = CASCADES - 1);
 	void overflow(const PackedByteArray &p_bytes, const PackedInt32Array &p_tickets);
-	bool upload_lights(float p_exposure);
-	RID setup_sky(RID p_environment, RID p_sky, const Color &p_background, bool p_array, float p_exposure);
+	bool upload_lights(float p_exposure, bool &r_lights_changed);
+	RID setup_sky(RID p_environment, RID p_sky, const Color &p_background, bool p_array, float p_exposure, float &r_sky_energy);
 
 public:
 	~RadianceCache() override;
@@ -117,6 +137,10 @@ public:
 	RID get_occupancy() const { return occupancy; }
 	// Use only after update_and_relight has ended its producer list.
 	bool is_ready() const { return ready; }
+	bool accepts_history_from(uint64_t p_frame) const { return p_frame >= lighting_reset_frame; }
+	static uint64_t combine_material_revision(uint64_t p_version, uint64_t p_revision) {
+		return hash64_murmur3_64(hash64_murmur3_64(p_revision, 0), p_version);
+	}
 	RID get_radiance() const { return ready ? radiance : RID(); }
 	RID get_sky_texture() const { return sky_texture; }
 	RID get_sky_sampler() const { return sky_sampler; }

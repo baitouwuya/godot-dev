@@ -13,6 +13,7 @@ thirdparty_obj = []
 if env["builtin_glslang"]:
     thirdparty_dir = "#thirdparty/glslang/"
     thirdparty_spirv_headers_dir = "#thirdparty/spirv-headers/"
+    # The host tint_cli builder reads this literal list.
     thirdparty_sources = [
         "glslang/GenericCodeGen/CodeGen.cpp",
         "glslang/GenericCodeGen/Link.cpp",
@@ -45,6 +46,8 @@ if env["builtin_glslang"]:
         "glslang/MachineIndependent/SymbolTable.cpp",
         "glslang/MachineIndependent/Versions.cpp",
         "glslang/ResourceLimits/ResourceLimits.cpp",
+        "SPIRV/disassemble.cpp",
+        "SPIRV/doc.cpp",
         "SPIRV/GlslangToSpv.cpp",
         "SPIRV/InReadableOrder.cpp",
         "SPIRV/Logger.cpp",
@@ -52,11 +55,9 @@ if env["builtin_glslang"]:
         "SPIRV/SpvPostProcess.cpp",
         "SPIRV/SpvTools.cpp",
     ]
-    if env["platform"] != "web" or env.dev_build:
-        thirdparty_sources += [
-            "SPIRV/disassemble.cpp",
-            "SPIRV/doc.cpp",
-        ]
+    if env["platform"] == "web" and not env.dev_build:
+        thirdparty_sources.remove("SPIRV/disassemble.cpp")
+        thirdparty_sources.remove("SPIRV/doc.cpp")
 
     if env["platform"] == "windows":
         thirdparty_sources.append("glslang/OSDependent/Windows/ossource.cpp")

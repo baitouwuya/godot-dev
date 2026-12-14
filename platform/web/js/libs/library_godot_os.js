@@ -60,24 +60,28 @@ const GodotConfig = {
 		locale: 'en',
 		canvas_resize_policy: 2, // Adaptive
 		virtual_keyboard: false,
-		persistent_drops: false,
 		godot_pool_size: 4,
 		emscripten_pool_size: 0,
+		debug_port: null,
 		on_execute: null,
+		on_terminate_pid: null,
 		on_exit: null,
 		on_startup_progress: null,
 		on_first_frame_ready: null,
 		on_startup_exit: null,
+		pid: 0,
 
 		init_config: function (p_opts) {
 			GodotConfig.canvas_resize_policy = p_opts['canvasResizePolicy'];
 			GodotConfig.canvas = p_opts['canvas'];
 			GodotConfig.locale = p_opts['locale'] || GodotConfig.locale;
 			GodotConfig.virtual_keyboard = p_opts['virtualKeyboard'];
-			GodotConfig.persistent_drops = !!p_opts['persistentDrops'];
 			GodotConfig.godot_pool_size = p_opts['godotPoolSize'];
 			GodotConfig.emscripten_pool_size = p_opts['emscriptenPoolSize'] || (typeof Module !== 'undefined' ? Module['emscriptenPoolSize'] : 0) || 0;
+			GodotConfig.debug_port = p_opts['debugPort'];
+			GodotConfig.pid = p_opts['pid'];
 			GodotConfig.on_execute = p_opts['onExecute'];
+			GodotConfig.on_terminate_pid = p_opts['onTerminatePID'];
 			GodotConfig.on_exit = p_opts['onExit'];
 			GodotConfig.on_startup_progress = p_opts['onStartupProgress'];
 			GodotConfig.on_first_frame_ready = p_opts['onFirstFrameReady'];
@@ -90,19 +94,29 @@ const GodotConfig = {
 		locate_file: function (file) {
 			return Module['locateFile'](file);
 		},
+
 		clear: function () {
 			GodotConfig.canvas = null;
 			GodotConfig.locale = 'en';
 			GodotConfig.canvas_resize_policy = 2;
 			GodotConfig.virtual_keyboard = false;
-			GodotConfig.persistent_drops = false;
 			GodotConfig.emscripten_pool_size = 0;
+			GodotConfig.debug_port = null;
+			GodotConfig.pid = 0;
+			GodotConfig.godot_pool_size = 4;
+			GodotConfig.on_terminate_pid = null;
 			GodotConfig.on_execute = null;
 			GodotConfig.on_exit = null;
 			GodotConfig.on_startup_progress = null;
 			GodotConfig.on_first_frame_ready = null;
 			GodotConfig.on_startup_exit = null;
 		},
+	},
+
+	godot_js_config_pid_get__proxy: 'sync',
+	godot_js_config_pid_get__sig: 'i',
+	godot_js_config_pid_get: function () {
+		return GodotConfig.pid;
 	},
 
 	godot_js_config_canvas_id_get__proxy: 'sync',
@@ -519,6 +533,7 @@ const GodotOS = {
 	$GodotOS__deps: ['$GodotRuntime', '$GodotConfig', '$GodotFS', '$GodotPackStream'],
 	$GodotOS__postset: [
 		'Module["request_quit"] = function() { GodotOS.request_quit() };',
+		'Module["force_quit"] = function(code) { _emscripten_force_exit(code ?? 1) };',
 		'Module["onExit"] = GodotOS.cleanup;',
 		'GodotOS._fs_sync_promise = Promise.resolve();',
 	].join(''),
@@ -639,15 +654,25 @@ const GodotOS = {
 	},
 
 	godot_js_os_execute__proxy: 'sync',
-	godot_js_os_execute__sig: 'ii',
-	godot_js_os_execute: function (p_json) {
-		const json_args = GodotRuntime.parseString(p_json);
+	godot_js_os_execute__sig: 'ipp',
+	godot_js_os_execute: function (p_path, p_args) {
+		const path = GodotRuntime.parseString(p_path);
+		const json_args = GodotRuntime.parseString(p_args);
 		const args = JSON.parse(json_args);
 		if (GodotConfig.on_execute) {
-			GodotConfig.on_execute(args);
-			return 0;
+			return GodotConfig.on_execute(path, args) ?? 0;
 		}
-		return 1;
+		return -1;
+	},
+
+	godot_js_os_kill__proxy: 'sync',
+	godot_js_os_kill__sig: 'ii',
+	godot_js_os_kill: function (p_pid) {
+		if (!GodotConfig.on_terminate_pid) {
+			return -1;
+		}
+		GodotConfig.on_terminate_pid(p_pid);
+		return 0;
 	},
 
 	godot_js_os_shell_open__proxy: 'sync',

@@ -1,6 +1,7 @@
 """Serialize and merge precompiled WebGPU ShaderPlan records into GDWGCACH bundles."""
 
 import gzip
+import re
 from pathlib import Path
 import struct
 
@@ -10,6 +11,20 @@ BUNDLE_VERSION = 1
 RECORD_MAGIC = b"GDSHPLAN"
 RECORD_VERSION = 1
 SHADER_PLAN_VERSION = 1
+CONTAINER = "WGP2"
+MAX_ENTRIES = 4096
+MAX_KEY_BYTES = 8192
+MAX_RECORD_BYTES = 512 * 1024
+MAX_CACHE_BYTES = 64 * 1024 * 1024
+
+# CompileOptions defaults and the bit order in webgpu_shader_plan_cache.cpp.
+OPTION_FLAGS = (
+    ("uniform_memory_fences", False),
+    ("texture_barrier", False),
+    ("promote_narrow_storage", True),
+    ("non_uniform_derivatives", False),
+    ("flip_vertex_y", True),
+)
 
 STAGES = ("vertex", "fragment", "compute")
 ROLES = {
@@ -25,6 +40,12 @@ SUBGROUP_LOWERING = {
     "clustered_scene": 1,
     "cluster_raster": 2,
 }
+
+
+def plan_fingerprint(compiler_hash: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", compiler_hash):
+        raise ValueError("Expected a SHA-256 compiler fingerprint")
+    return f"{CONTAINER}:{compiler_hash}:plan-{SHADER_PLAN_VERSION}"
 
 
 def _pack_string(buf: bytearray, text: str) -> None:
@@ -49,7 +70,7 @@ def _format_binding_key(k: tuple[int, int, int, int]) -> str:
 
 def make_plan_key(compiler_hash: str, stages: dict, options: dict) -> str:
     """Build the exact cache key expected by webgpu_shader_plan_cache.cpp."""
-    fingerprint = f"{compiler_hash}:plan-{SHADER_PLAN_VERSION}"
+    fingerprint = plan_fingerprint(compiler_hash)
     stage_tokens = []
     for stage_name in STAGES:
         meta = stages.get(stage_name)
@@ -76,16 +97,7 @@ def make_plan_key(compiler_hash: str, stages: dict, options: dict) -> str:
         for e in options.get("immutable_samplers", [])
     )
 
-    flags = "".join(
-        "1" if options.get(name, default) else "0"
-        for name, default in (
-            ("uniform_memory_fences", False),
-            ("texture_barrier", False),
-            ("promote_narrow_storage", False),
-            ("non_uniform_derivatives", False),
-            ("flip_vertex_y", False),
-        )
-    )
+    flags = "".join("1" if options.get(name, default) else "0" for name, default in OPTION_FLAGS)
     subgroup = SUBGROUP_LOWERING[str(options.get("subgroup_lowering", "none")).lower()]
 
     return (
@@ -102,7 +114,7 @@ def make_plan_key(compiler_hash: str, stages: dict, options: dict) -> str:
 
 def serialize_plan_record(compiler_hash: str, job: dict, result: dict) -> tuple[str, bytes]:
     """Serialize one tint_cli compilation result into a GDSHPLAN v1 binary record."""
-    fingerprint = f"{compiler_hash}:plan-{SHADER_PLAN_VERSION}"
+    fingerprint = plan_fingerprint(compiler_hash)
     stages = result["stages"]
     plan = result["plan"]
     key = make_plan_key(compiler_hash, stages, job.get("options", {}))
@@ -177,10 +189,25 @@ def serialize_plan_record(compiler_hash: str, job: dict, result: dict) -> tuple[
             buf += struct.pack("<I", int(oid))
 
     _pack_string(buf, result.get("diagnostic", ""))
+    if len(buf) > MAX_RECORD_BYTES or len(key.encode("utf-8")) > MAX_KEY_BYTES:
+        raise ValueError(f"{job['id']}: plan exceeds the WebGPU runtime cache limits")
     return key, bytes(buf)
 
 
-def read_bundle(path: Path) -> dict[str, bytes]:
+def _check_record(key: str, record: bytes, expected_compiler: str | None) -> str:
+    # The outer GDWGCACH v1 format is independent of the engine/container ABI.
+    match = re.match(rf"v={SHADER_PLAN_VERSION};compiler={CONTAINER}:([0-9a-f]{{64}}):plan-{SHADER_PLAN_VERSION};stages=", key)
+    if not match or (expected_compiler is not None and match[1] != expected_compiler):
+        raise ValueError("Stale or mismatched WebGPU shader plan; regenerate with the current WGP2 compiler")
+    header = bytearray(RECORD_MAGIC + struct.pack("<II", RECORD_VERSION, SHADER_PLAN_VERSION))
+    _pack_string(header, plan_fingerprint(match[1]))
+    _pack_string(header, key)
+    if not record.startswith(header) or len(record) < len(header) + 33 * len(STAGES):
+        raise ValueError("Invalid GDSHPLAN record version, fingerprint or key")
+    return match[1]
+
+
+def read_bundle(path: Path, expected_compiler: str | None = None) -> dict[str, bytes]:
     data = path.read_bytes()
     if data[:2] == GZIP_MAGIC:
         data = gzip.decompress(data)
@@ -189,6 +216,9 @@ def read_bundle(path: Path) -> dict[str, bytes]:
     version, count = struct.unpack_from("<II", data, 8)
     if version != BUNDLE_VERSION:
         raise ValueError(f"{path}: unsupported GDWGCACH version {version}")
+    if not 0 < count <= MAX_ENTRIES:
+        raise ValueError(f"{path}: invalid GDWGCACH record count {count}")
+    total = 0
     offset = 16
     entries: dict[str, bytes] = {}
     for _ in range(count):
@@ -196,23 +226,37 @@ def read_bundle(path: Path) -> dict[str, bytes]:
             raise ValueError(f"{path}: truncated record header")
         key_len, data_len = struct.unpack_from("<II", data, offset)
         offset += 8
+        total += data_len
+        if not 0 < key_len <= MAX_KEY_BYTES or not 0 < data_len <= MAX_RECORD_BYTES or total > MAX_CACHE_BYTES:
+            raise ValueError(f"{path}: record exceeds WebGPU cache limits")
         if offset + key_len + data_len > len(data):
             raise ValueError(f"{path}: truncated record body")
         key = data[offset:offset + key_len].decode("utf-8")
         offset += key_len
         rec = data[offset:offset + data_len]
         offset += data_len
+        expected_compiler = _check_record(key, rec, expected_compiler)
+        if key in entries:
+            raise ValueError(f"{path}: duplicate shader plan key")
         entries[key] = rec
+    if offset != len(data):
+        raise ValueError(f"{path}: trailing GDWGCACH data")
     return entries
 
 
 def write_bundle(path: Path, entries: dict[str, bytes], compress: bool = True) -> tuple[int, int]:
+    if not 0 < len(entries) <= MAX_ENTRIES or sum(map(len, entries.values())) > MAX_CACHE_BYTES:
+        raise ValueError("Empty or oversized GDWGCACH bundle")
+    compiler = None
     buf = bytearray()
     buf += BUNDLE_MAGIC
     buf += struct.pack("<II", BUNDLE_VERSION, len(entries))
     for key in sorted(entries.keys()):
         key_bytes = key.encode("utf-8")
         rec = entries[key]
+        if len(key_bytes) > MAX_KEY_BYTES or len(rec) > MAX_RECORD_BYTES:
+            raise ValueError("Shader plan exceeds WebGPU cache limits")
+        compiler = _check_record(key, rec, compiler)
         buf += struct.pack("<II", len(key_bytes), len(rec))
         buf += key_bytes
         buf += rec

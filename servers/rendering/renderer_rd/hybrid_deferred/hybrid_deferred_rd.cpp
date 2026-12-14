@@ -43,7 +43,9 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 namespace RendererRD {
 
@@ -210,6 +212,35 @@ RadianceCache *HybridDeferredRD::get_world_cache(const Ref<RenderSceneBuffers> &
 	return buffers.is_valid() ? buffers->get_world_cache() : nullptr;
 }
 
+void HybridDeferredRD::append_cache_uniforms(LocalVector<RD::Uniform> &r_uniforms, const RenderDataRD *p_render_data, RID p_empty_frame, RID p_empty_surface, const HybridBuffers *p_receivers) const {
+	// Keep the clustered pass layout stable for depth, reflection probes and frames without GI.
+	const RadianceCache *cache = p_render_data && p_render_data->reflection_probe.is_null() && RadianceGI::is_enabled() ? get_world_cache(p_render_data->render_buffers) : nullptr;
+	const bool ready = cache && cache->get_radiance().is_valid();
+	// Set 1: SSCS and material feedback own 37 and 38. See CACHE_AMBIENT_BINDING.
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 39, ready ? cache->get_frame_buffer() : p_empty_frame));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 40, ready ? cache->get_surface() : p_empty_surface));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 41, ready ? cache->get_radiance() : TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK)));
+
+	// The two eyes have independent history indices and 2D filter targets. Only
+	// the post-lighting opaque pass can see this frame's committed receivers.
+	static_assert(RendererSceneRender::MAX_RENDER_VIEWS == 2);
+	TextureStorage *textures = TextureStorage::get_singleton();
+	const RID black = textures->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	const RID empty = textures->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_2D_UINT);
+	RD::Uniform diffuse(RD::UNIFORM_TYPE_TEXTURE, 42, RID());
+	RD::Uniform specular(RD::UNIFORM_TYPE_TEXTURE, 43, RID());
+	RD::Uniform geometry(RD::UNIFORM_TYPE_TEXTURE, 44, RID());
+	for (uint32_t v = 0; v < RendererSceneRender::MAX_RENDER_VIEWS; v++) {
+		const RID surface = ready && p_receivers ? p_receivers->get_radiance_geometry(v) : RID();
+		diffuse.append_id(surface.is_valid() ? p_receivers->get_radiance_diffuse(v) : black);
+		specular.append_id(surface.is_valid() ? p_receivers->get_radiance_specular(v) : black);
+		geometry.append_id(surface.is_valid() ? surface : empty);
+	}
+	r_uniforms.push_back(diffuse);
+	r_uniforms.push_back(specular);
+	r_uniforms.push_back(geometry);
+}
+
 void HybridDeferredRD::update_and_relight(RadianceCache &p_cache, RID p_environment, RID p_sky, const Color &p_background, float p_exposure) {
 	p_cache.update_and_relight(cache_kernels, p_environment, p_sky, p_background, p_exposure);
 }
@@ -224,7 +255,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	RenderSceneBuffersRD &rb = *p_frame.render_data.render_buffers.ptr();
 	Ref<HybridBuffers> buffers = rb.get_custom_data(RB_SCOPE_HYBRID_DEFERRED);
 	const uint32_t views = rb.get_view_count();
-	ERR_FAIL_COND_V(!buffers->is_configured() || views == 0 || views > 2, false);
+	ERR_FAIL_COND_V(buffers.is_null() || !buffers->is_configured() || views == 0 || views > RendererSceneRender::MAX_RENDER_VIEWS, false);
 	const bool msaa = rb.get_texture_samples() != RD::TEXTURE_SAMPLES_1;
 	const uint32_t count = 1u << rb.get_texture_samples();
 	ERR_FAIL_COND_V(count > 8, false);
@@ -260,12 +291,12 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		RID composite_fb;
 		RID composite_set;
 		RID composite_pipeline[8];
-	} eyes[2];
+	} eyes[RendererSceneRender::MAX_RENDER_VIEWS];
 	// Prepare both eyes before touching the scene color. Any failure leaves the
 	// whole opaque list available for forward rendering, even for BG_KEEP.
 	for (uint32_t v = 0; v < views; v++) {
 		Eye &eye = eyes[v];
-		eye.radiance = radiance_gi.render(*buffers.ptr(), p_frame.render_data, v, depth);
+		eye.radiance = radiance_gi.render(*buffers.ptr(), p_frame.render_data, v, depth, p_frame.normal_roughness);
 		const HybridBuffers::View &view = buffers->get_view(v);
 		const uint32_t layout = msaa ? uint32_t(views > 1) : 2 + group;
 		const uint32_t direct_variant = layout + (eye.radiance ? Pipelines::LIGHTING_LAYOUTS : 0);
@@ -329,9 +360,9 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	for (uint32_t v = 0; v < views; v++) {
 		const Eye &eye = eyes[v];
 		pc.view_index = v;
-		pc.flags = eye.radiance ? 1u : 0u;
+		pc.flags = p_frame.empty_cluster_flags | (eye.radiance ? HybridGPU::LIGHTING_RADIANCE : 0u);
 		bool captured = eye.radiance;
-		rd->capture_timestamp("Hybrid Deferred Direct+Composite");
+		RSG::viewport->capture_pass_timestamp("Hybrid Deferred Direct+Composite");
 		for (uint32_t sample = 0; sample < count; sample++) {
 			pc.sample_index = sample;
 			RD::DrawListID list = rd->draw_list_begin(eye.lighting_fb, eye.lighting_flags, p_clear, 0, 0, region);
@@ -357,6 +388,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 			rd->draw_list_draw(list, false, 1, 3);
 			rd->draw_list_end();
 		}
+		RSG::viewport->capture_pass_timestamp("Hybrid Deferred Direct+Composite End");
 		if (captured) {
 			buffers->commit_history(v);
 		} else {
@@ -401,18 +433,12 @@ void HybridDeferredRD::resolve_velocity(const RenderDataRD &p_render_data) {
 
 RID HybridDeferredRD::get_debug_route_framebuffer(RenderSceneBuffersRD &p_buffers) const {
 	const RD::TextureSamples samples = p_buffers.get_texture_samples();
-	const RID depth = samples == RD::TEXTURE_SAMPLES_1 ? p_buffers.get_depth_texture() : p_buffers.get_depth_msaa();
+	const RID depth = HybridBuffers::get_sampled_depth(p_buffers);
 	if (depth.is_null()) {
 		return RID();
 	}
-	const RD::TextureFormat depth_format = rd->texture_get_format(depth);
-	const Size2i size = p_buffers.get_internal_size();
-	if (!(depth_format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) || !(depth_format.usage_bits & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
-			depth_format.samples != samples || depth_format.array_layers != p_buffers.get_view_count() || depth_format.width != uint32_t(size.x) || depth_format.height != uint32_t(size.y)) {
-		return RID();
-	}
 	const RID mask = p_buffers.create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("debug_transparent_coverage"), RD::DATA_FORMAT_R16G16B16A16_SFLOAT, HybridBuffers::MRT_USAGE, samples);
-	if (mask.is_null()) {
+	if (mask.is_null() || rd->texture_get_format(mask).samples != samples) {
 		return RID();
 	}
 	return FramebufferCacheRD::get_singleton()->get_cache_multiview(p_buffers.get_view_count(), mask, depth);
@@ -460,7 +486,6 @@ void HybridDeferredRD::render_debug(const RenderDataRD &p_render_data, RSE::View
 			inputs.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, inputs.size(), p_texture));
 		};
 		push.eye = eye;
-		const HybridBuffers::View &view = buffers->get_view(eye);
 		switch (p_mode) {
 			case RSE::VIEWPORT_DEBUG_DRAW_HYBRID_GBUFFER_ALBEDO:
 			case RSE::VIEWPORT_DEBUG_DRAW_HYBRID_GBUFFER_NORMALS: {
@@ -468,18 +493,18 @@ void HybridDeferredRD::render_debug(const RenderDataRD &p_render_data, RSE::View
 					const bool normals = p_mode == RSE::VIEWPORT_DEBUG_DRAW_HYBRID_GBUFFER_NORMALS;
 					variant = msaa ? DEBUG_GBUFFER_MSAA : DEBUG_GBUFFER;
 					push.option = normals;
-					bind(view.mrt[normals ? HybridBuffers::NORMALS : HybridBuffers::ALBEDO_METALLIC]);
-					bind(view.mrt[HybridBuffers::METADATA_INDEX]);
+					bind(buffers->get_mrt(normals ? HybridBuffers::NORMALS : HybridBuffers::ALBEDO_METALLIC));
+					bind(buffers->get_mrt(HybridBuffers::METADATA_INDEX));
 				}
 			} break;
 			case RSE::VIEWPORT_DEBUG_DRAW_HYBRID_MATERIAL_ROUTE: {
 				if (p_route_drawn) {
 					variant = msaa ? DEBUG_ROUTE_FORWARD_ONLY_MSAA : DEBUG_ROUTE_FORWARD_ONLY;
-					bind(msaa ? rb.get_depth_msaa(eye) : rb.get_depth_texture(eye));
-					bind(rb.get_texture_slice(RB_SCOPE_HYBRID_DEFERRED, SNAME("debug_transparent_coverage"), eye, 0));
+					bind(msaa ? rb.get_depth_msaa() : rb.get_depth_texture());
+					bind(rb.get_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("debug_transparent_coverage")));
 					if (p_gbuffer_drawn) {
 						variant = msaa ? DEBUG_ROUTE_MSAA : DEBUG_ROUTE;
-						bind(view.mrt[HybridBuffers::METADATA_INDEX]);
+						bind(buffers->get_mrt(HybridBuffers::METADATA_INDEX));
 					}
 				}
 			} break;

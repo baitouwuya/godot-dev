@@ -226,4 +226,4 @@ Error encode_variant(const Variant &p_variant, uint8_t *r_buffer, int &r_len, bo
 // a supplied buffer may contain a partial encoding and must not be transmitted.
 Error encode_variant_bounded(const Variant &p_variant, uint8_t *r_buffer, int &r_len, int p_max_size, bool p_full_objects = false, int p_depth = 0);
 
-Vector<float> vector3_to_float32_array(const Vector3 *vecs, size_t count);
+Vector<float> vector3_to_float32_array(const Vector3 *p_vecs, size_t p_count);

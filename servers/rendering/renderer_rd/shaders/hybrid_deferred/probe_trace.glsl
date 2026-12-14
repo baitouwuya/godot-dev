@@ -36,15 +36,18 @@ layout(set = 0, binding = 9) uniform utexture2DArray previous_placement;
 shared int phase;
 shared bool moving;
 shared int batch_count;
-shared vec4 sh_l0[PROBE_RAY_COUNT];
-shared vec3 sh_l1x[PROBE_RAY_COUNT];
-shared vec3 sh_l1y[PROBE_RAY_COUNT];
-shared vec3 sh_l1z[PROBE_RAY_COUNT];
+// Two independent integrals: visible environment (+ unresolved hit mass)
+// and measured local radiance (+ measured hit mass). Both use the same rays.
+shared vec4 sh[8][PROBE_RAY_COUNT];
 
 void main() {
 	uint packed = probes[gl_WorkGroupID.x];
 	ivec3 tile = ivec3(int(packed & 0x3fffu), int((packed >> 14u) & 0x3fffu), int(packed >> 28u));
+	// Keep adjacent lanes in the same azimuth sector after the golden
+	// rotation. Scatter back to the original bin for identical reduction.
 	ivec2 bin = ivec2(gl_LocalInvocationID.xy);
+	bin.y = (bin.y - int(round(float(bin.x) * (0.618033989 * float(PROBE_GRID_Y))))) & (PROBE_GRID_Y - 1);
+	uint sample_index = uint(bin.x + bin.y * PROBE_GRID_X);
 	uint lane = gl_LocalInvocationIndex;
 	ivec2 size = textureSize(geometry, 0);
 	uint origin = texelFetch(placement, tile, 0).r;
@@ -69,7 +72,7 @@ void main() {
 		phase = 0;
 		batch_count = 1;
 		moving = false;
-		if (gi.state.y != 0u && gi.settings.z == 1.0) {
+		if (gi_has_owner(surface) && gi.state.y != 0u && gi.settings.z == 1.0) {
 			vec2 motion = texelFetch(velocity, pixel, 0).xy;
 			bool stationary = all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5)));
 			bool same_site = stationary && texelFetch(previous_placement, tile, 0).r == origin;
@@ -80,7 +83,7 @@ void main() {
 					gi_reprojection_valid(pixel, surface, uv, prev, texelFetch(previous_geometry, prev, 0),
 							previous_geometry, depth_motion)) {
 				if (same_site && !depth_motion) {
-					int state = int(imageLoad(probe_sh, ivec3(tile.xy, base_layer)).a);
+					int state = int(imageLoad(probe_sh, ivec3(tile.xy, base_layer + 1)).a);
 					batch_count = min(phases, 1 + state / phases);
 					phase = state % phases;
 				} else if (gi_dynamic(surface) && (!stationary || depth_motion)) {
@@ -106,54 +109,65 @@ void main() {
 	float cosine = sqrt(1.0 - xi.x);
 	vec3 direction = sqrt(xi.x) * (cos(phi) * tangent + sin(phi) * bitangent) + cosine * normal;
 	float hit_distance;
-	vec3 rad = hybrid_trace(pixel, position, normal, direction, true, hit_distance).rgb * (1.0 / float(PROBE_RAY_COUNT));
-	sh_l0[lane] = vec4(rad, cosine / float(PROBE_RAY_COUNT));
-	sh_l1x[lane] = rad * direction.x;
-	sh_l1y[lane] = rad * direction.y;
-	sh_l1z[lane] = rad * direction.z;
+	float missing;
+	vec4 local = hybrid_trace(pixel, surface, position, normal, direction, true, hit_distance, missing);
+	vec3 sky = local.a < 1.0 ? cache_sky_miss(direction) * (1.0 - local.a) : vec3(0.0);
+	local.a = max(local.a - missing, 0.0);
+	for (int field = 0; field < 2; ++field) {
+		vec4 value = (field == 0 ? vec4(sky, missing) : local) / float(PROBE_RAY_COUNT);
+		sh[field * 4][sample_index] = value;
+		for (int axis = 0; axis < 3; ++axis) {
+			sh[field * 4 + axis + 1][sample_index] = value * direction[axis];
+		}
+	}
+	// Sky L1.x alpha is reserved for ring state after reduction. Use it
+	// as scratch for the discrete cosine mean instead of a ninth array.
+	sh[1][sample_index].a = cosine / float(PROBE_RAY_COUNT);
 	barrier();
-	for (uint stride = uint(PROBE_RAY_COUNT) >> 1u; stride > 0u; stride >>= 1u) {
+	for (uint stride = uint(PROBE_RAY_COUNT) >> 1u; stride >= 8u; stride >>= 1u) {
 		if (lane < stride) {
-			sh_l0[lane] += sh_l0[lane + stride];
-			sh_l1x[lane] += sh_l1x[lane + stride];
-			sh_l1y[lane] += sh_l1y[lane + stride];
-			sh_l1z[lane] += sh_l1z[lane + stride];
+			for (int i = 0; i < 8; ++i) {
+				sh[i][lane] += sh[i][lane + stride];
+			}
 		}
 		barrier();
 	}
-	if (lane < 4u) {
-		// Subtract the actual discrete mean so a constant field has zero L1.
-		vec3 dc = sh_l0[0].rgb * sh_l0[0].w;
-		vec3 coefficient = sh_l0[0].rgb;
-		if (lane == 1u) {
-			coefficient = sh_l1x[0] - dc * normal.x;
-		} else if (lane == 2u) {
-			coefficient = sh_l1y[0] - dc * normal.y;
-		} else if (lane == 3u) {
-			coefficient = sh_l1z[0] - dc * normal.z;
+	// Finish the same binary tree in registers, one coefficient per lane.
+	if (lane < 8u) {
+		vec4 a = (sh[lane][0] + sh[lane][4]) + (sh[lane][2] + sh[lane][6]);
+		vec4 b = (sh[lane][1] + sh[lane][5]) + (sh[lane][3] + sh[lane][7]);
+		sh[lane][0] = a + b;
+	}
+	barrier();
+	if (lane < 8u) {
+		int field = int(lane) / 4;
+		int band = int(lane) % 4;
+		vec4 coefficient = sh[lane][0];
+		if (band > 0) {
+			// Subtract the discrete mean: a constant field has zero L1.
+			coefficient -= sh[field * 4][0] * (sh[1][0].a * normal[band - 1]);
 		}
-		coefficient = clamp(coefficient, vec3(-65504.0), vec3(65504.0));
-
-		// Exactly one group owns each (tile, layer). Sum in fixed slot order
-		// and include the live batch at the same precision as the stored ones.
-		// Only unfiltered quadrature samples enter the ring, never spatial GI.
-		ivec3 dst = ivec3(tile.xy, base_layer + int(lane));
+		coefficient = clamp(coefficient, vec4(-65504.0), vec4(65504.0));
 		coefficient.xy = unpackHalf2x16(packHalf2x16(coefficient.xy));
-		coefficient.z = unpackHalf2x16(packHalf2x16(coefficient.zz)).x;
-		vec3 sum = vec3(0.0);
+		coefficient.zw = unpackHalf2x16(packHalf2x16(coefficient.zw));
+		ivec3 dst = ivec3(tile.xy, base_layer + band);
+		dst.y += field * textureSize(placement, 0).y;
+		vec4 sum = vec4(0.0);
 		for (int slot = 0; slot < batch_count; ++slot) {
 			ivec3 src = dst + ivec3((slot + 1) * grid_width, 0, 0);
 			if (slot == phase) {
-				imageStore(probe_sh, src, vec4(coefficient, 0.0));
+				imageStore(probe_sh, src, coefficient);
 				sum += coefficient;
 			} else {
-				sum += imageLoad(probe_sh, src).rgb;
+				sum += imageLoad(probe_sh, src);
 			}
 		}
-		// L0.a holds (length, next slot), exactly representable in half.
-		// Don't retain the first frame: it had no outgoing screen radiance.
-		int state = batch_count * phases + (phase + 1) % phases;
-		float tag = lane == 0u && gi.state.y != 0u && !moving ? float(state) : 0.0;
-		imageStore(probe_sh, dst, vec4(sum / float(batch_count), tag));
+		vec4 result = sum / float(batch_count);
+		// Only L0 needs missing mass. Reserve sky L1x.a for the ring state.
+		if (field == 0 && band > 0) {
+			int state = batch_count * phases + (phase + 1) % phases;
+			result.a = band == 1 && gi.state.y != 0u && !moving ? float(state) : 0.0;
+		}
+		imageStore(probe_sh, dst, result);
 	}
 }

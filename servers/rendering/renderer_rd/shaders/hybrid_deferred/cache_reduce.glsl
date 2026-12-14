@@ -51,12 +51,25 @@ bool prefer(uvec4 a, uvec4 b) {
 	return a.z != b.z ? a.z > b.z : a.w > b.w;
 }
 
-void select_record(uint voxel, uint i, uvec4 record, inout uvec4 selected, inout uint layers) {
+// Records are private to the fragment that claimed each slot. Read the
+// inline prefix then its one-based spill chain in both majority passes.
+uvec4 read_record(uint voxel, uint i, inout uint head, out uint layers) {
+	if (i < 16u) {
+		layers = capture_data.voxels[voxel].record_layers[i];
+		return capture_data.voxels[voxel].records[i];
+	}
+	CacheSpill entry = capture_data.spill[head - 1u];
+	head = entry.next;
+	layers = entry.layers;
+	return entry.record;
+}
+
+void select_record(uint mask, uvec4 record, inout uvec4 selected, inout uint layers) {
 	if (prefer(record, selected)) {
 		selected = record;
-		layers = capture_data.voxels[voxel].record_layers[i];
+		layers = mask;
 	} else if (all(equal(record, selected))) {
-		layers |= capture_data.voxels[voxel].record_layers[i];
+		layers |= mask;
 	}
 }
 
@@ -72,45 +85,46 @@ void main() {
 	if (slot > 0u && slot <= 16u) {
 		uvec3 local = p & 7u;
 		uint v = ((slot - 1u) * 2u + side) * 512u + local.x + 8u * local.y + 64u * local.z;
-		uint count = capture_data.voxels[v].count;
-		if (count > 16u) {
-			layers = capture_data.voxels[v].layers;
-			vec3 hdr = uintBitsToFloat(capture_data.voxels[v].fallback_emission.xyz);
-			surface = uvec4(capture_data.voxels[v].fallback_material, capture_data.voxels[v].fallback_normal, packHalf2x16(hdr.rg), packHalf2x16(vec2(hdr.b, 0.0)));
-		} else {
-			// One signed bin can contain both a wall and its trim. Packed
-			// shading-normal order must not let one fragment replace a whole
-			// plane. Find a strict majority in linear time, then verify it:
-			// the candidate alone depends on the raster atomic order.
-			uint candidate = 0u;
-			int balance = 0;
-			for (uint i = 0u; i < count; ++i) {
-				uvec4 record = capture_data.voxels[v].records[i];
-				select_record(v, i, record, surface, layers);
-				uint plane = record.w >> 16u;
-				if (balance == 0) {
-					candidate = plane;
-				}
-				balance += plane == candidate ? 1 : -1;
+		uint count = min(capture_data.voxels[v].count, CACHE_MAX_RECORDS);
+		uint head = capture_data.voxels[v].spill_head;
+		uint mask;
+		// One signed bin can contain both a wall and its trim. Packed
+		// shading-normal order must not let one fragment replace a whole
+		// plane. Find a strict majority in linear time, then verify it:
+		// the candidate alone depends on the raster atomic order.
+		uint candidate = 0u;
+		int balance = 0;
+		for (uint i = 0u; i < count; ++i) {
+			if (i >= 16u && head == 0u) {
+				count = i; // Pool exhausted: reduce only complete contributors.
+				break;
 			}
-			// Preserve opacity and small emissive sources. Keep the original
-			// deterministic tie break when there is no dominant opaque plane.
-			if (balance > 0 && candidate != 0u && candidate != (surface.w >> 16u) &&
-					(surface.y >> 24u) == 255u && all(equal(emission(surface), vec3(0.0)))) {
-				uvec4 majority = uvec4(0u);
-				uint majority_layers = 0u;
-				uint support = 0u;
-				for (uint i = 0u; i < count; ++i) {
-					uvec4 record = capture_data.voxels[v].records[i];
-					if ((record.w >> 16u) == candidate && (record.y >> 24u) == 255u) {
-						++support;
-						select_record(v, i, record, majority, majority_layers);
-					}
+			uvec4 record = read_record(v, i, head, mask);
+			select_record(mask, record, surface, layers);
+			uint plane = record.w >> 16u;
+			if (balance == 0) {
+				candidate = plane;
+			}
+			balance += plane == candidate ? 1 : -1;
+		}
+		// Preserve opacity and small emissive sources. Keep the original
+		// deterministic tie break when there is no dominant opaque plane.
+		if (balance > 0 && candidate != 0u && candidate != (surface.w >> 16u) &&
+				(surface.y >> 24u) == 255u && all(equal(emission(surface), vec3(0.0)))) {
+			uvec4 majority = uvec4(0u);
+			uint majority_layers = 0u;
+			uint support = 0u;
+			head = capture_data.voxels[v].spill_head;
+			for (uint i = 0u; i < count; ++i) {
+				uvec4 record = read_record(v, i, head, mask);
+				if ((record.w >> 16u) == candidate && (record.y >> 24u) == 255u) {
+					++support;
+					select_record(mask, record, majority, majority_layers);
 				}
-				if (2u * support > count) {
-					surface = majority;
-					layers = majority_layers;
-				}
+			}
+			if (2u * support > count) {
+				surface = majority;
+				layers = majority_layers;
 			}
 		}
 	}
@@ -118,9 +132,9 @@ void main() {
 	if ((job & 0x100u) != 0u || any(notEqual(surface, imageLoad(surface_out, address)))) {
 		// Clear aliases and stale bounces for changed surfaces. Seeding from
 		// emission makes newly captured emitters available in this iteration.
-		float valid = (surface.y >> 24u) != 0u ? 1.0 : 0.0;
+		// A non-emitting seed has geometry but no measured outgoing light yet.
 		vec3 seeded = clamp(emission(surface) * cache_frame.exposure_normalization, vec3(0.0), vec3(65504.0));
-		imageStore(history, address, vec4(seeded, valid));
+		imageStore(history, address, vec4(seeded, float(any(greaterThan(seeded, vec3(0.0))))));
 		imageStore(history, address + ivec3(128, 0, 0), vec4(0.0));
 	}
 	imageStore(surface_out, address, surface);

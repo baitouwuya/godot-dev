@@ -104,18 +104,17 @@ TEST_CASE("[MCP][Provider] GDScript tool utilities preserve position and complet
 	CHECK_FALSE(MCPGDScriptToolUtils::get_completion_limit(arguments, completion_limit, error));
 	CHECK(error == "limit is outside its allowed range.");
 
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_ENUM) == LSP::CompletionItemKind::Enum);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_CLASS) == LSP::CompletionItemKind::Class);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_MEMBER) == LSP::CompletionItemKind::Property);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_FUNCTION) == LSP::CompletionItemKind::Method);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_SIGNAL) == LSP::CompletionItemKind::Event);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_CONSTANT) == LSP::CompletionItemKind::Constant);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_VARIABLE) == LSP::CompletionItemKind::Variable);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_FILE_PATH) == LSP::CompletionItemKind::File);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_NODE_PATH) == LSP::CompletionItemKind::Snippet);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_KEYWORD) == LSP::CompletionItemKind::Keyword);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_PLAIN_TEXT) == LSP::CompletionItemKind::Text);
-	CHECK(MCPGDScriptToolUtils::completion_kind(ScriptLanguage::CODE_COMPLETION_KIND_MAX) == LSP::CompletionItemKind::Text);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::ENUM) == LSP::CompletionItemKind::Enum);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::CLASS) == LSP::CompletionItemKind::Class);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::MEMBER_VARIABLE) == LSP::CompletionItemKind::Property);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::FUNCTION) == LSP::CompletionItemKind::Method);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::SIGNAL) == LSP::CompletionItemKind::Event);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::CONSTANT) == LSP::CompletionItemKind::Constant);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::VARIABLE) == LSP::CompletionItemKind::Variable);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::FILE_PATH) == LSP::CompletionItemKind::File);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::NODE_PATH) == LSP::CompletionItemKind::Snippet);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::KEYWORD) == LSP::CompletionItemKind::Keyword);
+	CHECK(MCPGDScriptToolUtils::completion_kind(EditorLanguage::CompletionKind::PLAIN_TEXT) == LSP::CompletionItemKind::Text);
 }
 
 TEST_CASE("[MCP][Provider] GDScript request parser adapts document selectors to LSP positions") {

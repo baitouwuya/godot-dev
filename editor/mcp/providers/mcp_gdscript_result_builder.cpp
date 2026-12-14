@@ -76,12 +76,12 @@ Dictionary MCPGDScriptResultBuilder::document_symbols() const {
 	return result;
 }
 
-Dictionary MCPGDScriptResultBuilder::completion(const List<ScriptLanguage::CodeCompletionOption> &p_options, int p_limit) const {
+Dictionary MCPGDScriptResultBuilder::completion(const List<EditorLanguage::CompletionOption> &p_options, int p_limit) const {
 	Array items;
 	items.resize(MIN(p_options.size(), p_limit));
 	ExtendGDScriptParser *parser = session->get_parse_result(path);
 	int index = 0;
-	for (const ScriptLanguage::CodeCompletionOption &option : p_options) {
+	for (const EditorLanguage::CompletionOption &option : p_options) {
 		if (index >= p_limit) {
 			break;
 		}
@@ -111,7 +111,7 @@ Dictionary MCPGDScriptResultBuilder::hover(const LSP::DocumentSymbol *p_symbol) 
 	Dictionary result = metadata();
 	if (p_symbol) {
 		LSP::Hover hover_result;
-		hover_result.contents = p_symbol->render();
+		hover_result.contents = p_symbol->render({});
 		hover_result.range = p_symbol->selectionRange;
 		result["hover"] = hover_result.to_json();
 		result["symbol"] = p_symbol->to_json(true);

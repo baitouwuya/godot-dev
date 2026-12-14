@@ -32,6 +32,7 @@
 
 #include "radiance_gi.h"
 
+#include "core/config/engine.h"
 #include "core/object/callable_mp.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/cache_bounce.glsl.gen.h"
@@ -58,6 +59,7 @@ struct RadianceCache::Kernels {
 		BOUNCE,
 		COMMIT,
 		RESCALE,
+		RESET_RADIANCE,
 		PASS_COUNT };
 	ShaderRD *programs[5] = { &reduce, &occupancy, &relight, &bounce, &commit };
 	RID versions[5];
@@ -81,8 +83,8 @@ RadianceCache::Kernels *RadianceCache::init(bool p_sky_array) {
 	k->occupancy.initialize(Vector<String>{ "\n" });
 	k->relight.initialize(Vector<String>{ "\n" });
 	k->bounce.initialize(Vector<String>{ p_sky_array ? "\n#define USE_RADIANCE_OCTMAP_ARRAY\n" : "\n" });
-	k->commit.initialize(Vector<String>{ "\n", "\n#define MODE_RESCALE\n" });
-	const int variant_counts[5] = { 1, 1, 1, 1, 2 };
+	k->commit.initialize(Vector<String>{ "\n", "\n#define MODE_RESCALE\n", "\n#define MODE_RESET_RADIANCE\n" });
+	const int variant_counts[5] = { 1, 1, 1, 1, 3 };
 	int slot = 0;
 	for (int i = 0; i < 5; i++) {
 		k->versions[i] = k->programs[i]->version_create();
@@ -156,16 +158,24 @@ void RadianceCache::prepare_world_region_query(RID p_scenario, const Vector3 &p_
 	const bool reset = frame == 0 || p_scenario != scenario;
 	if (reset) {
 		previous.clear();
+		light_history.clear();
+		relight_recovery_remaining = 0;
+		ready = false;
 		scenario = p_scenario;
 	}
 	for (int c = 0; c < CASCADES; c++) {
 		const float pitch = BASE_PITCH * (1 << c);
 		const Vector3i base = Vector3i((p_camera / (BRICK * pitch)).round()) - Vector3i(4, 4, 4);
+		r_regions.push_back(AABB(Vector3(base) * (BRICK * pitch), Vector3(SIDE, SIDE, SIDE) * pitch));
+		const Vector3i origin = base * BRICK;
+		if (!reset && origin == Vector3i(uniforms.origin[c][0], uniforms.origin[c][1], uniforms.origin[c][2])) {
+			continue;
+		}
+		rebuild_occupancy = true;
 		for (int axis = 0; axis < 3; axis++) {
-			uniforms.origin[c][axis] = base[axis] * BRICK;
+			uniforms.origin[c][axis] = origin[axis];
 		}
 		uniforms.origin[c][3] = c;
-		r_regions.push_back(AABB(Vector3(base) * (BRICK * pitch), Vector3(SIDE, SIDE, SIDE) * pitch));
 		// World-coordinate modulo addressing makes overlap stationary for either sign of motion.
 		for (int i = 0; i < 512; i++) {
 			Vector3i world = base + Vector3i(i & 7, (i >> 3) & 7, i >> 6);
@@ -177,13 +187,13 @@ void RadianceCache::prepare_world_region_query(RID p_scenario, const Vector3 &p_
 				b.generation++;
 				b.dominant_only = false;
 			}
-			b.occupied = false;
 		}
 	}
 }
 
-void RadianceCache::mark(const AABB &p_bounds, bool p_changed, bool p_present) {
-	for (int c = 0; c < CASCADES; c++) {
+void RadianceCache::mark(const AABB &p_bounds, bool p_changed, int p_delta, int p_max_cascade) {
+	const int limit = MIN(p_max_cascade, CASCADES - 1);
+	for (int c = 0; c <= limit; c++) {
 		const float size = BASE_PITCH * BRICK * (1 << c);
 		const Vector3i base = Vector3i(uniforms.origin[c][0], uniforms.origin[c][1], uniforms.origin[c][2]) / BRICK;
 		const Vector3i lo = Vector3i((p_bounds.position / size).floor()).max(base);
@@ -192,7 +202,8 @@ void RadianceCache::mark(const AABB &p_bounds, bool p_changed, bool p_present) {
 			for (int y = lo.y; y <= hi.y; y++) {
 				for (int x = lo.x; x <= hi.x; x++) {
 					Brick &b = bricks[brick_index(Vector3i(x, y, z), c)];
-					b.occupied |= p_present;
+					b.occupants += p_delta;
+					DEV_ASSERT(b.occupants >= 0);
 					// Replace shared bricks atomically after recapture. Clearing them on
 					// every motion update would erase static neighbors while queued.
 					if ((p_changed || b.invalidate) && b.dirty_since == 0) {
@@ -204,25 +215,115 @@ void RadianceCache::mark(const AABB &p_bounds, bool p_changed, bool p_present) {
 	}
 }
 
+static real_t bounds_max_delta(const AABB &p_a, const AABB &p_b) {
+	const Vector3 dpos = (p_b.position - p_a.position).abs();
+	const Vector3 dend = (p_b.get_end() - p_a.get_end()).abs();
+	return MAX(MAX(dpos.x, MAX(dpos.y, dpos.z)), MAX(dend.x, MAX(dend.y, dend.z)));
+}
+
 void RadianceCache::submit(RendererSceneRender::WorldRegionResult &&p_result, uint64_t p_pass) {
 	query_pass = p_pass;
 	pending = std::move(p_result);
-	HashMap<RID, Snapshot> current;
+	// Keep membership counts between gathers. A scroll changes the clipping
+	// domain, so rebuild counts then, without redirtying retained overlap.
+	if (rebuild_occupancy) {
+		for (Brick &brick : bricks) {
+			brick.occupants = 0;
+		}
+	}
+	// Ignore sub-voxel physics solver jitter (finest voxel pitch is 0.25 m).
+	// Comparing against the last captured bounds preserves slow cumulative drift.
+	constexpr real_t MOTION_EPS = BASE_PITCH * real_t(0.125);
 	for (const auto &entry : pending.geometry) {
-		const Snapshot *old = previous.getptr(entry.id);
-		const bool changed = !old || old->bounds != entry.bounds || old->version != entry.version || old->layers != entry.layers || entry.deforming;
-		if (old && old->bounds != entry.bounds) {
-			mark(old->bounds, true, false);
+		Snapshot *old = previous.getptr(entry.id);
+		const real_t move_delta = old ? bounds_max_delta(old->bounds, entry.bounds) : real_t(0);
+		const bool moved = old && move_delta >= MOTION_EPS;
+		const bool structural = !old || moved || old->version != entry.version || old->layers != entry.layers;
+		// Stationary deforming meshes (e.g. idle-breathing skinned characters) are
+		// already traced live in screen-space Hi-Z; avoid re-rasterizing huge
+		// coarse building bricks in cascades 2-3 every single frame.
+		const bool deform_only = !structural && entry.deforming;
+		const bool deform_due = deform_only && (old->last_deform_frame == 0 || frame >= old->last_deform_frame + 12);
+		const bool changed = structural || deform_due;
+		if (moved) {
+			// Always keep brick occupant counts exact across all cascades, but only
+			// dirty cascades whose voxel pitch can actually resolve this displacement
+			// (or whose brick membership range changed).
+			for (int c = 0; c < CASCADES; c++) {
+				const float size = BASE_PITCH * BRICK * (1 << c);
+				const Vector3i base = Vector3i(uniforms.origin[c][0], uniforms.origin[c][1], uniforms.origin[c][2]) / BRICK;
+				const Vector3i old_lo = Vector3i((old->bounds.position / size).floor()).max(base);
+				const Vector3i old_hi = Vector3i((old->bounds.get_end() / size).floor()).min(base + Vector3i(7, 7, 7));
+				const Vector3i new_lo = Vector3i((entry.bounds.position / size).floor()).max(base);
+				const Vector3i new_hi = Vector3i((entry.bounds.get_end() / size).floor()).min(base + Vector3i(7, 7, 7));
+				const bool brick_range_changed = old_lo != new_lo || old_hi != new_hi;
+				const bool dirty_cascade = brick_range_changed || move_delta >= BASE_PITCH * real_t(1 << c) * real_t(0.125);
+				const int old_delta = rebuild_occupancy ? 0 : -1;
+				for (int z = old_lo.z; z <= old_hi.z; z++) {
+					for (int y = old_lo.y; y <= old_hi.y; y++) {
+						for (int x = old_lo.x; x <= old_hi.x; x++) {
+							Brick &b = bricks[brick_index(Vector3i(x, y, z), c)];
+							b.occupants += old_delta;
+							DEV_ASSERT(b.occupants >= 0);
+							if ((dirty_cascade || b.invalidate) && b.dirty_since == 0) {
+								b.dirty_since = frame + 1;
+							}
+						}
+					}
+				}
+				for (int z = new_lo.z; z <= new_hi.z; z++) {
+					for (int y = new_lo.y; y <= new_hi.y; y++) {
+						for (int x = new_lo.x; x <= new_hi.x; x++) {
+							Brick &b = bricks[brick_index(Vector3i(x, y, z), c)];
+							b.occupants += 1;
+							DEV_ASSERT(b.occupants >= 0);
+							if ((dirty_cascade || b.invalidate) && b.dirty_since == 0) {
+								b.dirty_since = frame + 1;
+							}
+						}
+					}
+				}
+			}
+		} else if (changed || rebuild_occupancy) {
+			int max_cascade = CASCADES - 1;
+			if (deform_only && !rebuild_occupancy) {
+				// Only re-capture cascades where the deforming mesh spans at least a voxel.
+				const float extent = entry.bounds.get_longest_axis_size();
+				max_cascade = 0;
+				for (int c = 1; c < CASCADES; c++) {
+					if (extent >= BASE_PITCH * float(1 << c) * 2.0f) {
+						max_cascade = c;
+					}
+				}
+			}
+			// On scroll rebuilds, reuse old->bounds for sub-quantum jittering items so
+			// occupant accounting matches the retained snapshot bounds exactly.
+			const AABB &mark_bounds = (old && !structural) ? old->bounds : entry.bounds;
+			mark(mark_bounds, changed, (rebuild_occupancy || !old) ? 1 : 0, max_cascade);
 		}
-		mark(entry.bounds, changed);
-		current.insert(entry.id, { entry.bounds, entry.version, entry.layers });
-	}
-	for (const auto &old : previous) {
-		if (!current.has(old.key)) {
-			mark(old.value.bounds, true, false); // Hidden, freed, changed layers or left the outer clipmap.
+		if (!old) {
+			previous.insert(entry.id, { entry.bounds, entry.version, entry.layers, true, entry.deforming ? (frame + 1) : 0 });
+		} else if (structural) {
+			*old = { entry.bounds, entry.version, entry.layers, true, entry.deforming ? (frame + 1) : old->last_deform_frame };
+		} else {
+			old->seen = true;
+			if (deform_due) {
+				old->last_deform_frame = frame + 1;
+			}
 		}
 	}
-	previous = std::move(current);
+	for (auto it = previous.begin(); it != previous.end();) {
+		auto current = it;
+		++it;
+		if (current->value.seen) {
+			current->value.seen = false;
+		} else {
+			// Hidden, freed, changed layers or left the outer clipmap.
+			mark(current->value.bounds, true, rebuild_occupancy ? 0 : -1);
+			previous.remove(current);
+		}
+	}
+	rebuild_occupancy = false;
 }
 
 bool RadianceCache::begin_capture(uint64_t p_pass) {
@@ -237,7 +338,7 @@ bool RadianceCache::begin_capture(uint64_t p_pass) {
 	}
 	frame++;
 	_schedule_brick_jobs();
-	if (!captures.is_empty() && RD::get_singleton()->buffer_clear(records, 0, sizeof(HybridGPU::CacheCapture)) != OK) {
+	if (!captures.is_empty() && RD::get_singleton()->buffer_clear(records, 0, offsetof(HybridGPU::CacheCapture, spill)) != OK) {
 		pending.geometry.clear();
 		_reset_history();
 		return false;
@@ -251,12 +352,12 @@ void RadianceCache::_schedule_brick_jobs() {
 	LocalVector<uint64_t> dirty;
 	for (uint32_t i = 0; i < BRICKS; i++) {
 		Brick &b = bricks[i];
-		if (b.invalidate || (b.dirty_since && !b.occupied)) {
+		if (b.invalidate || (b.dirty_since && b.occupants == 0)) {
 			// An aliased brick awaiting capture is unknown, not empty. Keep the
 			// distinction in the brick mip until its first capture completes.
-			jobs[i] = b.occupied ? 0x300u : 0x100u;
+			jobs[i] = b.occupants > 0 ? 0x300u : 0x100u;
 			b.invalidate = false;
-			if (!b.occupied) {
+			if (b.occupants == 0) {
 				b.dirty_since = 0;
 			}
 		}
@@ -274,14 +375,10 @@ void RadianceCache::_schedule_brick_jobs() {
 	}
 	// Oldest first to avoid starvation under continuous deformation.
 	dirty.sort();
-	const uint32_t limit = throttle ? CAPTURE_BUDGET / 2 : CAPTURE_BUDGET;
-	if (throttle) {
-		throttle--;
-	}
 	uint32_t count = 0;
 	for (uint64_t ticket : dirty) {
 		const uint32_t i = ticket & (BRICKS - 1);
-		if (captures.size() == limit) {
+		if (captures.size() == CAPTURE_BUDGET) {
 			break;
 		}
 		const float size = BRICK * BASE_PITCH * (1 << (i / 512));
@@ -290,14 +387,6 @@ void RadianceCache::_schedule_brick_jobs() {
 		captures.push_back({ AABB(Vector3(b.world) * size, Vector3(size, size, size)), i, b.dominant_only });
 		jobs[i] = (jobs[i] & 0x100u) | captures.size() | ((count + 1) << 16);
 		jobs[BRICKS + count++] = i;
-	}
-	const uint32_t rolling_budget = MIN(uint32_t(RELIGHT_BUDGET), 24u);
-	for (int n = 0; n < BRICKS && count < rolling_budget; n++) {
-		uint32_t i = rolling++ % BRICKS;
-		if (!jobs[i] && bricks[i].occupied && !bricks[i].dirty_since) {
-			jobs[i] = (count + 1) << 16;
-			jobs[BRICKS + count++] = i;
-		}
 	}
 	uniforms.counts[1] = uint32_t(frame);
 	uniforms.counts[2] = count;
@@ -308,6 +397,82 @@ void RadianceCache::_schedule_brick_jobs() {
 		}
 	}
 	uniforms.counts[3] = updates;
+}
+
+void RadianceCache::_schedule_rolling_relight() {
+	uint32_t count = uniforms.counts[2];
+	// Keep the normal quota alongside captures. After a lighting cut, use the
+	// full buffer for one traversal of the resident bricks.
+	const bool recovering = relight_recovery_remaining != 0;
+	const uint32_t budget = recovering ? RELIGHT_BUDGET : count + 24u;
+	const uint32_t scans = recovering ? relight_recovery_remaining : BRICKS;
+	uint32_t n = 0;
+	for (; n < scans && count < budget; n++) {
+		const uint32_t i = rolling++ % BRICKS;
+		if (!jobs[i] && bricks[i].occupants > 0 && !bricks[i].dirty_since) {
+			jobs[i] = (count + 1) << 16;
+			jobs[BRICKS + count++] = i;
+		}
+	}
+	if (recovering) {
+		relight_recovery_remaining -= n;
+	}
+	uniforms.counts[2] = count;
+}
+
+bool RadianceCache::_lighting_changed(const Vector3 &p_reference, const Vector3 &p_current) {
+	// A one-stop change for a fixed spectrum. Compare each source in its own
+	// units and use the largest channel so a color or sign change also counts.
+	const Vector3 reference = p_reference.abs();
+	const Vector3 current = p_current.abs();
+	const Vector3 delta = (p_reference - p_current).abs();
+	const real_t peak = MAX(reference[reference.max_axis_index()], current[current.max_axis_index()]);
+	return delta[delta.max_axis_index()] > 0.5 * peak;
+}
+
+bool RadianceCache::_track_light(RID p_light, const Vector3 &p_energy, const AABB &p_bounds, bool p_directional) {
+	LightHistory *history = light_history.getptr(p_light);
+	if (!history) {
+		light_history.insert(p_light, { p_energy, p_energy, p_bounds, frame, p_directional });
+		// A local light entering through a scrolling boundary had no influence
+		// on the old query volume.
+		return p_directional || lighting_region.intersects_inclusive(p_bounds);
+	}
+	const bool changed = _lighting_changed(history->reference, p_energy);
+	history->energy = p_energy;
+	history->bounds = p_bounds;
+	history->last_seen = frame;
+	return changed;
+}
+
+bool RadianceCache::_update_lighting_history(RID p_sky, float p_sky_energy, const Vector3 &p_ambient, float p_exposure, const AABB &p_region, bool p_lights_changed) {
+	bool reset = p_lights_changed || p_sky != lighting_sky ||
+			_lighting_changed(Vector3(reference_sky_energy, 0, 0), Vector3(p_sky_energy, 0, 0)) ||
+			_lighting_changed(reference_ambient, p_ambient) ||
+			_lighting_changed(Vector3(cache_exposure, 0, 0), Vector3(p_exposure, 0, 0));
+	for (auto it = light_history.begin(); it != light_history.end();) {
+		auto entry = it;
+		++it;
+		if (entry->value.last_seen != frame) {
+			reset |= entry->value.directional || p_region.intersects_inclusive(entry->value.bounds);
+			light_history.remove(entry);
+		}
+	}
+	lighting_region = p_region;
+	if (!ready || reset) {
+		lighting_sky = p_sky;
+		reference_sky_energy = p_sky_energy;
+		reference_ambient = p_ambient;
+		for (auto &entry : light_history) {
+			entry.value.reference = entry.value.energy;
+		}
+	}
+	const bool cut = ready && reset;
+	uniforms.exposure_ratio = ready && !cut && p_exposure != cache_exposure ? p_exposure / cache_exposure : 1.0f;
+	if (cut) {
+		relight_recovery_remaining = BRICKS;
+	}
+	return cut;
 }
 
 void RadianceCache::_reset_history() {
@@ -327,12 +492,11 @@ void RadianceCache::overflow(const PackedByteArray &p_bytes, const PackedInt32Ar
 		if (mask & (1u << slot)) {
 			Brick &b = bricks[p_tickets[2 * slot]];
 			if (b.generation == uint32_t(p_tickets[2 * slot + 1])) {
-				throttle = 8;
 				if (!b.dominant_only) {
 					b.dominant_only = true;
 					b.dirty_since = frame + 1; // One retry; never spin on persistent overdraw.
 				}
-				WARN_PRINT_ONCE("Radiance capture exceeded 16 samples/voxel. Using deterministic fallback and throttling the capture budget.");
+				WARN_PRINT_ONCE("Radiance capture exhausted its spill budget. Keeping complete records and retrying dominant faces once.");
 			}
 		}
 	}
@@ -344,7 +508,7 @@ static void store_vector(float *r_dst, const Vector3 &p_vector) {
 	r_dst[2] = p_vector.z;
 }
 
-bool RadianceCache::upload_lights(float p_exposure) {
+bool RadianceCache::upload_lights(float p_exposure, bool &r_lights_changed) {
 	static_assert(RSE::LIGHT_DIRECTIONAL == 0 && RSE::LIGHT_OMNI == 1 && RSE::LIGHT_SPOT == 2 && RSE::LIGHT_AREA == 3);
 	LightStorage *storage = LightStorage::get_singleton();
 	const bool physical = RendererSceneRenderRD::get_singleton()->is_using_physical_light_units();
@@ -387,9 +551,16 @@ bool RadianceCache::upload_lights(float p_exposure) {
 				energy *= size.x * size.y;
 			}
 		}
+		const Color color = storage->light_get_color(base).srgb_to_linear() * energy;
+		const Vector3 source_energy(color.r, color.g, color.b);
+		if (source_energy == Vector3()) {
+			continue;
+		}
+		const bool directional = type == RSE::LIGHT_DIRECTIONAL;
+		const AABB bounds = directional ? AABB() : xform.xform(storage->light_get_aabb(base));
+		r_lights_changed |= _track_light(instance, source_energy, bounds, directional);
 		// Store camera-exposed radiance so physical light units stay well within FP16 range.
-		Color color = storage->light_get_color(base).srgb_to_linear() * (energy * p_exposure);
-		store_vector(light.energy_attenuation, Vector3(color.r, color.g, color.b));
+		store_vector(light.energy_attenuation, source_energy * p_exposure);
 		light.energy_attenuation[3] = param(RSE::LIGHT_PARAM_ATTENUATION);
 		data.push_back(light);
 	}
@@ -405,11 +576,11 @@ bool RadianceCache::upload_lights(float p_exposure) {
 	return lights.is_valid() && (data.is_empty() || rd->buffer_update(lights, 0, data.size() * sizeof(HybridGPU::CacheLight), data.ptr()) == OK);
 }
 
-RID RadianceCache::setup_sky(RID p_environment, RID p_sky, const Color &p_background, bool p_array, float p_exposure) {
+RID RadianceCache::setup_sky(RID p_environment, RID p_sky, const Color &p_background, bool p_array, float p_exposure, float &r_sky_energy) {
 	RendererSceneRenderRD *renderer = RendererSceneRenderRD::get_singleton();
+	RID sky_radiance;
 	Color ambient = p_background.srgb_to_linear();
 	uniforms.ambient[3] = 0.0f;
-	uniforms.sky_rotation[1][3] = 0.0f;
 	if (renderer->is_environment(p_environment)) {
 		const auto source = renderer->environment_get_ambient_source(p_environment);
 		const auto bg = renderer->environment_get_background(p_environment);
@@ -425,20 +596,17 @@ RID RadianceCache::setup_sky(RID p_environment, RID p_sky, const Color &p_backgr
 		} else {
 			ambient = Color();
 		}
-		if (p_sky.is_valid()) {
-			const RID sky_id = renderer->environment_get_sky(p_environment);
-			const auto *sky = renderer->get_sky()->get_sky(sky_id);
+		// The sky draw set may own a 2D first-layer view; cache shaders sample the full octmap.
+		const SkyRD::Sky *sky = p_sky.is_valid() ? renderer->get_sky()->get_sky(renderer->environment_get_sky(p_environment)) : nullptr;
+		if (sky && sky->radiance == p_sky) {
+			sky_radiance = sky->radiance;
+			r_sky_energy = background_energy * renderer->environment_get_bg_intensity(p_environment);
 			const Basis rotation = renderer->environment_get_sky_orientation(p_environment).inverse();
 			for (int i = 0; i < 3; i++) {
 				store_vector(uniforms.sky_rotation[i], rotation.get_column(i));
 			}
 			uniforms.sky_rotation[0][3] = sky->uv_border_size;
-			// The octmap already contains both multipliers from SkyRD::_render_sky.
-			// This is the scale of raw sky samples (cache and fog), not the
-			// exposure normalization of the clustered environment lobes.
-			const float energy = background_energy * renderer->environment_get_bg_intensity(p_environment) * p_exposure;
-			const float sky_scale = energy / MAX(1e-8f, sky->baked_exposure * sky->baked_brightness);
-			uniforms.sky_rotation[1][3] = sky_scale;
+			const float sky_scale = renderer->get_sky()->sky_get_radiance_scale(p_environment, p_exposure);
 			if (use_sky) {
 				const float mix = renderer->environment_get_ambient_sky_contribution(p_environment);
 				ambient *= 1.0f - mix;
@@ -447,27 +615,39 @@ RID RadianceCache::setup_sky(RID p_environment, RID p_sky, const Color &p_backgr
 		}
 	}
 	store_vector(uniforms.ambient, Vector3(ambient.r, ambient.g, ambient.b));
-	return p_sky.is_valid() ? p_sky : TextureStorage::get_singleton()->texture_rd_get_default(p_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	return sky_radiance.is_valid() ? sky_radiance : TextureStorage::get_singleton()->texture_rd_get_default(p_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 }
 
 void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_environment, RID p_sky, const Color &p_background, float p_exposure) {
 	pending.geometry.clear();
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *sets = UniformSetCacheRD::get_singleton();
-	const float exposure = MAX(1e-6f, p_exposure);
-	const float exposure_ratio = ready ? exposure / cache_exposure : 1.0f;
-	const bool uploaded = upload_lights(exposure);
+	bool lights_changed = false;
+	const bool uploaded = upload_lights(p_exposure, lights_changed);
 	pending.lights.clear();
-	sky_texture = setup_sky(p_environment, p_sky, p_background, p_kernels->sky_array, exposure);
-	uniforms.ambient_scale = RadianceGI::is_enabled() ? RadianceGI::indirect_energy() : 0.0f;
-	uniforms.bounce_intensity = RadianceGI::is_enabled() ? RadianceGI::bounce_intensity() : 1.0f;
-	uniforms.exposure_normalization = exposure;
-	uniforms.exposure_ratio = exposure_ratio;
-	if (!uploaded || rd->buffer_update(frame_buffer, 0, sizeof(uniforms), &uniforms) != OK || rd->buffer_update(work, 0, sizeof(jobs), jobs) != OK) {
+	float sky_energy = 0.0f;
+	sky_texture = setup_sky(p_environment, p_sky, p_background, p_kernels->sky_array, p_exposure, sky_energy);
+	const bool gi_enabled = RadianceGI::is_enabled();
+	uniforms.ambient_scale = gi_enabled ? RadianceGI::indirect_energy() : 0.0f;
+	uniforms.bounce_intensity = gi_enabled ? RadianceGI::bounce_intensity() : 1.0f;
+	uniforms.exposure_normalization = p_exposure;
+	const int32_t *origin = uniforms.origin[CASCADES - 1];
+	const float pitch = BASE_PITCH * (1 << (CASCADES - 1));
+	const AABB region(Vector3(origin[0], origin[1], origin[2]) * pitch, Vector3(SIDE, SIDE, SIDE) * pitch);
+	const Vector3 ambient(uniforms.ambient[0], uniforms.ambient[1], uniforms.ambient[2]);
+	const bool reset_radiance = _update_lighting_history(sky_texture, sky_energy, ambient, p_exposure, region, lights_changed);
+	const float exposure_ratio = uniforms.exposure_ratio;
+	_schedule_rolling_relight();
+	const uint32_t updates = uniforms.counts[3];
+	const uint32_t relight_count = uniforms.counts[2];
+	// The unscheduled tail of both compact lists is never addressed.
+	const uint32_t work_words = BRICKS + (updates ? RELIGHT_BUDGET + updates : relight_count);
+	if (!uploaded || rd->buffer_update(frame_buffer, 0, sizeof(uniforms), &uniforms) != OK ||
+			((updates || relight_count) && rd->buffer_update(work, 0, work_words * sizeof(uint32_t), jobs) != OK)) {
 		_reset_history();
 		return;
 	}
-	cache_exposure = exposure;
+	cache_exposure = p_exposure;
 
 	// All raster lists have ended. Read just the diagnostic header asynchronously;
 	// delayed reports carry torus generations, never borrowed geometry pointers.
@@ -487,37 +667,48 @@ void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_environment, RI
 	const auto storage = [](int p_binding, RID p_id) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_id); };
 	RID *shaders = p_kernels->shaders;
 	RD::Uniform frame_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, frame_buffer);
-	RD::Uniform reduce_frame_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, frame_buffer);
-	RID reduce = sets->get_cache(shaders[Kernels::REDUCE], 0, storage(0, records), storage(1, work), image(2, surface), image(3, layers), image(4, radiance), reduce_frame_uniform);
+	RID reduce;
 	RID mip_sets[4];
-	for (int level = 0; level < 4; level++) {
-		mip_sets[level] = sets->get_cache(shaders[Kernels::OCCUPANCY], 0, texture(0, level ? mips[level - 1] : surface), image(1, mips[level]), storage(2, work));
-		if (mip_sets[level].is_null()) {
-			_reset_history();
-			return;
+	if (updates) {
+		RD::Uniform reduce_frame_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, frame_buffer);
+		reduce = sets->get_cache(shaders[Kernels::REDUCE], 0, storage(0, records), storage(1, work), image(2, surface), image(3, layers), image(4, radiance), reduce_frame_uniform);
+		for (int level = 0; level < 4; level++) {
+			mip_sets[level] = sets->get_cache(shaders[Kernels::OCCUPANCY], 0, texture(0, level ? mips[level - 1] : surface), image(1, mips[level]), storage(2, work));
+			if (mip_sets[level].is_null()) {
+				_reset_history();
+				return;
+			}
 		}
 	}
-	sky_sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	// cache_sky_miss samples mip 2, just like the fallback in deferred lighting.
+	// The non-mipmapped sampler clamps even explicit textureLod calls to level 0.
+	sky_sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RD::Uniform sky_uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, sky_sampler);
 	sky_uniform.append_id(sky_texture);
 	RID relight = sets->get_cache(shaders[Kernels::RELIGHT], 0, frame_uniform, texture(1, surface), texture(2, occupancy), storage(5, work), storage(6, lights), texture(7, layers), storage(8, direct));
 	RID bounce = sets->get_cache(shaders[Kernels::BOUNCE], 0, frame_uniform, texture(1, surface), texture(2, occupancy), texture(3, radiance), sky_uniform, storage(5, work), storage(6, direct), storage(7, staging));
 	RID commit_set = sets->get_cache(shaders[Kernels::COMMIT], 0, storage(0, work), image(2, radiance), storage(3, staging));
-	RID rescale_set = sets->get_cache(shaders[Kernels::RESCALE], 0, RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, frame_buffer), image(2, radiance));
-	if (reduce.is_null() || relight.is_null() || bounce.is_null() || commit_set.is_null() || rescale_set.is_null()) {
+	const bool update_radiance_history = reset_radiance || exposure_ratio != 1.0f;
+	const Kernels::Pass history_pass = reset_radiance ? Kernels::RESET_RADIANCE : Kernels::RESCALE;
+	RID history_set;
+	if (reset_radiance) {
+		history_set = sets->get_cache(shaders[history_pass], 0, image(2, radiance));
+	} else if (update_radiance_history) {
+		RD::Uniform history_frame(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, frame_buffer);
+		history_set = sets->get_cache(shaders[history_pass], 0, history_frame, image(2, radiance));
+	}
+	if ((updates && reduce.is_null()) || relight.is_null() || bounce.is_null() || commit_set.is_null() ||
+			(update_radiance_history && history_set.is_null())) {
 		_reset_history();
 		return;
 	}
 
 	rd->draw_command_begin_label("World radiance cache");
-	const uint32_t updates = uniforms.counts[3];
-	const uint32_t relight_count = uniforms.counts[2];
-	if (exposure_ratio != 1.0f) {
-		// Rescale retained history before reduction seeds changed surfaces with
-		// current-exposure emission. All bounce sources then have identical units.
+	if (update_radiance_history) {
+		// Update both radiance slabs before reduction and bounce consume them.
 		RD::ComputeListID list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, p_kernels->pipelines[Kernels::RESCALE]);
-		rd->compute_list_bind_uniform_set(list, rescale_set, 0);
+		rd->compute_list_bind_compute_pipeline(list, p_kernels->pipelines[history_pass]);
+		rd->compute_list_bind_uniform_set(list, history_set, 0);
 		rd->compute_list_dispatch_threads(list, 4 * SIDE, SIDE, SIDE * CASCADES);
 		rd->compute_list_end();
 	}
@@ -554,6 +745,9 @@ void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_environment, RI
 		rd->compute_list_end();
 	}
 	rd->draw_command_end_label();
+	if (reset_radiance) {
+		lighting_reset_frame = Engine::get_singleton()->get_frames_drawn();
+	}
 	ready = true;
 }
 
