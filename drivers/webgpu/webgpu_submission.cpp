@@ -2,6 +2,7 @@
 #include "webgpu_perf_stats.h"
 
 #include <algorithm>
+#include <iterator>
 
 using namespace godot::webgpu;
 
@@ -74,7 +75,7 @@ bool RenderingDeviceDriverWebGPU::command_pool_reset(CommandPoolID p_pool) {
 		for (const auto &ticket : cmd->tickets) {
 			cancel_readback(ticket);
 		}
-		*cmd = CommandRecording{};
+		cmd->reset();
 	}
 	return true;
 }
@@ -103,6 +104,7 @@ void RenderingDeviceDriverWebGPU::command_buffer_end(CommandBufferID p_buffer) {
 	auto &cmd = recording(*state, p_buffer);
 	DEV_ASSERT(!cmd.layout);
 	cmd.outside_pass();
+	WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.submit_ms);
 	cmd.labels.clear(); // RenderingDeviceGraph may split command buffers while a graph-level label is active.
 	encode_queries(cmd);
 	cmd.finished.reset(wgpuCommandEncoderFinish(cmd.encoder.get(), nullptr));
@@ -121,13 +123,23 @@ void RenderingDeviceDriverWebGPU::command_buffer_execute_secondary(CommandBuffer
 Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueueID, VectorView<SemaphoreID>, VectorView<CommandBufferID> p_buffers,
 		VectorView<SemaphoreID>, FenceID p_fence, VectorView<SwapChainID> p_chains) {
 	state->assert_owner();
+	ERR_FAIL_COND_V(p_buffers.size() && state->failed(), ERR_CANT_ACQUIRE_RESOURCE);
+	WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.submit_ms);
 	std::vector<WGPUCommandBuffer> commands;
+	commands.reserve(p_buffers.size());
 	UseList uses;
-	const bool measure_pushes = webgpu_perf_stats.in_raf;
+	const bool measure_pushes = timer.start >= 0.0;
 	for (uint32_t i = 0; i < p_buffers.size(); ++i) {
 		auto &cmd = recording(*state, p_buffers[i]);
 		DEV_ASSERT(cmd.finished);
 		commands.push_back(cmd.finished.get());
+		// Submitted recordings are consumed below. Transfer their leases rather
+		// than incrementing and decrementing every shared reference once more.
+		if (uses.empty()) {
+			uses = std::move(cmd.uses);
+		} else {
+			uses.insert(uses.end(), std::make_move_iterator(cmd.uses.begin()), std::make_move_iterator(cmd.uses.end()));
+		}
 		for (const auto &page : cmd.push_pages) {
 			const uint64_t bytes = align_up(page->used, BUFFER_COPY_ALIGNMENT);
 			wgpuQueueWriteBuffer(state->queue.get(), page->gpu->buffer.get(), 0, page->bytes.data(), bytes);
@@ -140,7 +152,6 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 			}
 			uses.push_back(page);
 		}
-		uses.insert(uses.end(), cmd.uses.begin(), cmd.uses.end());
 	}
 	const SubmitSerial serial = commands.empty() ? state->submitted() : state->submit(commands, std::move(uses));
 	ERR_FAIL_COND_V(!commands.empty() && !serial, ERR_CANT_ACQUIRE_RESOURCE);
@@ -162,8 +173,7 @@ Error RenderingDeviceDriverWebGPU::command_queue_execute_and_present(CommandQueu
 		for (auto &ticket : cmd.tickets) {
 			arm_readback(ticket, serial);
 		}
-		cmd.tickets.clear();
-		cmd = CommandRecording{};
+		cmd.reset();
 	}
 	for (uint32_t i = 0; i < p_chains.size(); ++i) {
 		swap_chain_drop_frame(p_chains[i]); // Browser presents the current texture at the end of the callback.
@@ -193,24 +203,31 @@ void RenderingDeviceDriverWebGPU::command_bind_push_constants(CommandBufferID p_
 	const uint32_t first = p_first * sizeof(uint32_t);
 	const uint32_t size = resource<ShaderResource>(p_shader)->reflection.push_constant_size;
 	DEV_ASSERT(first + p_values.size() * sizeof(uint32_t) <= size && size <= cmd.push_data.size());
-	for (uint32_t i = 0; i < p_values.size(); ++i) {
-		std::memcpy(cmd.push_data.data() + first + i * sizeof(uint32_t), &p_values[i], sizeof(uint32_t));
+	if (p_values.size()) {
+		std::memcpy(cmd.push_data.data() + first, p_values.ptr(), p_values.size() * sizeof(uint32_t));
 	}
 	const uint32_t alignment = state->limits.minStorageBufferOffsetAlignment;
-	auto page = cmd.push_pages.empty() ? nullptr : cmd.push_pages.back();
+	PushPage *page = cmd.push_pages.empty() ? nullptr : cmd.push_pages.back().get();
 	if (!page || align_up(page->used, alignment) + size > page->bytes.size()) {
-		page = acquire_push_page(size);
-		ERR_FAIL_COND(!page);
-		cmd.push_pages.push_back(page);
+		auto next = acquire_push_page(size);
+		ERR_FAIL_COND(!next);
+		page = next.get();
+		cmd.push_pages.push_back(std::move(next));
+		cmd.push.buffer = page->gpu;
+		cmd.push.page = cmd.push_pages.back();
+		cmd.push_binding_changed = true;
 	}
 	const uint32_t offset = align_up(page->used, alignment);
 	std::memcpy(page->bytes.data() + offset, cmd.push_data.data(), size);
 	page->used = offset + size;
-	cmd.push = { page->gpu, page, offset, size };
+	cmd.push_binding_changed |= cmd.push.size != size;
+	cmd.push.offset = offset;
+	cmd.push.size = size;
 }
 
 void RenderingDeviceDriverWebGPU::begin_segment(uint32_t, uint32_t) {
 	state->assert_owner();
+	WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.prewarm_ms);
 	wgpuInstanceProcessEvents(state->instance.get());
 	drain_async_prewarm();
 }

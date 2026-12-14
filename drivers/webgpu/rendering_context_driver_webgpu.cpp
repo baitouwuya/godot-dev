@@ -180,11 +180,13 @@ SubmitSerial DeviceState::submit(const std::vector<WGPUCommandBuffer> &p_command
 	assert_owner();
 	ERR_FAIL_COND_V_MSG(queue_failed, 0, "The WebGPU queue has failed.");
 	const SubmitSerial serial = ++submit_serial;
-	for (const auto &resource : p_uses) {
-		if (resource->last_use_serial != serial) {
+	if (!p_uses.empty()) {
+		for (const auto &resource : p_uses) {
 			resource->last_use_serial = serial;
-			retire(serial, resource);
 		}
+		// All leases in a submission expire at the same serial. Keep one tree
+		// entry for the whole batch instead of allocating a node per resource.
+		retire(serial, std::make_shared<UseList>(std::move(p_uses)));
 	}
 	WGPUQueueWorkDoneCallbackInfo info = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
 	info.mode = WGPUCallbackMode_AllowSpontaneous;

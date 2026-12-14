@@ -43,6 +43,7 @@ struct PrepareRequest {
 	std::shared_ptr<PrepareJobState> state;
 	bool cached = false;
 	bool enqueue = false;
+	bool failed = false; // A diagnostic is cached too, but cannot be sent to Dawn.
 };
 
 } // namespace godot::webgpu

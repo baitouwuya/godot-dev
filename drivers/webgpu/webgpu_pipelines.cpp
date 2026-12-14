@@ -243,7 +243,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::compute_pipeline_create(ShaderID p_
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		pipeline->constants.push_back(p_constants[i]);
 	}
-	const auto known_spec = effective_specialization(*pipeline->source);
+	const auto known_spec = snapshot_specialization(*pipeline->source);
 	if (!known_spec.empty()) {
 		CompileOptions opts = pipeline->source->options;
 		apply_binding_specialization(opts, known_spec);
@@ -421,7 +421,7 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 	for (uint32_t i = 0; i < p_constants.size(); ++i) {
 		pipeline->constants.push_back(p_constants[i]);
 	}
-	const auto known_spec = effective_specialization(*pipeline->source);
+	const auto known_spec = snapshot_specialization(*pipeline->source);
 	CompileOptions schedule_opts = pipeline->source->options;
 	if (!known_spec.empty()) {
 		apply_binding_specialization(schedule_opts, known_spec);
@@ -608,6 +608,9 @@ RDD::PipelineID RenderingDeviceDriverWebGPU::render_pipeline_create(ShaderID p_s
 		}
 		return true;
 	};
+	if (webgpu_perf_is_enabled()) {
+		pipeline->perf_late_recipe = webgpu_perf_first_frame_started.load(std::memory_order_relaxed);
+	}
 	enqueue_pipeline_prewarm(pipeline);
 	return resource_id<PipelineID>(std::move(pipeline));
 }
@@ -616,10 +619,11 @@ std::shared_ptr<PipelineResource> RenderingDeviceDriverWebGPU::materialize_pipel
 	auto &specialization = r_pipeline.specialization_key;
 	specialization.clear();
 	const auto &used_sets = r_pipeline.source->reflection.uniform_sets;
-	for (const auto &[index, set] : p_sets) {
+	for (uint32_t index = 0; index < p_sets.size() && index < used_sets.size(); ++index) {
+		const auto &set = p_sets[index];
 		// RenderingDevice can leave higher logical slots stale across shorter layouts.
 		// A folded physical group number is not a logical set number.
-		if (!set->specialization.empty() && index < static_cast<uint32_t>(used_sets.size()) && !used_sets[index].is_empty()) {
+		if (set && !set->specialization.empty() && !used_sets[index].is_empty()) {
 			specialization.insert(specialization.end(), set->specialization.begin(), set->specialization.end());
 		}
 	}
@@ -634,8 +638,16 @@ std::shared_ptr<PipelineResource> RenderingDeviceDriverWebGPU::materialize_pipel
 	}
 	std::optional<CompileOptions> overrides;
 	if (!specialization.empty()) {
-		r_pipeline.source->set_last_specialization(specialization);
-		record_clustered_scene_specialization(*r_pipeline.source, specialization);
+		record_specialization(*r_pipeline.source, specialization);
+		// The current draw needs its own variant now. Siblings can use the newly
+		// observed binding formats on the next nonblocking owner-thread pump.
+		auto &waiters = r_pipeline.source->binding_waiters;
+		for (auto &weak : waiters) {
+			if (auto sibling = weak.lock(); sibling && sibling.get() != &r_pipeline) {
+				enqueue_pipeline_prewarm(sibling);
+			}
+		}
+		waiters.clear();
 		overrides.emplace(r_pipeline.source->options);
 		apply_binding_specialization(*overrides, specialization);
 	}
@@ -668,53 +680,83 @@ std::shared_ptr<PipelineResource> RenderingDeviceDriverWebGPU::materialize_pipel
 					[](const auto &p_stage) { return !p_stage.override_ids.empty(); })) {
 			gpu->constants = r_pipeline.constants;
 		}
+		auto &work = webgpu_perf_stats.frame.work;
+		const bool measure = webgpu_perf_stats.in_raf && webgpu_perf_is_enabled();
+		const uint64_t before = measure ? work.render_pso_calls : 0;
 		ERR_FAIL_COND_V(!r_pipeline.create(*gpu, *variant), {});
+		if (measure) {
+			// Independent dimensions, not a partition. Count actual WebGPU calls
+			// (a strip recipe creates three index-format variants).
+			const uint64_t calls = work.render_pso_calls - before;
+			work.rpso_late += r_pipeline.perf_late_recipe ? calls : 0;
+			work.rpso_queued += r_pipeline.prewarm_state == PipelinePrewarmState::QUEUED ? calls : 0;
+			work.rpso_image += r_pipeline.prewarm_state == PipelinePrewarmState::WAITING_FOR_BINDINGS ? calls : 0;
+			if (r_pipeline.async_state != PipelineAsyncState::NONE && r_pipeline.async_spec != specialization) {
+				work.rpso_spec += calls;
+			} else if (r_pipeline.async_state == PipelineAsyncState::PENDING) {
+				work.rpso_inflight += calls;
+			}
+		}
 		it = r_pipeline.variants.emplace(key, std::move(gpu)).first;
 	}
 	if (specialization.empty()) {
 		r_pipeline.default_variant = it->second;
 	} else {
 		r_pipeline.specialized_variants.emplace(specialization, it->second);
+		if (r_pipeline.prewarm_state == PipelinePrewarmState::WAITING_FOR_BINDINGS) {
+			r_pipeline.prewarm_state = PipelinePrewarmState::DEQUEUED;
+		}
 	}
 	return it->second;
 }
 
 void RenderingDeviceDriverWebGPU::pipeline_free(PipelineID p_pipeline) {
 	state->assert_owner();
+	const auto &pipeline = resource<PipelineResource>(p_pipeline);
+	if (pipeline->prewarm_state == PipelinePrewarmState::WAITING_FOR_BINDINGS) {
+		// A never-used shader can outlive many generations of pipeline recipes.
+		auto &waiters = pipeline->source->binding_waiters;
+		waiters.erase(std::remove_if(waiters.begin(), waiters.end(), [&](const auto &p_weak) {
+			return p_weak.expired() || p_weak.lock() == pipeline;
+		}), waiters.end());
+	}
 	free_id<PipelineResource>(p_pipeline);
 }
 
-std::vector<BindingSpecialization> RenderingDeviceDriverWebGPU::effective_specialization(const ShaderResource &p_shader) const {
-	auto spec = p_shader.get_last_specialization();
-	if (!spec.empty()) {
-		return spec;
+std::vector<BindingSpecialization> RenderingDeviceDriverWebGPU::snapshot_specialization(const ShaderResource &p_shader) const {
+	std::lock_guard<std::mutex> lock(specialization_mutex);
+	return effective_specialization(p_shader);
+}
+
+const std::vector<BindingSpecialization> &RenderingDeviceDriverWebGPU::effective_specialization(const ShaderResource &p_shader) const {
+	if (!p_shader.last_specialization.empty()) {
+		return p_shader.last_specialization;
 	}
-	// Forward+ SceneForwardClusteredShaderRD color passes share the exact Set 1 depth bindings:
-	// binding 5 (shadow_atlas), binding 6 (directional_shadow_atlas), and binding 24 (depth_buffer).
-	// Seeding them before Frame 1 ensures SCENE_LOAD worker compiles and idle prewarming hit
-	// the exact CompileKey on first try instead of compiling twice on Frame 1 / first camera turn.
+	// Seed the common Forward+ opaque depth bindings. This is only a prewarm
+	// hint: materialization still derives the exact key from the bound sets.
 	if (p_shader.options.subgroup_lowering == SubgroupLowering::CLUSTERED_SCENE &&
 			p_shader.reflection.uniform_sets.size() > 1 && !p_shader.reflection.uniform_sets[1].is_empty()) {
-		{
-			std::lock_guard<std::mutex> lock(clustered_spec_mutex);
-			if (!clustered_scene_specialization.empty()) {
-				return clustered_scene_specialization;
-			}
+		if (!clustered_scene_specialization.empty()) {
+			return clustered_scene_specialization;
 		}
-		return {
+		static const std::vector<BindingSpecialization> depth_bindings = {
 			{ { 1, 5, 0, Role::TEXTURE }, BindingSpecialization::RAW_DEPTH, 0 },
 			{ { 1, 6, 0, Role::TEXTURE }, BindingSpecialization::RAW_DEPTH, 0 },
 			{ { 1, 24, 0, Role::TEXTURE }, BindingSpecialization::RAW_DEPTH, 0 },
 		};
+		return depth_bindings;
 	}
-	return {};
+	return p_shader.last_specialization;
 }
 
-void RenderingDeviceDriverWebGPU::record_clustered_scene_specialization(const ShaderResource &p_shader, const std::vector<BindingSpecialization> &p_spec) {
-	if (p_shader.options.subgroup_lowering != SubgroupLowering::CLUSTERED_SCENE || p_spec.empty()) {
-		return;
+void RenderingDeviceDriverWebGPU::record_specialization(ShaderResource &r_shader, const std::vector<BindingSpecialization> &p_spec) {
+	state->assert_owner();
+	std::lock_guard<std::mutex> lock(specialization_mutex);
+	if (r_shader.last_specialization != p_spec) {
+		r_shader.last_specialization = p_spec;
 	}
-	if (p_shader.reflection.uniform_sets.size() <= 1 || p_shader.reflection.uniform_sets[1].is_empty()) {
+	if (r_shader.options.subgroup_lowering != SubgroupLowering::CLUSTERED_SCENE ||
+			r_shader.reflection.uniform_sets.size() <= 1 || r_shader.reflection.uniform_sets[1].is_empty()) {
 		return;
 	}
 	// Capture the opaque color-pass Set 1 specialization (containing depth_buffer at 1,24) once so
@@ -726,7 +768,6 @@ void RenderingDeviceDriverWebGPU::record_clustered_scene_specialization(const Sh
 			break;
 		}
 	}
-	std::lock_guard<std::mutex> lock(clustered_spec_mutex);
 	if (clustered_scene_specialization.empty() || has_depth_buffer) {
 		if (clustered_scene_specialization != p_spec) {
 			clustered_scene_specialization = p_spec;
@@ -735,10 +776,11 @@ void RenderingDeviceDriverWebGPU::record_clustered_scene_specialization(const Sh
 }
 
 void RenderingDeviceDriverWebGPU::enqueue_pipeline_prewarm(const std::shared_ptr<PipelineResource> &p_pipeline) {
-	// Prioritize ubershaders and base render/compute pipelines (no per-material specialization constants)
-	// ahead of specialized scene variants so fallback rendering and post-process paths are GPU-warm first.
-	const bool high_priority = p_pipeline && p_pipeline->constants.empty();
+	// Forward+ also supplies constants for ubershaders, so the regular
+	// queue must make progress alongside the constant-free base recipes.
+	const bool high_priority = p_pipeline->constants.empty();
 	std::lock_guard<std::mutex> lock(prewarm_mutex);
+	p_pipeline->prewarm_state = PipelinePrewarmState::QUEUED;
 	if (high_priority) {
 		priority_prewarm_queue.push_back(p_pipeline);
 	} else {
@@ -753,6 +795,10 @@ uint32_t RenderingDeviceDriverWebGPU::prewarm_queue_size() {
 
 void RenderingDeviceDriverWebGPU::drain_async_prewarm(uint32_t p_max_kicks, uint32_t p_max_inspect, uint32_t p_max_bg_tint, bool p_for_startup) {
 	state->assert_owner();
+	if (p_for_startup && pending_async_pipelines.load(std::memory_order_acquire)) {
+		// No begin_segment() while the loading screen owns the RAF loop.
+		wgpuInstanceProcessEvents(state->instance.get());
+	}
 	const SubmitSerial cur_serial = state->submitted();
 	if (async_kick_serial != cur_serial) {
 		async_kick_serial = cur_serial;
@@ -769,7 +815,9 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm(uint32_t p_max_kicks, uint
 		bool from_priority = false;
 		{
 			std::lock_guard<std::mutex> lock(prewarm_mutex);
-			if (!priority_prewarm_queue.empty()) {
+			// Waiting high-priority workers must not consume the full inspection
+			// budget while ready scene pipelines sit in the regular queue.
+			if (!priority_prewarm_queue.empty() && (prewarm_queue.empty() || (inspected % 2) == 0)) {
 				weak = std::move(priority_prewarm_queue.front());
 				priority_prewarm_queue.pop_front();
 				from_priority = true;
@@ -784,22 +832,18 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm(uint32_t p_max_kicks, uint
 		if (!pipeline || !pipeline->create_async) {
 			continue;
 		}
-		const auto spec = effective_specialization(*pipeline->source);
+		pipeline->prewarm_state = PipelinePrewarmState::DEQUEUED;
+		const auto &spec = effective_specialization(*pipeline->source);
 		if (spec.empty()) {
-			bool needs_runtime_spec = false;
-			for (const auto &set_uniforms : pipeline->source->reflection.uniform_sets) {
-				if (needs_runtime_spec) {
-					break;
-				}
-				for (const auto &u : set_uniforms) {
-					if (u.type == UNIFORM_TYPE_IMAGE) {
-						needs_runtime_spec = true;
-						break;
-					}
-				}
-			}
-			if (needs_runtime_spec) {
-				deferred.emplace_back(std::move(weak), from_priority);
+			const auto &sets = pipeline->source->reflection.uniform_sets;
+			const bool has_image = std::any_of(sets.begin(), sets.end(), [](const auto &p_set) {
+				return std::any_of(p_set.begin(), p_set.end(), [](const auto &p_uniform) { return p_uniform.type == UNIFORM_TYPE_IMAGE; });
+			});
+			if (has_image) {
+				// Park formatless storage-image recipes until a real uniform set supplies formats;
+				// prewarming before formats exist triggers WGPUTextureFormat_Undefined layout errors.
+				pipeline->prewarm_state = PipelinePrewarmState::WAITING_FOR_BINDINGS;
+				pipeline->source->binding_waiters.push_back(std::move(weak));
 				continue;
 			}
 		}
@@ -822,23 +866,29 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm(uint32_t p_max_kicks, uint
 				? shader_variant_options(*pipeline->source, {}, *candidate)
 				: shader_variant_options(*pipeline->source, constants, base_options);
 		const PrepareRequest req = pipeline->source->source->acquire_prepare(target_options, false);
-		if (!req.cached && !pipeline->source->source->ensure_embedded_plan(target_options)) {
-			if (req.state) {
-				deferred.emplace_back(std::move(weak), from_priority);
-			}
+		if (req.state) {
+			// The worker owns this key. Do not rehash SPIR-V and probe the
+			// persistent cache on every RAF while waiting for it.
+			pipeline->prewarm_state = PipelinePrewarmState::QUEUED;
+			deferred.emplace_back(std::move(weak), from_priority);
+			continue;
+		}
+		const bool cached = req.cached || pipeline->source->source->ensure_embedded_plan(target_options);
+		if (!cached) {
 #ifdef THREADS_ENABLED
-			else if (webgpu_pending_shader_prepares() < p_max_bg_tint) {
-				// Keep background CPU workers gently warming behind-the-camera & Night material Ubershaders
-				// so first-time camera turns and mode switches hit already-compiled WGSL + Dawn PSOs.
-				if (candidate) {
-					schedule_shader_prepare_resource(pipeline->source, {}, *candidate);
-				} else {
-					schedule_shader_prepare_resource(pipeline->source, constants, base_options);
+			if (webgpu_pending_shader_prepares() < p_max_bg_tint) {
+				const int64_t task = candidate
+						? schedule_shader_prepare_resource(pipeline->source, {}, *candidate)
+						: schedule_shader_prepare_resource(pipeline->source, constants, base_options);
+				if (task < 0) {
+					const auto retry = pipeline->source->source->acquire_prepare(target_options, false);
+					if (!retry.state && !retry.cached) {
+						continue; // No worker pool. Leave cold compilation to first use.
+					}
 				}
-				deferred.emplace_back(std::move(weak), from_priority);
-			} else {
-				deferred.emplace_back(std::move(weak), from_priority);
 			}
+			pipeline->prewarm_state = PipelinePrewarmState::QUEUED;
+			deferred.emplace_back(std::move(weak), from_priority);
 #endif
 			continue;
 		}
@@ -849,7 +899,6 @@ void RenderingDeviceDriverWebGPU::drain_async_prewarm(uint32_t p_max_kicks, uint
 		if (!variant) {
 			variant = realize_shader(pipeline->source, constants, base_options);
 		}
-		godot::webgpu_shader_plan_cache::flush_pending_writes();
 		if (!variant) {
 			continue;
 		}
@@ -937,11 +986,14 @@ uint32_t webgpu_prewarm_queue_size() {
 
 bool RenderingDeviceDriverWebGPU::pipeline_is_ready(PipelineID p_pipeline) {
 	state->assert_owner();
-	auto pipeline = resource<PipelineResource>(p_pipeline);
+	const auto &pipeline = resource<PipelineResource>(p_pipeline);
 	if (!pipeline) {
 		return false;
 	}
-	const auto spec = effective_specialization(*pipeline->source);
+	const auto &spec = effective_specialization(*pipeline->source);
+	if (spec.empty() && pipeline->prewarm_state == PipelinePrewarmState::WAITING_FOR_BINDINGS) {
+		return true; // Only materialization against the real sets can resolve this recipe.
+	}
 	const bool ready = spec.empty()
 			? bool(pipeline->default_variant)
 			: (pipeline->specialized_variants.find(spec) != pipeline->specialized_variants.end());

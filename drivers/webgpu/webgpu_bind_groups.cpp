@@ -78,12 +78,12 @@ const char *binding_role_name(Role p_role) {
 }
 
 const LogicalBinding *logical_binding(const LogicalUniformSets &p_sets, const BindingKey &p_key) {
-	auto set = p_sets.find(p_key.set);
-	if (set == p_sets.end()) {
+	if (p_key.set >= p_sets.size() || !p_sets[p_key.set]) {
 		return nullptr; // A folded group may not yet have all of its logical sets bound.
 	}
-	auto binding = set->second->bindings.find(p_key);
-	return binding == set->second->bindings.end() ? nullptr : &binding->second;
+	const auto &bindings = p_sets[p_key.set]->bindings;
+	auto binding = bindings.find(p_key);
+	return binding == bindings.end() ? nullptr : &binding->second;
 }
 
 } // namespace
@@ -301,6 +301,8 @@ Error RenderingDeviceDriverWebGPU::get_bind_group(ShaderVariant &r_shader, uint3
 				}
 			}
 			if (!entry.immutable && key.role != Role::PUSH_CONSTANT) {
+				ERR_FAIL_COND_V(key.set >= p_sets.size(), ERR_INVALID_DATA);
+				plan.logical_set_mask |= 1U << key.set;
 				plan.logical_sets.push_back(key.set);
 			}
 		}
@@ -322,9 +324,8 @@ Error RenderingDeviceDriverWebGPU::get_bind_group(ShaderVariant &r_shader, uint3
 	LogicalUniformSet *set = nullptr;
 	bool cacheable = true;
 	for (uint32_t index : plan.logical_sets) {
-		const auto it = p_sets.find(index);
-		ERR_FAIL_COND_V_MSG(it == p_sets.end(), ERR_INVALID_DATA, vformat("Missing logical set %d for WebGPU group %d.", index, p_group));
-		set = it->second.get();
+		set = p_sets[index].get();
+		ERR_FAIL_NULL_V_MSG(set, ERR_INVALID_DATA, vformat("Missing logical set %d for WebGPU group %d.", index, p_group));
 		cacheable &= set->uid != 0; // Direct callers may supply temporary sets not created by uniform_set_create().
 		if (!share_recipe) {
 			key.push_back(set->uid);
@@ -523,10 +524,15 @@ Error RenderingDeviceDriverWebGPU::get_bind_group(ShaderVariant &r_shader, uint3
 	return OK;
 }
 
-Error RenderingDeviceDriverWebGPU::build_bind_group(ShaderVariant &p_shader, uint32_t p_group, const LogicalUniformSets &p_sets,
+Error RenderingDeviceDriverWebGPU::build_bind_group(ShaderVariant &p_shader, uint32_t p_group, const std::map<uint32_t, std::shared_ptr<LogicalUniformSet>> &p_sets,
 		const std::map<const BufferResource *, uint32_t> &p_frames, const PushConstantSlice *p_push, PhysicalBindGroup &r_group) {
+	LogicalUniformSets sets;
+	for (const auto &[index, set] : p_sets) {
+		ERR_FAIL_COND_V(index >= sets.size(), ERR_INVALID_DATA);
+		sets[index] = set;
+	}
 	BindGroupScratch scratch;
-	const Error error = get_bind_group(p_shader, p_group, p_sets, p_push, scratch, r_group.group);
+	const Error error = get_bind_group(p_shader, p_group, sets, p_push, scratch, r_group.group);
 	if (error != OK) {
 		return error;
 	}

@@ -12,6 +12,7 @@ const GodotWebGPUShaderCacheLib = {
 		pending: [],
 		pendingBytes: 0,
 		flushScheduled: false,
+		prunedPrefix: null,
 
 		open: function () {
 			if (GodotWebGPUShaderCache.db) {
@@ -82,8 +83,29 @@ const GodotWebGPUShaderCacheLib = {
 				try {
 					transaction = db.transaction(['plans'], 'readwrite');
 					var store = transaction.objectStore('plans');
+					var activePrefix = null;
 					for (var i = 0; i < batch.length; i++) {
+						if (!activePrefix && typeof batch[i].key === 'string') {
+							var stagesIdx = batch[i].key.indexOf(';stages=');
+							if (stagesIdx > 0) {
+								activePrefix = batch[i].key.slice(0, stagesIdx + 8);
+							}
+						}
 						store.put(batch[i].data, batch[i].key);
+					}
+					if (activePrefix && GodotWebGPUShaderCache.prunedPrefix !== activePrefix) {
+						GodotWebGPUShaderCache.prunedPrefix = activePrefix;
+						var cursorReq = store.openKeyCursor();
+						cursorReq.onsuccess = function (ev) {
+							var cursor = ev.target.result;
+							if (!cursor) {
+								return;
+							}
+							if (typeof cursor.key === 'string' && cursor.key.indexOf(activePrefix) !== 0) {
+								store.delete(cursor.key);
+							}
+							cursor.continue();
+						};
 					}
 				} catch (error) {
 					console.warn('Godot WebGPU shader cache write failed:', error);

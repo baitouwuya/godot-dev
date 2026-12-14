@@ -149,7 +149,8 @@ struct BindGroupResource;
 struct BindGroupScratch;
 struct PipelineResource;
 
-using LogicalUniformSets = std::map<uint32_t, std::shared_ptr<LogicalUniformSet>>;
+using LogicalUniformSets = std::array<std::shared_ptr<LogicalUniformSet>, Rdc::MAX_UNIFORM_SETS>;
+static_assert(Rdc::MAX_UNIFORM_SETS <= 32); // Logical set dependency masks.
 
 struct PushConstantSlice {
 	std::shared_ptr<BufferResource> buffer;
@@ -387,10 +388,13 @@ protected:
 	std::mutex prewarm_mutex;
 	std::deque<std::weak_ptr<godot::webgpu::PipelineResource>> priority_prewarm_queue;
 	std::deque<std::weak_ptr<godot::webgpu::PipelineResource>> prewarm_queue;
-	mutable std::mutex clustered_spec_mutex;
+	// Only the owner writes specialization hints. Pipeline creation on worker
+	// threads takes a snapshot under this mutex; owner lookups can borrow them.
+	mutable std::mutex specialization_mutex;
 	std::vector<godot::webgpu::BindingSpecialization> clustered_scene_specialization;
-	std::vector<godot::webgpu::BindingSpecialization> effective_specialization(const godot::webgpu::ShaderResource &p_shader) const;
-	void record_clustered_scene_specialization(const godot::webgpu::ShaderResource &p_shader, const std::vector<godot::webgpu::BindingSpecialization> &p_spec);
+	const std::vector<godot::webgpu::BindingSpecialization> &effective_specialization(const godot::webgpu::ShaderResource &p_shader) const;
+	std::vector<godot::webgpu::BindingSpecialization> snapshot_specialization(const godot::webgpu::ShaderResource &p_shader) const;
+	void record_specialization(godot::webgpu::ShaderResource &r_shader, const std::vector<godot::webgpu::BindingSpecialization> &p_spec);
 	void enqueue_pipeline_prewarm(const std::shared_ptr<godot::webgpu::PipelineResource> &p_pipeline);
 	void drain_async_prewarm(uint32_t p_max_kicks = 4, uint32_t p_max_inspect = 32, uint32_t p_max_bg_tint = 3, bool p_for_startup = false);
 	uint32_t prewarm_queue_size();

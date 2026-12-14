@@ -175,7 +175,7 @@ const Engine = (function () {
 					resolve(entries);
 				}
 			};
-			timeoutId = setTimeout(finish, 1000);
+			timeoutId = setTimeout(finish, 2500);
 			request.onupgradeneeded = function (event) {
 				const db = event.target.result;
 				if (!db.objectStoreNames.contains('plans')) {

@@ -2,6 +2,8 @@
 
 #include "webgpu_shader_resources.h"
 
+#include "core/templates/a_hash_map.h"
+
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -105,8 +107,13 @@ struct CommandRecording {
 	UsageScope scope, attachments;
 	uint64_t render_scope_epoch = 0;
 	std::shared_ptr<PipelineResource> pipeline;
+	// Resolved descriptors are independent of encoder state. A new pass must still
+	// apply and validate them against its own accumulated usages and attachments.
+	std::shared_ptr<PipelineResource> resolved_pipeline;
 	LogicalUniformSets sets;
-	std::map<uint32_t, uint32_t> frames; // Packed frame indices captured per logical set.
+	std::array<uint32_t, Rdc::MAX_UNIFORM_SETS> frames{};
+	uint32_t changed_sets = 0;
+	bool push_binding_changed = false;
 	std::vector<VertexBufferBinding> vertex;
 	VertexBufferBinding index;
 	WGPUIndexFormat index_format = WGPUIndexFormat_Undefined;
@@ -119,7 +126,7 @@ struct CommandRecording {
 	std::map<TimestampPool *, std::shared_ptr<TimestampCapture>> timestamps;
 	std::vector<std::string> labels;
 	UseList uses;
-	std::unordered_map<const GpuUse *, uint64_t> referenced; // Zero or the last render usage scope epoch.
+	AHashMap<const GpuUse *, uint64_t> referenced; // Zero or the last render usage scope epoch.
 	BindGroupScratch bind_group_scratch;
 	std::vector<PhysicalBindGroup> draw_groups;
 	WGPURenderPipeline active_render_pipeline = nullptr;
@@ -133,9 +140,9 @@ struct CommandRecording {
 	std::vector<ActiveBufferBinding> active_vertex_buffers;
 	ActiveIndexBinding active_index_buffer;
 	std::vector<uint32_t> render_batch;
+	double record_start_ms = -1.0;
 
-	CommandRecording() = default;
-	CommandRecording &operator=(CommandRecording &&p_other) noexcept;
+	void reset();
 
 	inline void emit_u32(uint32_t p_value) {
 		render_batch.push_back(p_value);
@@ -161,15 +168,22 @@ struct CommandRecording {
 	void outside_pass();
 	void reset_encoder_state();
 	void trim_render_slots(uint32_t p_groups, uint32_t p_vertices, uint32_t p_limit);
+	// operator[] inserts a zero epoch. The reference is valid only until the
+	// next insertion; consume it before retaining a group's child resources.
+	std::pair<uint64_t &, bool> reference(const GpuUse *p_use) {
+		const uint32_t before = referenced.size();
+		uint64_t &epoch = referenced[p_use];
+		return { epoch, referenced.size() != before };
+	}
 	template <typename T>
 	void keep(const std::shared_ptr<T> &p_use) {
-		if (referenced.try_emplace(p_use.get(), 0).second) {
+		if (reference(p_use.get()).second) {
 			uses.push_back(p_use);
 		}
 	}
 	bool scoped(const GpuUse *p_use) const {
-		const auto it = referenced.find(p_use);
-		return it != referenced.end() && it->second == render_scope_epoch;
+		const uint64_t *epoch = referenced.getptr(p_use);
+		return epoch && *epoch == render_scope_epoch;
 	}
 	void keep_render_read(const std::shared_ptr<BufferResource> &p_buffer);
 	void keep_bind_group(const std::shared_ptr<BindGroupResource> &p_group, bool p_render);

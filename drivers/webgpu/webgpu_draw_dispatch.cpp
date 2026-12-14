@@ -16,14 +16,29 @@ void count_draws(uint32_t p_count) {
 	}
 }
 
+void bind_pipeline(CommandRecording &r_cmd, RDD::PipelineID p_id) {
+	const auto &pipeline = resource<PipelineResource>(p_id);
+	if (r_cmd.pipeline != pipeline) {
+		r_cmd.pipeline = pipeline;
+		r_cmd.resolved_pipeline.reset();
+	}
+}
+
 void bind_sets(CommandRecording &r_cmd, VectorView<RDD::UniformSetID> p_sets, uint32_t p_first, uint32_t p_count, uint32_t p_dynamic_offsets) {
 	uint32_t shift = 0;
 	for (uint32_t i = 0; i < p_count; ++i) {
 		const auto &set = resource<LogicalUniformSet>(p_sets[i]);
-		DEV_ASSERT(set->set == p_first + i);
+		ERR_FAIL_COND(set->set != p_first + i || set->set >= r_cmd.sets.size());
 		const uint32_t bits = set->dynamic.size() * DYNAMIC_FRAME_BITS;
 		ERR_FAIL_COND(shift + bits > sizeof(p_dynamic_offsets) * CHAR_BIT);
-		r_cmd.sets[set->set] = set;
+		auto &previous = r_cmd.sets[set->set];
+		if (previous != set) {
+			if (r_cmd.resolved_pipeline && (!previous || previous->specialization != set->specialization)) {
+				r_cmd.resolved_pipeline.reset();
+			}
+			previous = set;
+			r_cmd.changed_sets |= 1U << set->set;
+		}
 		if (bits > 0) {
 			r_cmd.frames[set->set] = p_dynamic_offsets >> shift;
 		}
@@ -189,11 +204,7 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 	// prepare CPU plans and never enter this owner-thread path.
 	state->assert_owner();
 	DEV_ASSERT(r_cmd.pipeline && (p_compute == !r_cmd.layout));
-	const auto pipeline = materialize_pipeline(*r_cmd.pipeline, r_cmd.sets);
-	if (!pipeline) {
-		return false; // Pipeline realization has already reported the reason.
-	}
-	const auto &variant = pipeline->shader;
+	const double prep_start = webgpu_perf_start_ms();
 	const auto &recipe = *r_cmd.pipeline;
 	if (!p_compute) {
 		for (uint32_t slot : recipe.vertex_bindings) {
@@ -201,6 +212,15 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 		}
 		ERR_FAIL_COND_V(p_indexed && !r_cmd.index.buffer, false);
 	}
+	auto &pipeline = r_cmd.resolved_pipeline;
+	const bool resolve_all = !pipeline;
+	if (resolve_all) {
+		pipeline = materialize_pipeline(*r_cmd.pipeline, r_cmd.sets);
+		if (!pipeline) {
+			return false; // Pipeline realization has already reported the reason.
+		}
+	}
+	const auto &variant = pipeline->shader;
 	const uint32_t group_count = variant->groups.size();
 	auto &groups = r_cmd.draw_groups;
 	if (groups.size() < group_count) {
@@ -210,29 +230,49 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 		r_cmd.active_bind_groups.resize(group_count);
 	}
 	const auto *push = r_cmd.push.page ? &r_cmd.push : nullptr;
+	if (push) {
+		// Offset-only changes deliberately bypass descriptor lookup, not the
+		// alignment and allocation bounds of the new dynamic slice.
+		DEV_ASSERT(push->buffer && push->offset % state->limits.minStorageBufferOffsetAlignment == 0);
+		DEV_ASSERT(uint64_t(push->offset) + push->size <= push->buffer->allocation_size);
+	}
 	for (uint32_t i = 0; i < group_count; ++i) {
 		auto &group = groups[i];
-		const Error error = get_bind_group(*variant, i, r_cmd.sets, push, r_cmd.bind_group_scratch, group.group);
-		ERR_FAIL_COND_V_MSG(error != OK, false,
-				vformat("WebGPU %s failed to bind group %d for shader '%s' (pass '%s').", p_compute ? "dispatch" : "draw", i,
+		const auto &plan = variant->bind_groups[i];
+		// Folded groups depend on every contributing logical set. A push offset is
+		// dynamic, but changing its buffer or binding size requires a new lookup.
+		const bool resolve = resolve_all || (plan.logical_set_mask & r_cmd.changed_sets) || (plan.uses_push && r_cmd.push_binding_changed);
+		if (resolve) {
+			if (prep_start >= 0.0) {
+				webgpu_perf_stats.frame.work.bg_lookups++;
+			}
+			if (get_bind_group(*variant, i, r_cmd.sets, push, r_cmd.bind_group_scratch, group.group) != OK) {
+				pipeline.reset(); // Do not reuse a partially resolved set of groups.
+				ERR_FAIL_V_MSG(false, vformat("WebGPU %s failed to bind group %d for shader '%s' (pass '%s').", p_compute ? "dispatch" : "draw", i,
 						String::utf8(recipe.label.empty() ? recipe.source->source->shader_name.get_data() : recipe.label.c_str()),
 						r_cmd.labels.empty() ? String("unlabeled") : String::utf8(r_cmd.labels.back().c_str())));
-		group.dynamic_offsets.clear();
-		group.uses.clear();
-		for (const auto &binding : group.group->dynamic) {
+			}
+			group.dynamic_offsets.resize(group.group->dynamic.size());
+		}
+		for (size_t j = 0; j < group.group->dynamic.size(); ++j) {
+			const auto &binding = group.group->dynamic[j];
 			if (!binding.buffer) {
-				group.dynamic_offsets.push_back(push->offset);
-				group.uses.push_back(push->page);
+				// push_pages already leases each page through upload and submission.
+				group.dynamic_offsets[j] = push->offset;
 			} else {
-				const auto it = r_cmd.frames.find(binding.set);
-				DEV_ASSERT(it != r_cmd.frames.end() && binding.frame_shift <= 32 - DYNAMIC_FRAME_BITS);
-				const uint32_t frame = (it->second >> binding.frame_shift) & DYNAMIC_FRAME_MASK;
+				DEV_ASSERT(binding.set < r_cmd.frames.size() && binding.frame_shift <= 32 - DYNAMIC_FRAME_BITS);
+				const uint32_t frame = (r_cmd.frames[binding.set] >> binding.frame_shift) & DYNAMIC_FRAME_MASK;
 				DEV_ASSERT(frame < frame_count && binding.buffer->offset(frame) <= UINT32_MAX);
-				group.dynamic_offsets.push_back(binding.buffer->offset(frame));
-				group.uses.push_back(binding.buffer->pages[frame]);
+				const uint32_t offset = binding.buffer->offset(frame);
+				if (resolve || group.dynamic_offsets[j] != offset) {
+					group.dynamic_offsets[j] = offset;
+					r_cmd.keep(binding.buffer->pages[frame]);
+				}
 			}
 		}
 	}
+	r_cmd.changed_sets = 0;
+	r_cmd.push_binding_changed = false;
 	// Scope compatibility permits repeated storage writes in a pass. A draw or
 	// dispatch still cannot alias writable binding ranges visible to the same stage.
 	for (uint32_t i = 0; i < group_count; ++i) {
@@ -252,6 +292,7 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 					"Conflicting WebGPU bind groups in a single draw or dispatch.");
 		}
 	}
+	webgpu_perf_finish_ms(prep_start, webgpu_perf_stats.frame.work.draw_prep_ms);
 	if (p_compute) {
 		r_cmd.open_compute(); // WebGPU validates the accumulated usages per dispatch, not per compute pass.
 		ERR_FAIL_COND_V(!r_cmd.compute, false);
@@ -322,27 +363,24 @@ bool RenderingDeviceDriverWebGPU::prepare_dispatch(CommandRecording &r_cmd, bool
 			} else {
 				wgpuRenderPassEncoderSetBindGroup(r_cmd.render.get(), i, handle, group.dynamic_offsets.size(), group.dynamic_offsets.data());
 			}
-			active.handle = handle;
+			if (active.handle != handle) {
+				r_cmd.keep_bind_group(group.group, !p_compute);
+				active.handle = handle;
+			}
 			active.offsets = group.dynamic_offsets;
-			r_cmd.keep_bind_group(group.group, !p_compute);
 		}
-		for (const auto &use : group.uses) {
-			r_cmd.keep(use);
-		}
-		group.uses.clear();
-		group.group.reset();
 	}
 	return true;
 }
 
 void RenderingDeviceDriverWebGPU::command_bind_render_pipeline(CommandBufferID p_buffer, PipelineID p_pipeline) {
 	auto &cmd = recording(*state, p_buffer);
-	cmd.pipeline = resource<PipelineResource>(p_pipeline);
+	bind_pipeline(cmd, p_pipeline);
 	cmd.blend.reset();
 }
 
 void RenderingDeviceDriverWebGPU::command_bind_compute_pipeline(CommandBufferID p_buffer, PipelineID p_pipeline) {
-	recording(*state, p_buffer).pipeline = resource<PipelineResource>(p_pipeline);
+	bind_pipeline(recording(*state, p_buffer), p_pipeline);
 }
 
 void RenderingDeviceDriverWebGPU::command_bind_render_uniform_sets(CommandBufferID p_buffer, VectorView<UniformSetID> p_sets, ShaderID, uint32_t p_first, uint32_t p_count, uint32_t p_offsets) {

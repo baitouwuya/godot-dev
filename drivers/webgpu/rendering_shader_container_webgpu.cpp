@@ -218,8 +218,8 @@ bool RenderingShaderContainerWebGPU::ensure_embedded_plan(const CompileOptions &
 godot::webgpu::PrepareRequest RenderingShaderContainerWebGPU::acquire_prepare(const CompileOptions &p_options, bool p_allow_enqueue) const {
 	const CompileKey key(p_options);
 	std::lock_guard<std::mutex> lock(prepared_mutex);
-	if (find_prepared_locked(key)) {
-		return { {}, true, false };
+	if (const auto cached = find_prepared_locked(key)) {
+		return { {}, true, false, !cached->plan.ok() };
 	}
 	if (const auto in_flight = preparing.find(key); in_flight != preparing.end()) {
 		return { in_flight->second, false };

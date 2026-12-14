@@ -4,7 +4,6 @@
 #include "rendering_shader_container_webgpu.h"
 
 #include <functional>
-#include <mutex>
 #include <tuple>
 #include <unordered_map>
 
@@ -18,19 +17,9 @@ struct ShaderResource {
 	std::map<CompileKey, std::shared_ptr<ShaderVariant>> variants;
 	std::string label;
 	int64_t prepare_task = -1;
-	mutable std::mutex last_specialization_mutex;
 	std::vector<BindingSpecialization> last_specialization;
-
-	std::vector<BindingSpecialization> get_last_specialization() const {
-		std::lock_guard<std::mutex> lock(last_specialization_mutex);
-		return last_specialization;
-	}
-	void set_last_specialization(const std::vector<BindingSpecialization> &p_spec) {
-		std::lock_guard<std::mutex> lock(last_specialization_mutex);
-		if (last_specialization != p_spec) {
-			last_specialization = p_spec;
-		}
-	}
+	// Owner-only. Formatless image recipes cannot progress until a real set is observed.
+	std::vector<std::weak_ptr<PipelineResource>> binding_waiters;
 };
 
 // These ranges describe WebGPU usage scopes, not individual shader accesses.
@@ -102,6 +91,7 @@ struct BindGroupPlan {
 	};
 	std::vector<Entry> bindings;
 	std::vector<uint32_t> logical_sets;
+	uint32_t logical_set_mask = 0;
 	bool uses_push = false;
 	bool bindings_resolved = false;
 	std::vector<uint64_t> recipe_key;
@@ -152,6 +142,8 @@ enum class PipelineAsyncState : uint8_t {
 	FAILED,
 };
 
+enum class PipelinePrewarmState : uint8_t { DEQUEUED, QUEUED, WAITING_FOR_BINDINGS };
+
 struct PipelineResource : GpuUse {
 	std::shared_ptr<ShaderResource> source;
 	std::vector<RDD::PipelineSpecializationConstant> constants;
@@ -175,6 +167,8 @@ struct PipelineResource : GpuUse {
 	bool synthetic_attachment = false;
 	uint32_t sample_count = 1;
 	PipelineAsyncState async_state = PipelineAsyncState::NONE;
+	PipelinePrewarmState prewarm_state = PipelinePrewarmState::DEQUEUED;
+	bool perf_late_recipe = false;
 	WGPURenderPipeline render_variant(WGPUIndexFormat p_index) const;
 };
 

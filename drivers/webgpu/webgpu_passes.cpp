@@ -32,63 +32,59 @@ WGPULoadOp attachment_load(bool p_started, RDD::AttachmentLoadOp p_load_op) {
 
 } // namespace
 
-CommandRecording &CommandRecording::operator=(CommandRecording &&p_other) noexcept {
-	if (this == &p_other) {
-		return *this;
+void CommandRecording::reset() {
+	// Drop every lease and all logical/encoder state, but retain scratch and
+	// flat hash storage across submissions and subsequent pool resets.
+	render.reset();
+	compute.reset();
+	encoder.reset();
+	finished.reset();
+	layout.reset();
+	framebuffer.reset();
+	clear_values.clear();
+	attachment_started.clear();
+	subpass = 0;
+	render_samples = 1;
+	area = viewport = scissor = Rect2i();
+	scope.clear();
+	attachments.clear();
+	render_scope_epoch = 0;
+	pipeline.reset();
+	resolved_pipeline.reset();
+	sets.fill(nullptr);
+	frames.fill(0);
+	changed_sets = 0;
+	push_binding_changed = false;
+	vertex.clear();
+	index = {};
+	index_format = WGPUIndexFormat_Undefined;
+	blend.reset();
+	push_data.fill(0);
+	push = {};
+	push_pages.clear();
+	downloads.clear();
+	tickets.clear();
+	timestamps.clear();
+	labels.clear();
+	uses.clear();
+	referenced.clear();
+	bind_group_scratch.key.clear();
+	bind_group_scratch.entries.clear();
+	for (auto &group : draw_groups) {
+		group.group.reset();
+		group.dynamic_offsets.clear();
+		group.uses.clear();
 	}
-	encoder = std::move(p_other.encoder);
-	finished = std::move(p_other.finished);
-	render = std::move(p_other.render);
-	compute = std::move(p_other.compute);
-	layout = std::move(p_other.layout);
-	framebuffer = std::move(p_other.framebuffer);
-	clear_values = std::move(p_other.clear_values);
-	attachment_started = std::move(p_other.attachment_started);
-	subpass = p_other.subpass;
-	render_samples = p_other.render_samples;
-	area = p_other.area;
-	viewport = p_other.viewport;
-	scissor = p_other.scissor;
-	scope = std::move(p_other.scope);
-	attachments = std::move(p_other.attachments);
-	render_scope_epoch = p_other.render_scope_epoch;
-	pipeline = std::move(p_other.pipeline);
-	sets = std::move(p_other.sets);
-	frames = std::move(p_other.frames);
-	vertex = std::move(p_other.vertex);
-	index = std::move(p_other.index);
-	index_format = p_other.index_format;
-	blend = std::move(p_other.blend);
-	push_data = p_other.push_data;
-	push = p_other.push;
-	push_pages = std::move(p_other.push_pages);
-	downloads = std::move(p_other.downloads);
-	tickets = std::move(p_other.tickets);
-	timestamps = std::move(p_other.timestamps);
-	labels = std::move(p_other.labels);
-	uses = std::move(p_other.uses);
-	referenced = std::move(p_other.referenced);
-	bind_group_scratch = std::move(p_other.bind_group_scratch);
-	draw_groups = std::move(p_other.draw_groups);
-	active_render_pipeline = p_other.active_render_pipeline;
-	active_compute_pipeline = p_other.active_compute_pipeline;
-	bound_render_groups = p_other.bound_render_groups;
-	bound_render_vertices = p_other.bound_render_vertices;
-	active_bind_groups = std::move(p_other.active_bind_groups);
-	active_viewport = std::move(p_other.active_viewport);
-	active_scissor = std::move(p_other.active_scissor);
-	active_blend = std::move(p_other.active_blend);
-	active_stencil_reference = std::move(p_other.active_stencil_reference);
-	active_vertex_buffers = std::move(p_other.active_vertex_buffers);
-	active_index_buffer = p_other.active_index_buffer;
-	// Keep the reusable batch allocation across the reset assignment used by command pools.
+	bound_render_groups = bound_render_vertices = 0;
+	reset_encoder_state();
 	render_batch.clear();
-	return *this;
+	record_start_ms = -1.0;
 }
 
 void CommandRecording::flush_render_batch() {
 #if defined(WEB_ENABLED) && !defined(__wasm64__)
 	if (render && !render_batch.empty()) {
+		WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.js_replay_ms);
 		godot_webgpu_replay_render_pass(render.get(), render_batch.data(), static_cast<uint32_t>(render_batch.size()));
 	}
 #endif
@@ -159,10 +155,10 @@ void UsageScope::clear() {
 }
 
 void CommandRecording::keep_render_read(const std::shared_ptr<BufferResource> &p_buffer) {
-	const auto [it, first] = referenced.try_emplace(p_buffer.get(), 0);
-	if (it->second != render_scope_epoch) {
+	auto [epoch, first] = reference(p_buffer.get());
+	if (epoch != render_scope_epoch) {
 		scope.add_buffer(p_buffer.get(), ScopeUse::READ);
-		it->second = render_scope_epoch;
+		epoch = render_scope_epoch;
 	}
 	if (first) {
 		uses.push_back(p_buffer);
@@ -170,10 +166,10 @@ void CommandRecording::keep_render_read(const std::shared_ptr<BufferResource> &p
 }
 
 void CommandRecording::keep_bind_group(const std::shared_ptr<BindGroupResource> &p_group, bool p_render) {
-	const auto [it, first] = referenced.try_emplace(p_group.get(), 0);
-	if (p_render && it->second != render_scope_epoch) {
+	auto [epoch, first] = reference(p_group.get());
+	if (p_render && epoch != render_scope_epoch) {
 		scope.merge(p_group->usage);
-		it->second = render_scope_epoch;
+		epoch = render_scope_epoch;
 	}
 	if (first) {
 		uses.push_back(p_group);
@@ -235,11 +231,6 @@ void CommandRecording::trim_render_slots(uint32_t p_groups, uint32_t p_vertices,
 
 void CommandRecording::open_render(VectorView<RDD::AttachmentClear> p_clears) {
 	DEV_ASSERT(layout && framebuffer);
-	if constexpr (render_batch_enabled) {
-		if (render_batch.capacity() < RENDER_BATCH_INITIAL_CAPACITY) {
-			render_batch.reserve(RENDER_BATCH_INITIAL_CAPACITY);
-		}
-	}
 	const bool synthetic = layout->requires_synthetic_target(subpass);
 	const uint32_t samples = synthetic && pipeline ? pipeline->sample_count : 1;
 	if (render && render_samples == samples) {
@@ -252,6 +243,10 @@ void CommandRecording::open_render(VectorView<RDD::AttachmentClear> p_clears) {
 	end_render();
 	render_samples = samples;
 	end_compute();
+	WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.pass_ms);
+	if constexpr (render_batch_enabled) {
+		render_batch.reserve(RENDER_BATCH_INITIAL_CAPACITY);
+	}
 	const auto &pass = layout->subpasses[subpass];
 	std::vector<WGPURenderPassColorAttachment> colors;
 	auto color = [&](uint32_t p_index, uint32_t p_slot) {
@@ -351,10 +346,10 @@ void CommandRecording::open_render(VectorView<RDD::AttachmentClear> p_clears) {
 void CommandRecording::end_render() {
 	if (render) {
 		flush_render_batch();
+		WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.pass_ms);
 		for (size_t i = 0; i < labels.size(); ++i) {
 			wgpuRenderPassEncoderPopDebugGroup(render.get());
 		}
-		flush_render_batch();
 		wgpuRenderPassEncoderEnd(render.get());
 		render.reset();
 		bound_render_groups = bound_render_vertices = 0;
@@ -365,6 +360,7 @@ void CommandRecording::end_render() {
 
 void CommandRecording::open_compute() {
 	if (!compute) {
+		WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.pass_ms);
 		DEV_ASSERT(!layout);
 		compute.reset(wgpuCommandEncoderBeginComputePass(encoder.get(), nullptr));
 		ERR_FAIL_COND(!compute);
@@ -380,6 +376,7 @@ void CommandRecording::open_compute() {
 
 void CommandRecording::end_compute() {
 	if (compute) {
+		WebGPUPerfTimer timer(webgpu_perf_stats.frame.work.pass_ms);
 		for (size_t i = 0; i < labels.size(); ++i) {
 			wgpuComputePassEncoderPopDebugGroup(compute.get());
 		}
@@ -412,11 +409,17 @@ void RenderingDeviceDriverWebGPU::command_end_compute_pass(CommandBufferID p_cmd
 }
 
 void RenderingDeviceDriverWebGPU::command_group_begin(CommandBufferID p_cmd_buffer) {
-	recording(*state, p_cmd_buffer).outside_pass();
+	// RD opens the next command buffer before yielding to the browser. Only
+	// graph command groups, not buffer lifetimes, bracket CPU replay within a tick.
+	auto &cmd = recording(*state, p_cmd_buffer);
+	cmd.record_start_ms = webgpu_perf_start_ms();
+	cmd.outside_pass();
 }
 
 void RenderingDeviceDriverWebGPU::command_group_end(CommandBufferID p_cmd_buffer) {
-	recording(*state, p_cmd_buffer).outside_pass();
+	auto &cmd = recording(*state, p_cmd_buffer);
+	cmd.outside_pass();
+	webgpu_perf_finish_ms(cmd.record_start_ms, webgpu_perf_stats.frame.work.record_ms);
 }
 
 void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_buffer, RenderPassID p_pass, FramebufferID p_framebuffer,
@@ -430,6 +433,7 @@ void RenderingDeviceDriverWebGPU::command_begin_render_pass(CommandBufferID p_bu
 	cmd.keep(cmd.layout);
 	cmd.subpass = 0;
 	cmd.pipeline.reset();
+	cmd.resolved_pipeline.reset();
 	cmd.scissor = cmd.viewport = cmd.area = p_area;
 	cmd.attachment_started.assign(cmd.layout->attachments.size(), false);
 	cmd.clear_values.assign(cmd.layout->attachments.size(), RenderPassClearValue{});
@@ -477,6 +481,7 @@ void RenderingDeviceDriverWebGPU::command_next_render_subpass(CommandBufferID p_
 	auto &cmd = recording(*state, p_buffer);
 	++cmd.subpass;
 	cmd.pipeline.reset();
+	cmd.resolved_pipeline.reset();
 }
 
 void RenderingDeviceDriverWebGPU::command_pipeline_barrier(CommandBufferID p_buffer, BitField<PipelineStageBits>, BitField<PipelineStageBits>,
