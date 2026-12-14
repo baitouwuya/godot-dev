@@ -45,7 +45,10 @@ void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_buff
 		capture = std::make_shared<TimestampCapture>();
 		WGPUQuerySetDescriptor desc = WGPU_QUERY_SET_DESCRIPTOR_INIT;
 		desc.type = WGPUQueryType_Timestamp;
-		desc.count = pool->capacity;
+		// emdawnwebgpu forwards WGPUPassTimestampWrites::endOfPassWriteIndex unconditionally as u32
+		// instead of mapping WGPU_QUERY_SET_INDEX_UNDEFINED to JS undefined. Reserve one extra
+		// scratch slot so beginning/end write indices stay valid (< count) and distinct.
+		desc.count = pool->capacity + 1;
 		capture->queries.reset(wgpuDeviceCreateQuerySet(state->device.get(), &desc));
 		ERR_FAIL_COND(!capture->queries);
 	}
@@ -53,6 +56,7 @@ void RenderingDeviceDriverWebGPU::command_timestamp_write(CommandBufferID p_buff
 	WGPUPassTimestampWrites writes = WGPU_PASS_TIMESTAMP_WRITES_INIT;
 	writes.querySet = capture->queries.get();
 	writes.beginningOfPassWriteIndex = p_index;
+	writes.endOfPassWriteIndex = pool->capacity;
 	WGPUComputePassDescriptor desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
 	desc.timestampWrites = &writes;
 	ComputePassEncoderHandle marker(wgpuCommandEncoderBeginComputePass(cmd.encoder.get(), &desc));
