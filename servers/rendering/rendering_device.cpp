@@ -8980,14 +8980,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 	raytracing_list = RaytracingList();
 
 	if (is_main_instance) {
-		RendererCompositorRD::preflight_rendering_method(*this);
-		String rendering_method;
-		if (OS::get_singleton()->is_hybrid_deferred()) {
-			rendering_method = "Hybrid Deferred";
-		} else if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
-			rendering_method = "Forward Mobile";
-		} else {
-			rendering_method = "Forward+";
+		const char *rendering_method = nullptr;
+		err = RendererCompositorRD::_preflight_rendering_method(*this, rendering_method);
+		if (err != OK) {
+			return err;
 		}
 
 		// Output our device version.

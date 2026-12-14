@@ -46,6 +46,20 @@
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 class RendererCompositorRD : public RendererCompositor {
+	friend class RenderingDevice;
+	friend struct RendererCompositorRDTestAccess;
+
+	using SceneRenderer = RenderingDevice::SceneRenderer;
+	enum class HybridSupport : uint8_t {
+		NOT_BUILT,
+		UNSUPPORTED,
+		SUPPORTED,
+	};
+
+	static SceneRenderer _resolve_scene_renderer(const String &p_method, bool p_mobile_available, bool p_forward_available, HybridSupport p_hybrid_support);
+	// Resolve the method before the main device reports it or opens its pipeline cache.
+	static Error _preflight_rendering_method(RenderingDevice &p_rd, const char *&r_display_name);
+
 protected:
 	UniformSetCacheRD *uniform_set_cache = nullptr;
 	FramebufferCacheRD *framebuffer_cache = nullptr;
@@ -153,9 +167,6 @@ public:
 	static Error is_viable() {
 		return OK;
 	}
-
-	// Resolve the method before the main device reports it or opens its pipeline cache.
-	static void preflight_rendering_method(const RenderingDevice &p_rd);
 
 	static RendererCompositor *_create_current() {
 		return memnew(RendererCompositorRD);

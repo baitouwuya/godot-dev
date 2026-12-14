@@ -178,8 +178,9 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	if (RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode)) {
 		const auto *scene = RSG::rasterizer->get_scene();
 		temporal_upscaler = scene->get_temporal_upscaler(scaling_3d_mode);
-		const auto capabilities = temporal_upscaler ? temporal_upscaler->get_capabilities() : RendererRD::TemporalUpscalerCapabilities();
-		if (!can_be_storage || !capabilities.supports_size(internal_size, target_size) || !capabilities.supports_viewport(render_target.is_valid() && texture_storage->render_target_get_transparent(render_target))) {
+		const bool transparent = render_target.is_valid() && texture_storage->render_target_get_transparent(render_target);
+		const auto capabilities = RendererRD::get_temporal_upscaler_viewport_capabilities(temporal_upscaler, transparent);
+		if (!can_be_storage || !capabilities.supports_size(internal_size, target_size)) {
 			WARN_PRINT_ONCE("The render buffers do not support the requested temporal upscaler. Using bilinear 3D scaling.");
 			scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 			temporal_upscaler = nullptr;

@@ -140,4 +140,15 @@ public:
 	virtual void destroy_context(TemporalUpscalerContext *p_context) = 0;
 };
 
+// A renderer opts in by providing an upscaler. Its capabilities then gate viewport use.
+inline TemporalUpscalerCapabilities get_temporal_upscaler_viewport_capabilities(const TemporalUpscaler *p_upscaler, bool p_transparent) {
+	if (p_upscaler) {
+		const auto capabilities = p_upscaler->get_capabilities();
+		if (capabilities.supports_viewport(p_transparent)) {
+			return capabilities;
+		}
+	}
+	return {};
+}
+
 } // namespace RendererRD

@@ -90,6 +90,26 @@ TEST_CASE("[FSR3] Viewport capabilities gate fallback and native-resolution use"
 	CHECK_FALSE(capabilities.supports_size(Size2i(1280, 720), Size2i(4097, 720)));
 }
 
+TEST_CASE("[FSR3] Viewport admission follows the scene provider and its capabilities") {
+	struct TestProvider final : TemporalUpscaler {
+		TemporalUpscalerCapabilities capabilities = { true, Size2i(2, 2), 4096 };
+		TemporalUpscalerCapabilities get_capabilities() const override { return capabilities; }
+		int get_jitter_phase_count(int, int) const override { return 0; }
+		Vector2 get_jitter_offset(uint64_t, int) const override { return {}; }
+		float get_mipmap_bias(int, int) const override { return 0.0f; }
+		TemporalUpscalerContext *create_context(Size2i, Size2i) override { return nullptr; }
+		void destroy_context(TemporalUpscalerContext *) override {}
+	} provider;
+
+	CHECK_FALSE(get_temporal_upscaler_viewport_capabilities(nullptr, false).supported);
+	CHECK(get_temporal_upscaler_viewport_capabilities(&provider, false).supports_size(Size2i(640, 360), Size2i(1280, 720)));
+	CHECK_FALSE(get_temporal_upscaler_viewport_capabilities(&provider, true).supported);
+	provider.capabilities.supports_transparent_viewports = true;
+	CHECK(get_temporal_upscaler_viewport_capabilities(&provider, true).supported);
+	provider.capabilities.supported = false;
+	CHECK_FALSE(get_temporal_upscaler_viewport_capabilities(&provider, false).supported);
+}
+
 TEST_CASE("[FSR3] AMD jitter phase count and Halton indices") {
 	CHECK(FSR3Frame::jitter_phase_count(1920, 1920) == 8);
 	CHECK(FSR3Frame::jitter_phase_count(1280, 1920) == 18);

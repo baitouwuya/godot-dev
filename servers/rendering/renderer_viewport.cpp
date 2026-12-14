@@ -149,8 +149,8 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 			const bool upscaler_available = p_viewport->fsr_enabled;
 			const bool uses_temporal_upscaler = RSE::scaling_3d_mode_uses_temporal_upscaler(scaling_3d_mode);
 			const auto *temporal_upscaler = uses_temporal_upscaler ? RSG::rasterizer->get_scene()->get_temporal_upscaler(scaling_3d_mode) : nullptr;
-			const RendererRD::TemporalUpscalerCapabilities capabilities = temporal_upscaler ? temporal_upscaler->get_capabilities() : RendererRD::TemporalUpscalerCapabilities();
-			if (uses_temporal_upscaler && !capabilities.supports_viewport(p_viewport->transparent_bg)) {
+			const auto capabilities = RendererRD::get_temporal_upscaler_viewport_capabilities(temporal_upscaler, p_viewport->transparent_bg);
+			if (uses_temporal_upscaler && !capabilities.supported) {
 				WARN_PRINT_ONCE("The requested temporal upscaler is unavailable for this renderer, device or transparent viewport. Using bilinear 3D scaling.");
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 			}
@@ -165,7 +165,7 @@ void RendererViewport::_configure_3d_render_buffers(Viewport *p_viewport) {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_OFF;
 			}
 
-			if (scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_OFF && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST && OS::get_singleton()->get_current_rendering_method() == "gl_compatibility") {
+			if (!uses_temporal_upscaler && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_OFF && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR && scaling_3d_mode != RSE::VIEWPORT_SCALING_3D_MODE_NEAREST && OS::get_singleton()->get_current_rendering_method() == "gl_compatibility") {
 				scaling_3d_mode = RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR;
 				WARN_PRINT_ONCE("MetalFX and FSR upscaling are not supported in the Compatibility renderer. Falling back to bilinear scaling.");
 			}

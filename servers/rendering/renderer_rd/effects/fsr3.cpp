@@ -38,7 +38,6 @@
 
 #include "core/config/project_settings.h"
 #include "core/math/math_funcs_binary.h"
-#include "core/os/os.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_accumulate_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_autogen_reactive_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_clear_uint.glsl.gen.h"
@@ -1255,12 +1254,11 @@ Error FSR3Context::upscale(const TemporalUpscalerParameters &p_params) {
 FSR3Effect::FSR3Effect() = default;
 FSR3Effect::~FSR3Effect() = default;
 
-bool FSR3Effect::is_supported() {
-	RD *rd = RD::get_singleton();
-	if (!rd || !OS::get_singleton()->is_clustered_rendering_method()) {
+bool FSR3Effect::is_device_supported(const RenderingDevice *p_rd) {
+	if (!p_rd) {
 		return false;
 	}
-	const String api = rd->get_device_api_name();
+	const String api = p_rd->get_device_api_name();
 	if (api != "Vulkan" && api != "D3D12") {
 		return false;
 	}
@@ -1268,7 +1266,7 @@ bool FSR3Effect::is_supported() {
 		const bool read_only = format.sdk == FFX_SURFACE_FORMAT_R16_SNORM || format.sdk == FFX_SURFACE_FORMAT_R32G32_FLOAT;
 		const bool has_initial_data = read_only || format.sdk == FFX_SURFACE_FORMAT_R8_UNORM || format.sdk == FFX_SURFACE_FORMAT_R32_UINT;
 		const auto usage = get_texture_usage(format.sdk, !read_only, has_initial_data);
-		if (!rd->texture_is_format_supported_for_usage(format.rd, usage)) {
+		if (!p_rd->texture_is_format_supported_for_usage(format.rd, usage)) {
 			return false;
 		}
 	}
@@ -1276,11 +1274,11 @@ bool FSR3Effect::is_supported() {
 }
 
 TemporalUpscalerCapabilities FSR3Effect::get_capabilities() const {
-	const bool supported = is_supported();
+	const RD *rd = RD::get_singleton();
 	TemporalUpscalerCapabilities caps;
-	caps.supported = supported;
+	caps.supported = is_device_supported(rd);
 	caps.minimum_render_size = MINIMUM_RENDER_SIZE;
-	caps.maximum_texture_size = supported ? int(RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURE_SIZE_2D)) : 0;
+	caps.maximum_texture_size = caps.supported ? int(rd->limit_get(RD::LIMIT_MAX_TEXTURE_SIZE_2D)) : 0;
 	caps.wants_opaque_color_for_reactivity = true;
 	return caps;
 }

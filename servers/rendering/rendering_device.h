@@ -80,6 +80,16 @@ public:
 	typedef void (*InvalidationCallback)(void *);
 
 private:
+	friend class RendererCompositorRD;
+
+	enum class SceneRenderer : uint8_t {
+		NONE,
+		FORWARD_PLUS,
+		MOBILE,
+		HYBRID_DEFERRED,
+	};
+	SceneRenderer scene_renderer = SceneRenderer::NONE;
+
 	static RenderingDevice *singleton;
 
 	RenderingContextDriver *context = nullptr;

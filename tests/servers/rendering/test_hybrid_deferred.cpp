@@ -40,6 +40,7 @@ TEST_FORCE_LINK(test_hybrid_deferred)
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_device_preflight.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/radiance_gi.h"
+#include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 
 namespace RendererRD {
 
@@ -76,6 +77,15 @@ struct RadianceCacheTestAccess {
 };
 
 } // namespace RendererRD
+
+struct RendererCompositorRDTestAccess {
+	using SceneRenderer = RendererCompositorRD::SceneRenderer;
+	using HybridSupport = RendererCompositorRD::HybridSupport;
+
+	static SceneRenderer resolve(const String &p_method, bool p_mobile_available, bool p_forward_available, HybridSupport p_hybrid_support) {
+		return RendererCompositorRD::_resolve_scene_renderer(p_method, p_mobile_available, p_forward_available, p_hybrid_support);
+	}
+};
 
 namespace TestHybridDeferred {
 
@@ -380,6 +390,23 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
 	device.api = "WebGPU";
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("unsupported RenderingDevice API 'WebGPU'"));
+}
+
+TEST_CASE("[HybridDeferred] RD renderer selection preserves fallback order and detects no usable renderer") {
+	using Access = RendererCompositorRDTestAccess;
+	using Renderer = Access::SceneRenderer;
+	using Support = Access::HybridSupport;
+	const String hybrid = OS::RENDERING_METHOD_HYBRID_DEFERRED;
+
+	CHECK(Access::resolve("mobile", true, false, Support::NOT_BUILT) == Renderer::MOBILE);
+	CHECK(Access::resolve("mobile", false, true, Support::NOT_BUILT) == Renderer::FORWARD_PLUS);
+	CHECK(Access::resolve("forward_plus", true, false, Support::NOT_BUILT) == Renderer::MOBILE);
+	CHECK(Access::resolve("forward_plus", false, false, Support::NOT_BUILT) == Renderer::NONE);
+	CHECK(Access::resolve(hybrid, false, false, Support::NOT_BUILT) == Renderer::NONE);
+	CHECK(Access::resolve(hybrid, true, true, Support::SUPPORTED) == Renderer::HYBRID_DEFERRED);
+	CHECK(Access::resolve(hybrid, true, true, Support::NOT_BUILT) == Renderer::FORWARD_PLUS);
+	CHECK(Access::resolve(hybrid, true, true, Support::UNSUPPORTED) == Renderer::MOBILE);
+	CHECK(Access::resolve(hybrid, false, true, Support::UNSUPPORTED) == Renderer::FORWARD_PLUS);
 }
 
 TEST_CASE("[HybridDeferred] Reverse-Z reconstruction and previous view projection") {

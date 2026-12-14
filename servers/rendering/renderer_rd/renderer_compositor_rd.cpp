@@ -323,41 +323,71 @@ void RendererCompositorRD::set_boot_image_with_stretch(const Ref<Image> &p_image
 
 RendererCompositorRD *RendererCompositorRD::singleton = nullptr;
 
-void RendererCompositorRD::preflight_rendering_method(const RenderingDevice &p_rd) {
+RendererCompositorRD::SceneRenderer RendererCompositorRD::_resolve_scene_renderer(const String &p_method, bool p_mobile_available, bool p_forward_available, HybridSupport p_hybrid_support) {
+	const SceneRenderer mobile_fallback = p_mobile_available ? SceneRenderer::MOBILE : SceneRenderer::NONE;
+	if ((p_method == "mobile" && p_mobile_available) || !p_forward_available) {
+		return mobile_fallback;
+	}
+
+	if (p_method == OS::RENDERING_METHOD_HYBRID_DEFERRED) {
+		if (p_hybrid_support == HybridSupport::SUPPORTED) {
+			return SceneRenderer::HYBRID_DEFERRED;
+		}
+		// Preserve the preference for Mobile when a compiled Hybrid Deferred renderer fails device preflight.
+		if (p_hybrid_support == HybridSupport::UNSUPPORTED && p_mobile_available) {
+			return SceneRenderer::MOBILE;
+		}
+	}
+	return SceneRenderer::FORWARD_PLUS;
+}
+
+Error RendererCompositorRD::_preflight_rendering_method(RenderingDevice &p_rd, const char *&r_display_name) {
 	OS *os = OS::get_singleton();
 	const String method = os->get_current_rendering_method();
 #ifdef MOBILE_RD_ENABLED
-	if (method == "mobile") {
-		return;
-	}
+	constexpr bool mobile_available = true;
+#else
+	constexpr bool mobile_available = false;
 #endif
-
 	String reason = "the requested renderer is not available in this build";
-	String fallback;
-#ifdef MOBILE_RD_ENABLED
-	fallback = "mobile";
-#endif
+	HybridSupport hybrid_support = HybridSupport::NOT_BUILT;
 #ifdef FORWARD_RD_ENABLED
 	const uint64_t textures = p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE);
-	if (textures < 48) {
+	const bool forward_available = textures >= 48;
+	if (!forward_available) {
 		reason = vformat("clustered rendering requires 48 textures per stage, found %d", textures);
-	} else if (method == "forward_plus") {
-		return;
-	} else if (os->is_hybrid_deferred() && OS::is_hybrid_deferred_build_enabled()) {
+	} else if (method == OS::RENDERING_METHOD_HYBRID_DEFERRED && OS::is_hybrid_deferred_build_enabled()) {
 		reason = RendererRD::HybridDeferredRD::get_unsupported_reason(p_rd);
-		if (reason.is_empty()) {
-			return;
-		}
-		if (fallback.is_empty()) {
-			fallback = "forward_plus";
-		}
-	} else {
-		fallback = "forward_plus";
+		hybrid_support = reason.is_empty() ? HybridSupport::SUPPORTED : HybridSupport::UNSUPPORTED;
 	}
+#else
+	constexpr bool forward_available = false;
 #endif
-	ERR_FAIL_COND_MSG(fallback.is_empty(), vformat("Cannot use '%s': %s. No compatible RD renderer is compiled.", method, reason));
-	WARN_PRINT(vformat("Cannot use '%s': %s. Falling back to '%s'.", method, reason, fallback));
-	os->set_current_rendering_method(fallback, OS::RENDERING_SOURCE_FALLBACK);
+
+	p_rd.scene_renderer = _resolve_scene_renderer(method, mobile_available, forward_available, hybrid_support);
+	const char *effective_method;
+	switch (p_rd.scene_renderer) {
+		case SceneRenderer::FORWARD_PLUS:
+			effective_method = "forward_plus";
+			r_display_name = "Forward+";
+			break;
+		case SceneRenderer::MOBILE:
+			effective_method = "mobile";
+			r_display_name = "Forward Mobile";
+			break;
+		case SceneRenderer::HYBRID_DEFERRED:
+			effective_method = OS::RENDERING_METHOD_HYBRID_DEFERRED;
+			r_display_name = "Hybrid Deferred";
+			break;
+		case SceneRenderer::NONE:
+		default:
+			ERR_FAIL_V_MSG(ERR_UNAVAILABLE, vformat("Cannot use '%s': %s. No compatible RD renderer is available.", method, reason));
+	}
+	if (method != effective_method) {
+		WARN_PRINT(vformat("Cannot use '%s': %s. Falling back to '%s'.", method, reason, effective_method));
+		os->set_current_rendering_method(effective_method, OS::RENDERING_SOURCE_FALLBACK);
+	}
+	return OK;
 }
 
 RendererCompositorRD::RendererCompositorRD() {
@@ -418,20 +448,24 @@ RendererCompositorRD::RendererCompositorRD() {
 	canvas = memnew(RendererCanvasRenderRD());
 	texture_storage->_tex_blit_shader_initialize();
 
-	// Preflight chose the method before building shaders or naming the pipeline cache.
 	using namespace RendererSceneRenderImplementation;
+	switch (RD::get_singleton()->scene_renderer) {
 #ifdef FORWARD_RD_ENABLED
-	if (OS::get_singleton()->is_clustered_rendering_method() && RD::get_singleton()->limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) >= 48) {
-		using Mode = RenderForwardClustered::RenderingMode;
-		const Mode mode = OS::get_singleton()->is_hybrid_deferred() ? Mode::HYBRID_DEFERRED : Mode::FORWARD_PLUS;
-		scene = memnew(RenderForwardClustered(mode));
-	}
+		case SceneRenderer::FORWARD_PLUS:
+			scene = memnew(RenderForwardClustered(RenderForwardClustered::RenderingMode::FORWARD_PLUS));
+			break;
+		case SceneRenderer::HYBRID_DEFERRED:
+			scene = memnew(RenderForwardClustered(RenderForwardClustered::RenderingMode::HYBRID_DEFERRED));
+			break;
 #endif
 #ifdef MOBILE_RD_ENABLED
-	if (OS::get_singleton()->get_current_rendering_method() == "mobile") {
-		scene = memnew(RenderForwardMobile());
-	}
+		case SceneRenderer::MOBILE:
+			scene = memnew(RenderForwardMobile());
+			break;
 #endif
+		default:
+			break;
+	}
 
 	ERR_FAIL_NULL_MSG(scene, "No RendererSceneRenderRDs available.");
 	scene->init();

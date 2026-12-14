@@ -36,6 +36,8 @@
 
 #include "core/object/ref_counted.h"
 
+class RenderingDevice;
+
 namespace RendererRD {
 
 class FSR3Effect;
@@ -65,7 +67,7 @@ class FSR3Effect final : public TemporalUpscaler {
 public:
 	FSR3Effect();
 	~FSR3Effect() override;
-	static bool is_supported();
+	static bool is_device_supported(const RenderingDevice *p_rd);
 	TemporalUpscalerCapabilities get_capabilities() const override;
 	int get_jitter_phase_count(int p_render_width, int p_target_width) const override;
 	Vector2 get_jitter_offset(uint64_t p_frame, int p_phase_count) const override;
