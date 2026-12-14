@@ -553,6 +553,11 @@ enum ViewportMSAA {
 	VIEWPORT_MSAA_MAX,
 };
 
+// Pass the effective scaling mode after renderer and size fallbacks.
+constexpr ViewportMSAA viewport_msaa_3d_for_scaling_mode(ViewportScaling3DMode p_mode, ViewportMSAA p_msaa) {
+	return scaling_3d_mode_type(p_mode) == VIEWPORT_SCALING_3D_TYPE_TEMPORAL ? VIEWPORT_MSAA_DISABLED : p_msaa;
+}
+
 enum ViewportScreenSpaceAA {
 	VIEWPORT_SCREEN_SPACE_AA_DISABLED,
 	VIEWPORT_SCREEN_SPACE_AA_FXAA,

@@ -52,7 +52,9 @@ layout(location = 0) in vec2 viewport_uv;
 layout(location = 0) out vec4 diffuse_transmittance;
 layout(location = 1) out vec4 specular_metallic;
 layout(location = 2) out vec4 motion_coverage;
+#ifdef WRITE_RADIANCE
 layout(location = 3) out vec4 scene_radiance;
+#endif
 #else
 layout(location = 0) out vec4 color_out;
 #ifdef MODE_SEPARATE_SPECULAR
@@ -98,13 +100,16 @@ struct Metadata {
 layout(set = 2, binding = 7, std430) restrict readonly buffer MetadataTable {
 	Metadata data[];
 } metadata;
+#ifdef WRITE_RADIANCE
 layout(set = 2, binding = 8) uniform texture2D radiance_diffuse;
 layout(set = 2, binding = 9) uniform texture2D radiance_specular;
 layout(set = 2, binding = 10) uniform utexture2D radiance_geometry;
+#endif
+
+#define scene_data scene_data_block.data
 
 void main() {
 	ivec2 pixel = ivec2(gl_FragCoord.xy);
-	SceneData scene_data = scene_data_block.data;
 	// Viewport-local pixel centers for the projection; absolute texels for the
 	// render buffers. The corrected inverse already includes jitter and Y flip.
 #ifdef USE_MULTIVIEW
@@ -134,7 +139,9 @@ void main() {
 		motion_coverage = vec4(0.0);
 		diffuse_transmittance = vec4(0.0);
 		specular_metallic = vec4(0.0);
+#ifdef WRITE_RADIANCE
 		scene_radiance = vec4(0.0);
+#endif
 		return;
 #else
 		// Preserve BG_KEEP, clear color and the upscaler's velocity sentinel.
@@ -143,6 +150,7 @@ void main() {
 #endif
 	}
 
+	Metadata selected = metadata.data[instance_index];
 	vec3 albedo;
 	float metallic;
 	gbuffer_unpack_albedo_metallic(FETCH(rt_albedo), albedo, metallic);
@@ -167,10 +175,10 @@ void main() {
 	vec3 feedback_indirect = vec3(0.0);
 	vec4 gi_diffuse = vec4(0.0);
 	vec4 gi_specular = vec4(0.0);
-	if ((params.flags & LIGHTING_RADIANCE) != 0u) {
+#ifdef WRITE_RADIANCE
+	{
 		ivec2 full_size = textureSize(radiance_geometry, 0);
 		ivec2 sig_size = textureSize(radiance_diffuse, 0);
-		Metadata selected = metadata.data[instance_index];
 		uvec2 expected_id = uvec2(selected.instance_id_low, selected.instance_id_high);
 		bool full_rate = all(equal(sig_size, full_size));
 		bool exact_receiver = false;
@@ -212,7 +220,6 @@ void main() {
 					(selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u, world_normal, vertex, viewport_uv, viewport_pixel,
 					inv_proj, h.w, roughness, gi_diffuse, gi_specular, spec_supported);
 		}
-#ifdef WRITE_RADIANCE
 		// Integration already tried both the four-ray fallback and the face
 		// cache for an exact receiver. Repeating them cannot add support.
 		// Keep full-res deferred shading free of per-pixel DDA raymarching
@@ -224,15 +231,15 @@ void main() {
 			vec3 receiver_n = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
 			gi_diffuse = hybrid_receiver_irradiance(world, receiver_n);
 		}
-#endif
 	}
+#endif
 #include "../clustered_lighting_inc.glsl"
 
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
 	vec3 diffuse = (diffuse_light * albedo * ao + ambient_light) * (1.0 - metallic);
 	vec3 emission = FETCH(rt_emission).rgb;
 	vec3 reflected = (direct_specular_light * ao + indirect_specular_light) * fog.a;
-#if defined(MULTISAMPLED) || defined(WRITE_RADIANCE)
+#ifdef WRITE_RADIANCE
 	// Match cache transport, without camera specular, fog or display gain.
 	vec3 reflectance = gi_transport_reflectance(albedo, metallic, specular, roughness);
 	vec3 recursive = gi_recursive_reflectance(reflectance, hybrid_cache.bounce_intensity);

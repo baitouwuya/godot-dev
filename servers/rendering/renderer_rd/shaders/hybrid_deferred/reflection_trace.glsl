@@ -68,18 +68,20 @@ void main() {
 		if (roughness > GI_MIRROR_ROUGHNESS && (parity & 1u) != 0u && gi_has_owner(surface) &&
 				!gi_dynamic(surface) && gi.state.y != 0u) {
 			vec2 motion = texelFetch(velocity, pixel, 0).xy;
-			vec2 uv = gi_previous_uv(pixel, motion);
-			ivec2 prev = gi_previous_pixel(uv, scale);
-			ivec2 prev_sig = prev / scale;
-			if (gi_inside(prev) && all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5))) &&
-					((uint(prev_sig.x + prev_sig.y) ^ gi.state.z) & 1u) != 0u) {
-				uvec4 old = texelFetch(previous_geometry, prev, 0);
-				bool depth_motion;
-				if (gi_broad_weight(gi_roughness(old)) < 1.0 && gi_same_lobe(roughness, gi_roughness(old)) &&
-						gi_reprojection_valid(pixel, surface, uv, prev, old, previous_geometry, depth_motion)) {
-					imageStore(reflection, sig_pixel, vec4(0.0));
-					imageStore(hit_distance, sig_pixel, vec4(GI_SKIPPED_RAY));
-					return;
+			if (all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5)))) {
+				vec2 uv = gi_previous_uv(pixel, motion);
+				ivec2 prev = gi_previous_pixel(uv, scale);
+				ivec2 prev_sig = prev / scale;
+				if (gi_inside(prev) && ((uint(prev_sig.x + prev_sig.y) ^ gi.state.z) & 1u) != 0u) {
+					uvec4 old = texelFetch(previous_geometry, prev, 0);
+					float old_roughness = gi_roughness(old);
+					bool depth_motion;
+					if (gi_broad_weight(old_roughness) < 1.0 && gi_same_lobe(roughness, old_roughness) &&
+							gi_reprojection_valid(pixel, surface, uv, prev, old, previous_geometry, depth_motion)) {
+						imageStore(reflection, sig_pixel, vec4(0.0));
+						imageStore(hit_distance, sig_pixel, vec4(GI_SKIPPED_RAY));
+						return;
+					}
 				}
 			}
 		}

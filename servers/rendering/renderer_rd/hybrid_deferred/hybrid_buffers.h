@@ -122,7 +122,6 @@ private:
 	// Multiview draws share one instance stream and thus one metadata table.
 	LocalVector<HybridGPU::Metadata> metadata_staging;
 	RID metadata;
-	RID empty_geometry;
 	uint32_t metadata_capacity = 0;
 	uint32_t metadata_count = 0;
 
@@ -150,7 +149,6 @@ public:
 	void commit_history(uint32_t p_view);
 	void invalidate_history();
 	void invalidate_history(uint32_t p_view) { views[p_view].history_valid = false; }
-	RID get_empty_geometry() const { return empty_geometry; }
 	HybridGPU::Metadata *begin_metadata(uint32_t p_count);
 	bool upload_metadata();
 	RID get_metadata_buffer() const { return metadata; }

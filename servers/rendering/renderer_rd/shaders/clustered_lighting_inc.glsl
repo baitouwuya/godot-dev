@@ -1,7 +1,7 @@
 // Shared material-space accumulators, environment, cascades and clustered lights.
 // Only the source of the instance mask/flags differs between the two passes.
 #ifdef DEFERRED_DIRECT
-#define CLUSTERED_INSTANCE metadata.data[instance_index]
+#define CLUSTERED_INSTANCE selected
 #else
 #define CLUSTERED_INSTANCE instances.data[instance_index]
 #endif

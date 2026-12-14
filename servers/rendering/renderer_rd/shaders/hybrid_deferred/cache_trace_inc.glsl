@@ -311,24 +311,26 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 					measured = value.a;
 					radiance = value.rgb * measured;
 					if (c < 3) {
-						vec3 edge = abs(p / cache_pitch(c) - vec3(cache_frame.origin[c].xyz) - 32.0);
-						float fade = smoothstep(28.0, 32.0, max(edge.x, max(edge.y, edge.z)));
+						vec3 edge = abs(p / pitch - vec3(cache_frame.origin[c].xyz) - 32.0);
+						float edge_distance = max(edge.x, max(edge.y, edge.z));
 						ivec3 coarse_cell = cell >> 1;
-						if ((fade > 0.0 || measured == 0.0) && all(lessThan(uvec3(coarse_cell - cache_frame.origin[c + 1].xyz), uvec3(64)))) {
+						if ((measured == 0.0 || edge_distance > 28.0) && all(lessThan(uvec3(coarse_cell - cache_frame.origin[c + 1].xyz), uvec3(64)))) {
 							ivec3 coarse = cache_address(coarse_cell, c + 1) + ivec3(second ? 64 : 0, 0, 0);
 							uvec4 parent = texelFetch(cache_surface, coarse, 0);
 							uint plane = parent.w >> 16u;
 							// A parallel surface elsewhere in the parent voxel is not
 							// the hit. Require agreement within the two offset quanta.
-							vec3 local_hit = (start + min(hit_a, hit_b) * ray) / (2.0 * pitch) - vec3(coarse_cell) - 0.5;
-							vec3 parent_n = cache_plane_normal(plane);
-							if (plane != 0u && dot(parent_n, ray) < 0.0 && dot(parent_n, n) > 0.85 &&
-									abs(dot(parent_n, local_hit) - cache_plane_offset(plane)) <= 0.75 / 32.0) {
-								vec4 coarse_value = cache_outgoing(coarse, parent);
-								// A compatible resident parent can supply an unlit fine face.
-								float blend = measured > 0.0 ? fade : 1.0;
-								radiance = mix(radiance, coarse_value.rgb, blend * coarse_value.a);
-								measured = max(measured, coarse_value.a);
+							if (plane != 0u) {
+								vec3 parent_n = cache_plane_normal(plane);
+								vec3 local_hit = (start + min(hit_a, hit_b) * ray) / (2.0 * pitch) - vec3(coarse_cell) - 0.5;
+								if (dot(parent_n, ray) < 0.0 && dot(parent_n, n) > 0.85 &&
+										abs(dot(parent_n, local_hit) - cache_plane_offset(plane)) <= 0.75 / 32.0) {
+									vec4 coarse_value = cache_outgoing(coarse, parent);
+									// A compatible resident parent can supply an unlit fine face.
+									float blend = measured > 0.0 ? smoothstep(28.0, 32.0, edge_distance) : 1.0;
+									radiance = mix(radiance, coarse_value.rgb, blend * coarse_value.a);
+									measured = max(measured, coarse_value.a);
+								}
 							}
 						}
 					}

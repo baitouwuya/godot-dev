@@ -85,8 +85,9 @@ void main() {
 	if (slot > 0u && slot <= 16u) {
 		uvec3 local = p & 7u;
 		uint v = ((slot - 1u) * 2u + side) * 512u + local.x + 8u * local.y + 64u * local.z;
-		uint count = min(capture_data.voxels[v].count, CACHE_MAX_RECORDS);
-		uint head = capture_data.voxels[v].spill_head;
+		uvec2 header = capture_data.headers[v];
+		uint count = min(header.x, CACHE_MAX_RECORDS);
+		uint head = header.y;
 		uint mask;
 		// One signed bin can contain both a wall and its trim. Packed
 		// shading-normal order must not let one fragment replace a whole
@@ -114,7 +115,7 @@ void main() {
 			uvec4 majority = uvec4(0u);
 			uint majority_layers = 0u;
 			uint support = 0u;
-			head = capture_data.voxels[v].spill_head;
+			head = header.y;
 			for (uint i = 0u; i < count; ++i) {
 				uvec4 record = read_record(v, i, head, mask);
 				if ((record.w >> 16u) == candidate && (record.y >> 24u) == 255u) {

@@ -185,7 +185,12 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 			temporal_upscaler = nullptr;
 		}
 	}
-	msaa_3d = get_nearest_supported_msaa_3d(p_config->get_msaa_3d(), can_be_storage);
+	const RSE::ViewportMSAA requested_msaa = p_config->get_msaa_3d();
+	const RSE::ViewportMSAA effective_msaa = RSE::viewport_msaa_3d_for_scaling_mode(scaling_3d_mode, requested_msaa);
+	if (effective_msaa != requested_msaa) {
+		WARN_PRINT_ONCE("Temporal 3D upscaling applies its own anti-aliasing. Disabling 3D MSAA internally.");
+	}
+	msaa_3d = get_nearest_supported_msaa_3d(effective_msaa, can_be_storage);
 	screen_space_aa = p_config->get_screen_space_aa();
 
 	fsr_sharpness = p_config->get_fsr_sharpness();

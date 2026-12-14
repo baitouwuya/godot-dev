@@ -50,7 +50,6 @@ static_assert(offsetof(Metadata, instance_id_high) == 8 && offsetof(Metadata, fl
 // LightingPushConstant::flags, mirrored in lighting_push_inc.glsl. Missing
 // cluster information must leave the corresponding loop enabled.
 enum LightingFlags : uint32_t {
-	LIGHTING_RADIANCE = 1u << 0,
 	LIGHTING_NO_OMNI = 1u << 1,
 	LIGHTING_NO_SPOT = 1u << 2,
 	LIGHTING_NO_PROBES = 1u << 3,
@@ -103,16 +102,19 @@ static_assert(offsetof(RadianceGIUniforms, region) == 320 && offsetof(RadianceGI
 
 // World cache: std430 capture, work and light buffers. All packed fields are
 // unsigned, including the two half-float pairs storing scene-linear emission.
-struct alignas(16) CacheVoxel {
+struct alignas(8) CacheVoxelHeader {
 	uint32_t count;
 	uint32_t spill_head;
-	uint32_t pad[2];
+};
+static_assert(sizeof(CacheVoxelHeader) == 8 && alignof(CacheVoxelHeader) == 8);
+static_assert(offsetof(CacheVoxelHeader, count) == 0 && offsetof(CacheVoxelHeader, spill_head) == 4);
+
+struct alignas(16) CacheVoxel {
 	uint32_t records[16][4];
 	uint32_t record_layers[16];
 };
-static_assert(sizeof(CacheVoxel) == 336 && alignof(CacheVoxel) == 16);
-static_assert(offsetof(CacheVoxel, count) == 0 && offsetof(CacheVoxel, spill_head) == 4);
-static_assert(offsetof(CacheVoxel, records) == 16 && offsetof(CacheVoxel, record_layers) == 272);
+static_assert(sizeof(CacheVoxel) == 320 && alignof(CacheVoxel) == 16);
+static_assert(offsetof(CacheVoxel, records) == 0 && offsetof(CacheVoxel, record_layers) == 256);
 
 // Spill entries are immutable once rasterization ends. The per-brick pool
 // prevents pathological overdraw in one capture from starving the other 15.
@@ -127,12 +129,16 @@ static_assert(sizeof(CacheSpill) == 32 && offsetof(CacheSpill, next) == 20);
 struct alignas(16) CacheCapture {
 	uint32_t diagnostics[4];
 	uint32_t spill_counts[16];
-	CacheVoxel voxels[16 * 512 * 2]; // Each cell has two signed surface records.
+	// One contiguous clear resets every count and list head before capture.
+	// The consumers only read payload written by this capture.
+	CacheVoxelHeader headers[16 * 512 * 2]; // Two signed surface bins per cell.
+	CacheVoxel voxels[16 * 512 * 2];
 	CacheSpill spill[16 * 4096];
 };
-static_assert(sizeof(CacheCapture) == 80 + 16384 * 336 + 65536 * 32 && alignof(CacheCapture) == 16);
-static_assert(offsetof(CacheCapture, diagnostics) == 0 && offsetof(CacheCapture, voxels) == 80);
-static_assert(offsetof(CacheCapture, spill) == 80 + 16384 * 336);
+static_assert(sizeof(CacheCapture) == 80 + 16384 * (8 + 320) + 65536 * 32 && alignof(CacheCapture) == 16);
+static_assert(offsetof(CacheCapture, diagnostics) == 0 && offsetof(CacheCapture, headers) == 80);
+static_assert(offsetof(CacheCapture, voxels) == 80 + 16384 * 8);
+static_assert(offsetof(CacheCapture, spill) == 80 + 16384 * (8 + 320));
 
 struct alignas(16) CacheLight {
 	float position_range[4];

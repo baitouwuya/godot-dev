@@ -2013,7 +2013,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RendererRD::RadianceCache *world_cache = hybrid_deferred && !is_reflection_probe ? hybrid_deferred->get_world_cache(rb) : nullptr;
 	if (world_cache) {
 		pass_timestamp("Hybrid Radiance Cache Capture");
-		if (!world_cache->begin_capture(get_scene_pass())) {
+		const RID records = hybrid_deferred->begin_cache_capture(*world_cache, get_scene_pass());
+		if (records.is_null()) {
 			world_cache = nullptr;
 		} else if (!world_cache->get_captures().is_empty()) {
 			PagedArrayPool<RenderGeometryInstance *> pool;
@@ -2028,7 +2029,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					}
 				}
 				if (instances.size()) {
-					_render_volume(Vector3i(slot, capture.dominant_only, 0), Vector3i(8, 8, 8), capture.bounds, instances, RID(), RID(), RID(), RID(), 1.0f, world_cache->get_records());
+					_render_volume(Vector3i(slot, capture.dominant_only, 0), Vector3i(8, 8, 8), capture.bounds, instances, RID(), RID(), RID(), RID(), 1.0f, records);
 				}
 				slot++;
 			}

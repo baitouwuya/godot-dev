@@ -1,5 +1,4 @@
 // HybridGPU::LightingFlags. Independent of material specialization bits.
-const uint LIGHTING_RADIANCE = 1u << 0u;
 const uint LIGHTING_NO_OMNI = 1u << 1u;
 const uint LIGHTING_NO_SPOT = 1u << 2u;
 const uint LIGHTING_NO_PROBES = 1u << 3u;

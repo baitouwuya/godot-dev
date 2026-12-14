@@ -34,6 +34,7 @@
 
 #include "core/config/engine.h"
 #include "core/object/callable_mp.h"
+#include "core/templates/sort_array.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/cache_bounce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/cache_commit.glsl.gen.h"
@@ -110,7 +111,7 @@ void RadianceCache::free(Kernels *p_kernels) {
 
 RadianceCache::~RadianceCache() {
 	// The occupancy parent owns its per-mip views. Uniform sets depend on their RIDs.
-	for (RID id : { surface, layers, occupancy, radiance, records, work, lights, direct, staging, frame_buffer }) {
+	for (RID id : { surface, layers, occupancy, radiance, work, lights, direct, staging, frame_buffer }) {
 		if (id.is_valid()) {
 			RD::get_singleton()->free_rid(id);
 		}
@@ -141,13 +142,12 @@ bool RadianceCache::allocate() {
 		mips[i] = rd->texture_create_shared_from_slice(RD::TextureView(), occupancy, 0, i, 1, RD::TEXTURE_SLICE_3D);
 		ERR_FAIL_COND_V(mips[i].is_null(), false);
 	}
-	records = rd->storage_buffer_create(sizeof(HybridGPU::CacheCapture));
 	work = rd->storage_buffer_create(sizeof(jobs));
 	const uint32_t brick_buffer_bytes = 2 * RELIGHT_BUDGET * BRICK * BRICK * BRICK * sizeof(HybridGPU::CacheIrradiance);
 	direct = rd->storage_buffer_create(brick_buffer_bytes);
 	staging = rd->storage_buffer_create(2 * brick_buffer_bytes);
 	frame_buffer = rd->uniform_buffer_create(sizeof(uniforms));
-	return records.is_valid() && work.is_valid() && direct.is_valid() && staging.is_valid() && frame_buffer.is_valid();
+	return work.is_valid() && direct.is_valid() && staging.is_valid() && frame_buffer.is_valid();
 }
 
 static uint32_t brick_index(const Vector3i &p_world, int p_cascade) {
@@ -326,11 +326,16 @@ void RadianceCache::submit(RendererSceneRender::WorldRegionResult &&p_result, ui
 	rebuild_occupancy = false;
 }
 
-bool RadianceCache::begin_capture(uint64_t p_pass) {
+bool RadianceCache::begin_capture(uint64_t p_pass, RID p_records) {
 	if (!query_pass || p_pass != query_pass) {
 		return false;
 	}
 	query_pass = 0;
+	if (p_records.is_null()) {
+		pending.geometry.clear();
+		_reset_history();
+		return false;
+	}
 	if (allocation_failed || (frame == 0 && !allocate())) {
 		allocation_failed = true;
 		pending.geometry.clear();
@@ -338,7 +343,8 @@ bool RadianceCache::begin_capture(uint64_t p_pass) {
 	}
 	frame++;
 	_schedule_brick_jobs();
-	if (!captures.is_empty() && RD::get_singleton()->buffer_clear(records, 0, offsetof(HybridGPU::CacheCapture, spill)) != OK) {
+	// Clear only the diagnostics, allocation counters and list heads.
+	if (!captures.is_empty() && RD::get_singleton()->buffer_clear(p_records, 0, offsetof(HybridGPU::CacheCapture, voxels)) != OK) {
 		pending.geometry.clear();
 		_reset_history();
 		return false;
@@ -373,14 +379,17 @@ void RadianceCache::_schedule_brick_jobs() {
 			dirty.push_back((b.dirty_since << 15) | (priority << 11) | i);
 		}
 	}
-	// Oldest first to avoid starvation under continuous deformation.
-	dirty.sort();
+	// Only the admitted tickets need to be sorted. Keep their exact order
+	// (oldest first, then priority and physical slot) across capture budgets.
+	const uint32_t capture_count = MIN(dirty.size(), uint32_t(CAPTURE_BUDGET));
+	if (dirty.size() > capture_count) {
+		SortArray<uint64_t>().partial_sort(0, dirty.size(), capture_count, dirty.ptr());
+	} else {
+		dirty.sort();
+	}
 	uint32_t count = 0;
-	for (uint64_t ticket : dirty) {
-		const uint32_t i = ticket & (BRICKS - 1);
-		if (captures.size() == CAPTURE_BUDGET) {
-			break;
-		}
+	for (uint32_t slot = 0; slot < capture_count; slot++) {
+		const uint32_t i = dirty[slot] & (BRICKS - 1);
 		const float size = BRICK * BASE_PITCH * (1 << (i / 512));
 		Brick &b = bricks[i];
 		b.dirty_since = 0;
@@ -480,6 +489,13 @@ void RadianceCache::_reset_history() {
 	// stale torus contents. Retry a complete invalidation without reallocating.
 	ready = false;
 	scenario = RID();
+}
+
+void RadianceCache::_capture_readback(const PackedByteArray &p_bytes, ObjectID p_cache_id, const PackedInt32Array &p_tickets) {
+	// The viewport can release its cache while this copy is in flight.
+	if (RadianceCache *cache = Object::cast_to<RadianceCache>(ObjectDB::get_instance(p_cache_id))) {
+		cache->overflow(p_bytes, p_tickets);
+	}
 }
 
 void RadianceCache::overflow(const PackedByteArray &p_bytes, const PackedInt32Array &p_tickets) {
@@ -618,7 +634,7 @@ RID RadianceCache::setup_sky(RID p_environment, RID p_sky, const Color &p_backgr
 	return sky_radiance.is_valid() ? sky_radiance : TextureStorage::get_singleton()->texture_rd_get_default(p_array ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
 }
 
-void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_environment, RID p_sky, const Color &p_background, float p_exposure) {
+void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_records, RID p_environment, RID p_sky, const Color &p_background, float p_exposure) {
 	pending.geometry.clear();
 	RD *rd = RD::get_singleton();
 	UniformSetCacheRD *sets = UniformSetCacheRD::get_singleton();
@@ -657,7 +673,7 @@ void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_environment, RI
 			tickets.push_back(capture.brick);
 			tickets.push_back(bricks[capture.brick].generation);
 		}
-		if (rd->buffer_get_data_async(records, callable_mp(this, &RadianceCache::overflow).bind(tickets), 0, 16) != OK) {
+		if (rd->buffer_get_data_async(p_records, callable_mp_static(&RadianceCache::_capture_readback).bind(get_instance_id(), tickets), 0, 16) != OK) {
 			WARN_PRINT_ONCE("Radiance overflow readback unavailable; bounded fallback remains enabled.");
 		}
 	}
@@ -671,7 +687,7 @@ void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_environment, RI
 	RID mip_sets[4];
 	if (updates) {
 		RD::Uniform reduce_frame_uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, frame_buffer);
-		reduce = sets->get_cache(shaders[Kernels::REDUCE], 0, storage(0, records), storage(1, work), image(2, surface), image(3, layers), image(4, radiance), reduce_frame_uniform);
+		reduce = sets->get_cache(shaders[Kernels::REDUCE], 0, storage(0, p_records), storage(1, work), image(2, surface), image(3, layers), image(4, radiance), reduce_frame_uniform);
 		for (int level = 0; level < 4; level++) {
 			mip_sets[level] = sets->get_cache(shaders[Kernels::OCCUPANCY], 0, texture(0, level ? mips[level - 1] : surface), image(1, mips[level]), storage(2, work));
 			if (mip_sets[level].is_null()) {

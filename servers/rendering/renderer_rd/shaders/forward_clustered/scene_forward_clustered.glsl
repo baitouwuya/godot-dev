@@ -1660,7 +1660,7 @@ void fragment_shader(in SceneData scene_data) {
 		// Store the transport coefficient while the full material is available.
 		vec3 reflectance = gi_transport_reflectance(albedo, metallic, specular, roughness);
 		uvec4 record = uvec4(packUnorm4x8(vec4(sqrt(reflectance), metallic)), packUnorm4x8(vec4(n * 0.5 + 0.5, alpha)), packHalf2x16(hdr.rg), packHalf2x16(vec2(hdr.b, 0.0)) | (plane << 16u));
-		uint slot = atomicAdd(capture_data.voxels[v].count, 1u);
+		uint slot = atomicAdd(capture_data.headers[v].x, 1u);
 		if (slot < 16u) {
 			capture_data.voxels[v].records[slot] = record;
 			capture_data.voxels[v].record_layers[slot] = instances.data[instance_index].layer_mask;
@@ -1670,7 +1670,7 @@ void fragment_shader(in SceneData scene_data) {
 			uint id = atomicAdd(capture_data.spill_counts[brick], 1u);
 			if (slot < CACHE_MAX_RECORDS && id < CACHE_SPILL_PER_BRICK) {
 				uint index = brick * CACHE_SPILL_PER_BRICK + id;
-				uint previous = atomicExchange(capture_data.voxels[v].spill_head, index + 1u);
+				uint previous = atomicExchange(capture_data.headers[v].y, index + 1u);
 				capture_data.spill[index] = CacheSpill(record, instances.data[instance_index].layer_mask, previous);
 			} else {
 				atomicOr(capture_data.diagnostics.x, 1u << brick);

@@ -66,6 +66,13 @@ struct RadianceCacheTestAccess {
 	static uint32_t recovery_remaining(const RadianceCache &p_cache) { return p_cache.relight_recovery_remaining; }
 	static const auto &brick(const RadianceCache &p_cache, uint32_t p_slot) { return p_cache.bricks[p_slot]; }
 	static uint32_t job(const RadianceCache &p_cache, uint32_t p_slot) { return p_cache.jobs[p_slot]; }
+	static void capture_readback(ObjectID p_cache_id, const PackedInt32Array &p_tickets) {
+		PackedByteArray diagnostics;
+		diagnostics.resize(16);
+		const uint32_t mask = 1; // Capture slot 0 overflowed.
+		memcpy(diagnostics.ptrw(), &mask, sizeof(mask));
+		RadianceCache::_capture_readback(diagnostics, p_cache_id, p_tickets);
+	}
 };
 
 } // namespace RendererRD
@@ -177,6 +184,19 @@ TEST_CASE("[HybridDeferred] A shader swap cannot cancel the cache material revis
 	CHECK_EQ(cache->get_captures().size(), RadianceCache::CASCADES);
 }
 
+TEST_CASE("[HybridDeferred] Effective temporal scaling suppresses 3D MSAA") {
+	for (RSE::ViewportMSAA msaa : { RSE::VIEWPORT_MSAA_DISABLED, RSE::VIEWPORT_MSAA_2X, RSE::VIEWPORT_MSAA_4X, RSE::VIEWPORT_MSAA_8X }) {
+		for (RSE::ViewportScaling3DMode mode : { RSE::VIEWPORT_SCALING_3D_MODE_FSR2, RSE::VIEWPORT_SCALING_3D_MODE_FSR3, RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL }) {
+			CHECK_EQ(RSE::viewport_msaa_3d_for_scaling_mode(mode, msaa), RSE::VIEWPORT_MSAA_DISABLED);
+		}
+		// Includes the bilinear fallback for unsupported temporal upscalers.
+		for (RSE::ViewportScaling3DMode mode : { RSE::VIEWPORT_SCALING_3D_MODE_OFF, RSE::VIEWPORT_SCALING_3D_MODE_BILINEAR, RSE::VIEWPORT_SCALING_3D_MODE_NEAREST,
+				 RSE::VIEWPORT_SCALING_3D_MODE_FSR, RSE::VIEWPORT_SCALING_3D_MODE_METALFX_SPATIAL }) {
+			CHECK_EQ(RSE::viewport_msaa_3d_for_scaling_mode(mode, msaa), msaa);
+		}
+	}
+}
+
 TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	using namespace HybridGPU;
 	using Shader = RendererSceneRenderImplementation::SceneShaderForwardClustered;
@@ -192,7 +212,6 @@ TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 
 	CHECK_EQ(sizeof(Metadata), 16);
 	CHECK_EQ(offsetof(Metadata, flags), 12);
-	CHECK_EQ(LIGHTING_RADIANCE, 1u);
 	CHECK_EQ(LIGHTING_NO_OMNI, 2u);
 	CHECK_EQ(LIGHTING_NO_SPOT, 4u);
 	CHECK_EQ(LIGHTING_NO_PROBES, 8u);
@@ -209,13 +228,16 @@ TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	CHECK_EQ(offsetof(RadianceGIUniforms, settings), 352);
 	CHECK_EQ(offsetof(RadianceGIUniforms, state), 368);
 	CHECK_EQ(offsetof(RadianceGIUniforms, eye_offset), 384);
-	CHECK_EQ(sizeof(CacheVoxel), 336);
-	CHECK_EQ(offsetof(CacheVoxel, records), 16);
-	CHECK_EQ(offsetof(CacheVoxel, record_layers), 272);
-	CHECK_EQ(sizeof(CacheCapture), 7602256);
-	CHECK_EQ(offsetof(CacheCapture, voxels), 80);
-	CHECK_EQ(offsetof(CacheVoxel, spill_head), 4);
-	CHECK_EQ(offsetof(CacheCapture, spill), 5505104);
+	CHECK_EQ(sizeof(CacheVoxelHeader), 8);
+	CHECK_EQ(offsetof(CacheVoxelHeader, count), 0);
+	CHECK_EQ(offsetof(CacheVoxelHeader, spill_head), 4);
+	CHECK_EQ(sizeof(CacheVoxel), 320);
+	CHECK_EQ(offsetof(CacheVoxel, records), 0);
+	CHECK_EQ(offsetof(CacheVoxel, record_layers), 256);
+	CHECK_EQ(sizeof(CacheCapture), 7471184);
+	CHECK_EQ(offsetof(CacheCapture, headers), 80);
+	CHECK_EQ(offsetof(CacheCapture, voxels), 131152); // Prefix cleared; payload survives until overwritten.
+	CHECK_EQ(offsetof(CacheCapture, spill), 5374032);
 	CHECK_EQ(sizeof(CacheSpill), 32);
 	CHECK_EQ(offsetof(CacheSpill, layers), 16);
 	CHECK_EQ(offsetof(CacheSpill, next), 20);
@@ -558,6 +580,31 @@ TEST_CASE("[HybridDeferred] Dense captures leave a rolling relight budget for re
 	}
 }
 
+TEST_CASE("[HybridDeferred] Overflow readback belongs to the originating cache and generation") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	Ref<RadianceCache> other_cache;
+	other_cache.instantiate();
+	const ObjectID cache_id = cache->get_instance_id();
+	const uint32_t slot = 0;
+
+	PackedInt32Array tickets;
+	tickets.push_back(slot);
+	tickets.push_back(RadianceCacheTestAccess::brick(*cache.ptr(), slot).generation + 1);
+	RadianceCacheTestAccess::capture_readback(cache_id, tickets);
+	CHECK_FALSE(RadianceCacheTestAccess::brick(*cache.ptr(), slot).dominant_only);
+
+	tickets.set(1, RadianceCacheTestAccess::brick(*cache.ptr(), slot).generation);
+	RadianceCacheTestAccess::capture_readback(cache_id, tickets);
+	CHECK(RadianceCacheTestAccess::brick(*cache.ptr(), slot).dominant_only);
+	CHECK_FALSE(RadianceCacheTestAccess::brick(*other_cache.ptr(), slot).dominant_only);
+
+	cache.unref();
+	CHECK(ObjectDB::get_instance(cache_id) == nullptr);
+	RadianceCacheTestAccess::capture_readback(cache_id, tickets);
+	CHECK_FALSE(RadianceCacheTestAccess::brick(*other_cache.ptr(), slot).dominant_only);
+}
+
 TEST_CASE("[HybridDeferred] Dirty bricks keep their priority across capture budgets") {
 	Ref<RadianceCache> cache;
 	cache.instantiate();
@@ -579,7 +626,13 @@ TEST_CASE("[HybridDeferred] Dirty bricks keep their priority across capture budg
 		RadianceCacheTestAccess::schedule(*cache.ptr());
 		REQUIRE_EQ(cache->get_captures().size(), RadianceCache::CAPTURE_BUDGET);
 		if (frame == 1) {
-			CHECK_EQ(cache->get_captures()[0].brick, coarse);
+			// At this age and distance the coarser cascade wins, then the
+			// physical slot orders the central 2x2x2 bricks in each cascade.
+			const uint32_t center_slots[] = { 0, 7, 56, 63, 448, 455, 504, 511 };
+			for (uint32_t i = 0; i < std::size(center_slots); i++) {
+				CHECK_EQ(cache->get_captures()[i].brick, coarse + center_slots[i]);
+				CHECK_EQ(cache->get_captures()[i + std::size(center_slots)].brick, coarse - 512 + center_slots[i]);
+			}
 			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), fine), 0x300u);
 			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), coarse) & 0x200u, 0u);
 		} else {

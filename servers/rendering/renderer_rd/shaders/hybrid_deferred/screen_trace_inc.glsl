@@ -107,10 +107,13 @@ ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 wor
 							(same_plane && gi_spatial_match(source.xy, gi_dynamic(source), surface));
 					if (!self && hit_t >= t - 1e-5 && hit_t <= end) {
 						hit_t = max(hit_t, t);
+						if (!gi_has_owner(surface) || gi.state.y == 0u) {
+							return ScreenHit(vec3(0.0), hit_t, 0.0);
+						}
 						vec2 prev_uv = gi_previous_uv(pixel, texelFetch(velocity, pixel, 0).xy);
 						ivec2 prev_pixel = gi_previous_pixel(prev_uv, 1);
 						bool depth_motion;
-						if (gi_has_owner(surface) && gi.state.y != 0u && gi_inside(prev_pixel) &&
+						if (gi_inside(prev_pixel) &&
 								gi_reprojection_valid(pixel, surface, prev_uv, prev_pixel,
 										texelFetch(previous_geometry, prev_pixel, 0), previous_geometry, depth_motion)) {
 							vec2 edge = min(gi_uv(sample_pixel), 1.0 - gi_uv(sample_pixel));

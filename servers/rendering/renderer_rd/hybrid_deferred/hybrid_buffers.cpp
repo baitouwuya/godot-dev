@@ -88,21 +88,18 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 		}
 	}
 	if (buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1) {
-		auto scratch = [this](const StringName &p_name, RD::DataFormat p_format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT) {
-			return buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, p_format, MRT_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
+		auto scratch = [this](const StringName &p_name) {
+			return buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, MRT_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
 		};
 		lighting.diffuse_transmittance = scratch(SNAME("diffuse_transmittance"));
 		lighting.specular_metallic = scratch(SNAME("specular_metallic"));
 		lighting.motion_coverage = scratch(SNAME("motion_coverage"));
-		lighting.scene_radiance = scratch(SNAME("scene_radiance"), RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32);
-		if (lighting.diffuse_transmittance.is_null() || lighting.specular_metallic.is_null() || lighting.motion_coverage.is_null() || lighting.scene_radiance.is_null()) {
+		if (lighting.diffuse_transmittance.is_null() || lighting.specular_metallic.is_null() || lighting.motion_coverage.is_null()) {
 			free_data();
 			return;
 		}
 	}
-	empty_geometry = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("empty_geometry"), RD::DATA_FORMAT_R32G32B32A32_UINT, HISTORY_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(1, 1), 1);
-	// A valid descriptor even for a sky-only view.
-	if (empty_geometry.is_null() || !upload_metadata()) {
+	if (!upload_metadata()) {
 		free_data();
 	}
 }
@@ -138,6 +135,13 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 			}
 		}
 		const bool msaa = buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1;
+		if (msaa && lighting.scene_radiance.is_null()) {
+			// Only the MSAA variant that publishes GI history needs this MRT.
+			lighting.scene_radiance = texture("", "scene_radiance", RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, size, 1, 1, MRT_USAGE);
+			if (lighting.scene_radiance.is_null()) {
+				return false;
+			}
+		}
 		// Mono single-sample already has a 2D velocity SRV. MSAA needs the
 		// selected sample index, and XR inputs are array SRVs even per eye.
 		view.motion = msaa || views.size() > 1 ? texture(prefix, "motion") : layered_mrt[VELOCITY];
@@ -259,7 +263,6 @@ void HybridBuffers::free_data() {
 	}
 	views.clear();
 	lighting = {};
-	empty_geometry = RID();
 	for (RID &attachment : layered_mrt) {
 		attachment = RID();
 	}

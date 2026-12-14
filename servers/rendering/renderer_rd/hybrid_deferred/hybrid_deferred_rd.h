@@ -47,6 +47,7 @@ class HybridDeferredRD {
 	RadianceCache::Kernels *cache_kernels = nullptr;
 	Pipelines *pipelines = nullptr;
 	RadianceGI radiance_gi;
+	RID cache_capture_records;
 	uint32_t supported_sample_mask = 0;
 	RenderingDevice *rd = nullptr;
 
@@ -71,6 +72,7 @@ public:
 	void free();
 	RadianceCache *get_world_cache(const Ref<RenderSceneBuffers> &p_buffers) const;
 	void append_cache_uniforms(LocalVector<RD::Uniform> &r_uniforms, const RenderDataRD *p_render_data, RID p_empty_frame, RID p_empty_surface, const HybridBuffers *p_receivers) const;
+	RID begin_cache_capture(RadianceCache &p_cache, uint64_t p_pass);
 	void update_and_relight(RadianceCache &p_cache, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
 	void configure_render_buffers(RenderSceneBuffersRD &p_buffers);
 	bool supports_samples(RD::TextureSamples p_samples) const { return supported_sample_mask & (1u << p_samples); }

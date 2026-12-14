@@ -99,7 +99,7 @@ private:
 	LocalVector<Capture> captures;
 	HybridGPU::CacheFrame uniforms = {};
 	RID surface, layers, occupancy, radiance, mips[4];
-	RID records, work, lights, direct, staging, frame_buffer, sky_texture, sky_sampler;
+	RID work, lights, direct, staging, frame_buffer, sky_texture, sky_sampler;
 	bool ready = false;
 	uint32_t light_capacity = 0;
 	bool allocation_failed = false;
@@ -119,6 +119,7 @@ private:
 	bool _track_light(RID p_light, const Vector3 &p_energy, const AABB &p_bounds, bool p_directional);
 	bool _update_lighting_history(RID p_sky, float p_sky_energy, const Vector3 &p_ambient, float p_exposure, const AABB &p_region, bool p_lights_changed);
 	void mark(const AABB &p_bounds, bool p_changed, int p_delta, int p_max_cascade = CASCADES - 1);
+	static void _capture_readback(const PackedByteArray &p_bytes, ObjectID p_cache_id, const PackedInt32Array &p_tickets);
 	void overflow(const PackedByteArray &p_bytes, const PackedInt32Array &p_tickets);
 	bool upload_lights(float p_exposure, bool &r_lights_changed);
 	RID setup_sky(RID p_environment, RID p_sky, const Color &p_background, bool p_array, float p_exposure, float &r_sky_energy);
@@ -127,11 +128,10 @@ public:
 	~RadianceCache() override;
 	void prepare_world_region_query(RID p_scenario, const Vector3 &p_camera, LocalVector<AABB> &r_regions);
 	void submit(RendererSceneRender::WorldRegionResult &&p_result, uint64_t p_pass);
-	bool begin_capture(uint64_t p_pass);
-	void update_and_relight(Kernels *p_kernels, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
+	bool begin_capture(uint64_t p_pass, RID p_records);
+	void update_and_relight(Kernels *p_kernels, RID p_records, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
 	const LocalVector<Capture> &get_captures() const { return captures; }
 	const auto &get_geometry() const { return pending.geometry; }
-	RID get_records() const { return records; }
 	RID get_surface() const { return surface; }
 	RID get_layers() const { return layers; }
 	RID get_occupancy() const { return occupancy; }
