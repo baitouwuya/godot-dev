@@ -32,7 +32,7 @@
 
 #include "fsr3_ffx_api.h"
 
-#if defined(RD_ENABLED) && !defined(WEB_ENABLED) && (defined(VULKAN_ENABLED) || defined(D3D12_ENABLED))
+#ifdef FSR3_NATIVE_ENABLED
 
 #include "fsr3_frame.h"
 
@@ -1254,12 +1254,17 @@ Error FSR3Context::upscale(const TemporalUpscalerParameters &p_params) {
 FSR3Effect::FSR3Effect() = default;
 FSR3Effect::~FSR3Effect() = default;
 
-bool FSR3Effect::is_device_supported(const RenderingDevice *p_rd) {
-	if (!p_rd) {
-		return false;
+bool FSR3Effect::is_api_supported(const String &p_api) {
+#if defined(MACOS_ENABLED) && defined(METAL_ENABLED)
+	if (p_api == "Metal") {
+		return true;
 	}
-	const String api = p_rd->get_device_api_name();
-	if (api != "Vulkan" && api != "D3D12") {
+#endif
+	return p_api == "Vulkan" || p_api == "D3D12";
+}
+
+bool FSR3Effect::is_device_supported(const RenderingDevice *p_rd) {
+	if (!p_rd || !is_api_supported(p_rd->get_device_api_name())) {
 		return false;
 	}
 	for (const FormatMapping &format : FORMATS) {

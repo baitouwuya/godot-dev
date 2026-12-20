@@ -2,7 +2,11 @@
 
 Import("env")
 
-if "RD_GLSL" in env["BUILDERS"] and env["platform"] != "web" and (env["vulkan"] or env["d3d12"]):
+if (
+    "RD_GLSL" in env["BUILDERS"]
+    and env["platform"] != "web"
+    and (env["vulkan"] or env["d3d12"] or (env["platform"] == "macos" and env["metal"]))
+):
     vendor = "#thirdparty/amd-fsr3"
     gpu = vendor + "/include/FidelityFX/gpu"
     includes = [str(f) for f in Glob(vendor + "/shaders/*.glsl")]

@@ -32,7 +32,8 @@
 
 #include "temporal_upscaler.h"
 
-#if defined(RD_ENABLED) && !defined(WEB_ENABLED) && (defined(VULKAN_ENABLED) || defined(D3D12_ENABLED))
+#if defined(RD_ENABLED) && !defined(WEB_ENABLED) && (defined(VULKAN_ENABLED) || defined(D3D12_ENABLED) || (defined(MACOS_ENABLED) && defined(METAL_ENABLED)))
+#define FSR3_NATIVE_ENABLED
 
 #include "core/object/ref_counted.h"
 
@@ -67,6 +68,7 @@ class FSR3Effect final : public TemporalUpscaler {
 public:
 	FSR3Effect();
 	~FSR3Effect() override;
+	static bool is_api_supported(const String &p_api);
 	static bool is_device_supported(const RenderingDevice *p_rd);
 	TemporalUpscalerCapabilities get_capabilities() const override;
 	int get_jitter_phase_count(int p_render_width, int p_target_width) const override;

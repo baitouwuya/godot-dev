@@ -68,7 +68,7 @@ inline constexpr const unsigned char search_tex_png[] = {{
 env.CommandNoCache("smaa_search_tex.gen.h", "#thirdparty/smaa/SearchTex.png", env.Run(searchtex_builder))
 
 # Keep the FSR 3 headers and C symbols isolated from the older FSR 2 SDK.
-if env["platform"] != "web" and (env["vulkan"] or env["d3d12"]):
+if env["platform"] != "web" and (env["vulkan"] or env["d3d12"] or (env["platform"] == "macos" and env["metal"])):
     fsr3_dir = "#thirdparty/amd-fsr3/"
     env_fsr3 = env.Clone()  # Do not inherit the FSR 2 include directory or FFX_GCC.
     env_fsr3.Prepend(CPPPATH=[fsr3_dir + "include", fsr3_dir])

@@ -5919,7 +5919,7 @@ RenderForwardClustered::RenderForwardClustered(RenderingMode p_mode) :
 
 	taa = memnew(RendererRD::TAA);
 	fsr2_effect = RendererRD::FSR2Effect::is_supported() ? memnew(RendererRD::FSR2Effect) : nullptr;
-#if defined(RD_ENABLED) && !defined(WEB_ENABLED) && (defined(VULKAN_ENABLED) || defined(D3D12_ENABLED))
+#ifdef FSR3_NATIVE_ENABLED
 	if (RendererRD::FSR3Effect::is_device_supported(RD::get_singleton())) {
 		temporal_upscalers.insert(RSE::VIEWPORT_SCALING_3D_MODE_FSR3, memnew(RendererRD::FSR3Effect));
 	}

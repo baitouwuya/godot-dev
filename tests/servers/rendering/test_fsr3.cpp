@@ -240,9 +240,19 @@ TEST_CASE("[FSR3] SDK constant buffer ABI matches GLSL std140 offsets") {
 static_assert(std::has_virtual_destructor_v<TemporalUpscaler>);
 static_assert(std::has_virtual_destructor_v<TemporalUpscalerContext>);
 
-#if defined(RD_ENABLED) && !defined(WEB_ENABLED) && (defined(VULKAN_ENABLED) || defined(D3D12_ENABLED))
+#ifdef FSR3_NATIVE_ENABLED
 static_assert(std::is_base_of_v<TemporalUpscaler, FSR3Effect> && !std::is_abstract_v<FSR3Effect>);
 static_assert(std::is_base_of_v<TemporalUpscalerContext, FSR3Context> && !std::is_abstract_v<FSR3Context>);
+#endif
+
+#if defined(RD_ENABLED) && defined(MACOS_ENABLED) && defined(METAL_ENABLED)
+TEST_CASE("[FSR3] macOS Metal admits the native upscaler without the external provider") {
+	CHECK(FSR3Effect::is_api_supported("Metal"));
+	CHECK_FALSE(FSR3Effect::is_api_supported("WebGPU"));
+#ifndef VULKAN_ENABLED
+	CHECK_FALSE(ProjectSettings::get_singleton()->has_setting("rendering/scaling_3d/fsr3_use_ffx_api"));
+#endif
+}
 #endif
 
 TEST_CASE("[FSR3] Interface can dispatch and destroy independent eye contexts") {
