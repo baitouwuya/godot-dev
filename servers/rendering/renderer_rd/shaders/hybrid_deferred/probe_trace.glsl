@@ -36,7 +36,7 @@ layout(set = 0, binding = 10) uniform texture2DArray previous_batches;
 
 shared ivec3 history_site;
 shared int batch_count;
-shared vec2 scramble;
+shared uint stratum;
 shared float drift[PROBE_BATCHES];
 // Two independent integrals: visible environment (+ unresolved hit mass)
 // and measured local radiance (+ measured hit mass). Both use the same rays.
@@ -48,11 +48,7 @@ shared vec4 sh[8][PROBE_RAY_COUNT];
 void reproject_probe(ivec2 pixel, uvec4 surface, vec3 position, vec3 normal, int grid_width) {
 	batch_count = 1;
 	drift[0] = 0.0;
-	vec3 world = (gi.inverse_view * vec4(position, 1.0)).xyz;
-	uvec3 cell = uvec3(ivec3(floor(world / cache_pitch(0))));
-	uint seed = gi_hash(cell.x ^ gi_hash(cell.y ^ gi_hash(cell.z)) ^ surface.x ^ gi_hash(surface.y));
-	scramble = vec2(gi_random(seed), gi_random(seed ^ 0x9e3779b9u));
-	scramble = unpackHalf2x16(packHalf2x16(scramble));
+	stratum = 0u;
 	if (gi.state.y == 0u || !gi_has_owner(surface) || gi.settings.z != 1.0) {
 		return;
 	}
@@ -77,39 +73,52 @@ void reproject_probe(ivec2 pixel, uvec4 surface, vec3 position, vec3 normal, int
 	vec3 previous_n = mat3(previous_view) * normal;
 	float footprint = max(0.005, gi_pixel_size(expected.z));
 	ivec2 size = textureSize(geometry, 0);
-	const float radius = 8.0; // Half a probe tile, in full-rate pixels.
+	int tile_size = GI_PROBE_TILE * gi_signal_stride();
+	float radius = float(tile_size) * 0.5;
 	float best = radius;
-	for (int layer = 0; layer < 2; ++layer) {
-		ivec3 site = ivec3(prev / 16, layer);
-		uint origin = texelFetch(previous_placement, site, 0).r;
-		if (origin == 0u) {
-			continue;
-		}
-		ivec2 anchor = ivec2(int(origin - 1u) % size.x, int(origin - 1u) / size.x);
-		// Use unjittered travel for the distance budget; use jittered UV for
-		// the plane test. A static camera must not spend its budget on TAA.
-		float distance_px = length(vec2(pixel - anchor) + displacement);
-		if (distance_px >= best) {
-			continue;
-		}
-		// Check the entire segment, including the anchor, for silhouettes
-		// and parallel depth steps belonging to the same mesh.
-		bool visible = true;
-		ivec2 span = abs(anchor - prev);
-		int steps = max(1, max(span.x, span.y));
-		for (int i = 1; i <= steps; ++i) {
-			ivec2 tap = ivec2(round(mix(vec2(prev), vec2(anchor), float(i) / float(steps))));
-			uvec4 old = texelFetch(previous_geometry, tap, 0);
-			vec3 q = gi_unproject(gi.previous_inverse_projection, gi_uv(vec2(tap) + 0.5), gi_depth(old));
-			if (any(notEqual(old.xy, surface.xy)) || gi_dynamic(old) != gi_dynamic(surface) ||
-					dot(normal, gi_normal(old)) < 0.99 || abs(dot(previous_n, q - expected)) > footprint) {
-				visible = false;
-				break;
+	// The previous anchor can be across a tile edge. Enumerate just the
+	// sites intersecting the distance budget (at most 2x2) and both layers.
+	vec2 projected = vec2(pixel) + displacement;
+	ivec2 first = max(ivec2(floor((projected - radius) / float(tile_size))), ivec2(0));
+	ivec2 last = min(ivec2(floor((projected + radius) / float(tile_size))), textureSize(previous_placement, 0).xy - 1);
+	for (int y = first.y; y <= last.y; ++y) {
+		for (int x = first.x; x <= last.x; ++x) {
+			for (int layer = 0; layer < 2; ++layer) {
+				ivec3 site = ivec3(x, y, layer);
+				uint origin = texelFetch(previous_placement, site, 0).r;
+				if (origin == 0u) {
+					continue;
+				}
+				ivec2 anchor = ivec2(int(origin - 1u) % size.x, int(origin - 1u) / size.x);
+				// Use unjittered travel for the distance budget; use jittered UV for
+				// the plane test. A static camera must not spend its budget on TAA.
+				float distance_px = length(vec2(pixel - anchor) + displacement);
+				if (distance_px >= best) {
+					continue;
+				}
+				// Check the entire segment, including the anchor, for silhouettes
+				// and parallel depth steps belonging to the same mesh.
+				bool visible = true;
+				ivec2 span = abs(anchor - prev);
+				int steps = max(1, max(span.x, span.y));
+				for (int i = steps; i >= 1; --i) {
+					ivec2 tap = ivec2(round(mix(vec2(prev), vec2(anchor), float(i) / float(steps))));
+					uvec4 old = texelFetch(previous_geometry, tap, 0);
+					if (any(notEqual(old.xy, surface.xy)) || gi_dynamic(old) != gi_dynamic(surface) || dot(normal, gi_normal(old)) < 0.99) {
+						visible = false;
+						break;
+					}
+					vec3 q = gi_unproject(gi.previous_inverse_projection, gi_uv(vec2(tap) + 0.5), gi_depth(old));
+					if (abs(dot(previous_n, q - expected)) > footprint) {
+						visible = false;
+						break;
+					}
+				}
+				if (visible) {
+					best = distance_px;
+					history_site = ivec3(site.xy, layer * 4);
+				}
 			}
-		}
-		if (visible) {
-			best = distance_px;
-			history_site = ivec3(site.xy, layer * 4);
 		}
 	}
 	if (best == radius) {
@@ -124,9 +133,9 @@ void reproject_probe(ivec2 pixel, uvec4 surface, vec3 position, vec3 normal, int
 		drift[age] = traveled;
 		batch_count++;
 	}
-	// Keep the same lattice rotation across tile boundaries and re-elections.
-	scramble.x = texelFetch(previous_batches, history_site + ivec3(0, 0, 2), 0).a;
-	scramble.y = texelFetch(previous_batches, history_site + ivec3(0, 0, 3), 0).a;
+	if (batch_count > 1) {
+		stratum = (uint(texelFetch(previous_batches, history_site + ivec3(0, 0, 2), 0).a) + 1u) % uint(PROBE_BATCHES);
+	}
 }
 
 void main() {
@@ -155,13 +164,14 @@ void main() {
 		reproject_probe(pixel, surface, position, normal, grid_width);
 	}
 	barrier();
-	// Advance even when no batch survives. The last eight consecutive frames
-	// always contain each stratum exactly once, independent of anchor age.
-	// Ownerless forward receivers have neither velocity nor pixel history;
-	// do not animate a quadrature that no temporal stage can accumulate.
-	uint stratum = gi_has_owner(surface) ? gi.state.z % uint(PROBE_BATCHES) : 0u;
-	vec2 shift = vec2(float(bitfieldReverse(stratum)) * (1.0 / 4294967296.0), float(stratum) / float(PROBE_BATCHES));
-	vec2 rotation = fract(scramble + shift);
+	// Sample radial bin centers, not the disk origin (which duplicates a
+	// whole ring of rays). Advance the radial quadrature only with retained
+	// support. Azimuth cycles even on re-election, by just one sub-bin per
+	// frame. A whole bin rotation permutes the ring, so wrapping is continuous.
+	float radial = fract(0.5 + 0.5 / float(PROBE_BATCHES) + float(bitfieldReverse(stratum)) * (1.0 / 4294967296.0));
+	float phase = gi_has_owner(surface) ? float(gi.state.z % uint(PROBE_BATCHES)) / float(PROBE_BATCHES) : 0.0;
+	float azimuth = gi_random(surface.x ^ gi_hash(surface.y));
+	vec2 rotation = vec2(radial, fract(azimuth + phase));
 	// Stratify a cosine-weighted hemisphere in squared disk radius and azimuth.
 	// Each radial stratum has a complete azimuth ring, so its transverse
 	// mean cancels. Its axial mean only tends to 2/3 in expectation.
@@ -233,9 +243,9 @@ void main() {
 		}
 		vec4 result = sum / total;
 		// Only sky L0 needs missing mass. The other sky alphas carry the
-		// window length and rotation; the spatial filter strips all three.
+		// window length and phase; the spatial filter strips these.
 		if (field == 0 && band > 0) {
-			result.a = band == 1 ? float(batch_count) : (band == 2 ? scramble.x : scramble.y);
+			result.a = band == 1 ? float(batch_count) : (band == 2 ? float(stratum) : 0.0);
 		}
 		imageStore(probe_sh, dst, result);
 	}

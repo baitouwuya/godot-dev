@@ -53,23 +53,36 @@ vec4 hybrid_receiver_irradiance(vec3 world, vec3 n) {
 	return vec4(0.0);
 }
 
+// The cache stores E/pi and 1 + coverage, not a local-only reflection.
+// Directional sky is exactly separable only on fully open or blocked faces.
+bool hybrid_receiver_local(vec4 diffuse, out vec4 local) {
+	local = vec4(0.0);
+	if (diffuse.a <= 0.0) {
+		return false;
+	}
+	float coverage = gi_coverage(diffuse);
+	if (coverage == 0.0) {
+		return true;
+	}
+	if (coverage < 1.0 && cache_frame.ambient.w > 0.0) {
+		return false;
+	}
+	vec3 sky = cache_frame.ambient.rgb * (1.0 - coverage);
+	local = vec4(max(diffuse.rgb - sky, vec3(0.0)), coverage);
+	return true;
+}
+
 #ifdef RECOVER_RECEIVERS
-// The cache stores E/pi and 1 + coverage, not a local-only reflection. For
-// constant ambient the open part is known exactly. With directional sky only
-// entirely open or entirely blocked faces can be separated without tracing.
-void recover_receiver(vec3 world, vec3 n, float max_distance, out vec4 diffuse, out vec4 broad) {
+void recover_receiver(vec3 world, vec3 n, float max_distance, bool trace_missing, out vec4 diffuse, out vec4 broad) {
 	diffuse = hybrid_receiver_irradiance(world, n);
-	broad = vec4(0.0);
-	if (diffuse.a > 0.0) {
-		float coverage = gi_coverage(diffuse);
-		if (coverage == 0.0) {
-			return;
-		}
-		if (coverage == 1.0 || cache_frame.ambient.w <= 0.0) {
-			vec3 sky = cache_frame.ambient.rgb * (1.0 - coverage);
-			broad = vec4(max(diffuse.rgb - sky, vec3(0.0)), coverage);
-			return;
-		}
+	if (hybrid_receiver_local(diffuse, broad)) {
+		return;
+	}
+	if (!trace_missing) {
+		// No exact local/sky split for this resident directional-sky face.
+		// Keep the screen estimate rather than replacing measured transport.
+		diffuse = vec4(0.0);
+		return;
 	}
 	vec3 tangent = normalize(cross(abs(n.z) < 0.95 ? vec3(0, 0, 1) : vec3(0, 1, 0), n));
 	vec3 bitangent = cross(n, tangent);

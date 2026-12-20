@@ -18,11 +18,15 @@ layout(set = 0, binding = 5) uniform texture2D previous_signal;
 layout(set = 0, binding = 6) uniform texture2D previous_moments;
 #ifdef MODE_SPECULAR
 layout(set = 0, binding = 7) uniform texture2D hit_distance;
+#else
+layout(set = 0, binding = 7) uniform texture2D current_broad;
+layout(set = 0, binding = 10) uniform texture2D previous_broad;
+layout(rgba16f, set = 0, binding = 11) uniform restrict writeonly image2D next_broad;
 #endif
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D next_signal;
 layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D next_moments;
 
-bool compatible_history(ivec2 pixel, uvec4 surface, vec2 uv, ivec2 prev, out bool depth_motion) {
+bool compatible_history(uvec4 surface, vec3 normal, vec2 uv, ivec2 prev, float depth, vec3 expected, out bool depth_motion) {
 	depth_motion = false;
 	uvec4 previous = texelFetch(previous_geometry, prev, 0);
 #ifdef MODE_SPECULAR
@@ -31,7 +35,7 @@ bool compatible_history(ivec2 pixel, uvec4 surface, vec2 uv, ivec2 prev, out boo
 		return false;
 	}
 #endif
-	return gi_reprojection_valid(pixel, surface, uv, prev, previous, previous_geometry, depth_motion);
+	return gi_reprojection_match(surface, normal, uv, prev, previous, previous_geometry, depth, expected, depth_motion);
 }
 
 void main() {
@@ -47,34 +51,35 @@ void main() {
 	int scale = max(1, int(round(gi.settings.w)));
 	ivec2 pixel = sig_pixel * scale;
 	uvec4 surface = texelFetch(geometry, pixel, 0);
+#ifdef MODE_SPECULAR
+	float roughness = gi_roughness(surface);
+	if (!gi_valid(surface) || gi_broad_weight(roughness) >= 1.0) {
+		return; // Not a member of the glossy history, even in a mixed tile.
+	}
+	float hit_dist = texelFetch(hit_distance, sig_pixel, 0).r;
+#else
 	if (!gi_valid(surface)) {
 		imageStore(next_signal, sig_pixel, vec4(0.0));
 		imageStore(next_moments, sig_pixel, vec4(0.0));
+		imageStore(next_broad, sig_pixel, vec4(0.0));
 		return;
 	}
-
-	vec4 signal = texelFetch(current_signal, sig_pixel, 0);
-	float roughness = gi_roughness(surface);
-	float hit_dist = 0.0;
-#ifdef MODE_SPECULAR
-	hit_dist = texelFetch(hit_distance, sig_pixel, 0).r;
-	if (gi_broad_weight(roughness) >= 1.0) {
-		// The broad lobe has its own probe quadrature history. Do not
-		// integrate the same batches again across disocclusions.
-		float luma = gi_signal_luma(signal);
-		imageStore(next_signal, sig_pixel, signal);
-		imageStore(next_moments, sig_pixel, vec4(luma, luma * luma, 1.0, hit_dist));
-		return;
-	}
+	const float hit_dist = 0.0;
+	vec4 broad = texelFetch(current_broad, sig_pixel, 0);
+	vec4 history_broad = vec4(0.0);
 #endif
+	vec4 signal = texelFetch(current_signal, sig_pixel, 0);
 	vec2 motion = texelFetch(velocity, pixel, 0).xy;
 	vec2 uv = gi_previous_uv(pixel, motion);
 	ivec2 prev = gi_previous_pixel(uv, scale);
 	vec4 history_signal = vec4(0.0);
 	vec4 old = vec4(0.0);
 	bool depth_motion = false;
-	if (gi_has_owner(surface) && gi.state.y != 0u && gi_inside(prev)) {
-		bool compatible = compatible_history(pixel, surface, uv, prev, depth_motion);
+	float depth;
+	vec3 expected;
+	if (gi_has_owner(surface) && gi.state.y != 0u && gi_inside(prev) && gi_history_position(pixel, surface, uv, depth, expected)) {
+		vec3 normal = gi_normal(surface);
+		bool compatible = compatible_history(surface, normal, uv, prev, depth, expected, depth_motion);
 		if (!compatible) {
 			// A subpixel shift can put the nearest sample on the other side
 			// of a silhouette. Search only the original bilinear footprint;
@@ -87,7 +92,8 @@ void main() {
 				vec2 w = 1.0 - abs(vec2(tap) - coord);
 				float support = w.x * w.y;
 				bool tap_motion;
-				if (support > best && gi_inside(tap * scale) && compatible_history(pixel, surface, uv, tap * scale, tap_motion)) {
+				if (support > best && tap * scale != prev && gi_inside(tap * scale) &&
+						compatible_history(surface, normal, uv, tap * scale, depth, expected, tap_motion)) {
 					depth_motion = tap_motion;
 					prev = tap * scale;
 					best = support;
@@ -109,6 +115,8 @@ void main() {
 				old.z = 0.0;
 			}
 #else
+			history_broad = texelFetch(previous_broad, prev / scale, 0);
+			history_broad.rgb = clamp(history_broad.rgb * gi.settings.z, vec3(0.0), vec3(65504.0));
 			if (history_signal.a <= 0.0) {
 				old.z = 0.0;
 			}
@@ -143,6 +151,7 @@ void main() {
 	if (signal.a <= 0.0) {
 		old.z = max(old.z - 1.0, 0.0);
 		imageStore(next_signal, sig_pixel, old.z > 0.0 ? history_signal : vec4(0.0));
+		imageStore(next_broad, sig_pixel, old.z > 0.0 ? history_broad : vec4(0.0));
 		imageStore(next_moments, sig_pixel, old);
 		return;
 	}
@@ -155,12 +164,27 @@ void main() {
 	bool stationary = !depth_motion && all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5)));
 	vec2 neighborhood = vec2(0.0);
 	float count = 0.0;
-	if (old.z > 0.0 && !stationary) {
+	float luma = gi_signal_luma(signal);
+	float history_luma = gi_signal_luma(history_signal);
+	bool test_neighborhood = old.z > 0.0 && !stationary;
+#ifndef MODE_SPECULAR
+	// Skip the geometric stencil when two validated low-frequency estimates
+	// already agree to within the stochastic variance plus quantization.
+	float old_variance = max(0.0, old.y - old.x * old.x);
+	float difference = luma - history_luma;
+	test_neighborhood = test_neighborhood && difference * difference > 4.0 * old_variance + 1e-4;
+#endif
+	if (test_neighborhood) {
 		vec3 p = gi_position(pixel, gi_depth(surface));
 		vec3 n = gi_normal(surface);
 		float tolerance = max(0.005, gi_pixel_size(p.z));
 		for (int y = -1; y <= 1; ++y) {
 			for (int x = -1; x <= 1; ++x) {
+#ifndef MODE_SPECULAR
+				if (x != 0 && y != 0) {
+					continue;
+				}
+#endif
 				ivec2 tap_sig = sig_pixel + ivec2(x, y);
 				if (any(lessThan(tap_sig, ivec2(0))) || any(greaterThanEqual(tap_sig, size))) {
 					continue;
@@ -205,7 +229,6 @@ void main() {
 		float variance = max(neighborhood.y - neighborhood.x * neighborhood.x, 0.0);
 		variance = max(variance, old.y - old.x * old.x);
 		float radius = 2.0 * sqrt(variance);
-		float history_luma = gi_signal_luma(history_signal);
 		float lower = max(0.0, neighborhood.x - radius);
 		float upper = neighborhood.x + radius;
 		// Reject dark outliers towards current samples instead of inventing
@@ -213,10 +236,13 @@ void main() {
 		if (history_luma < lower) {
 			weight *= history_luma / lower;
 		} else if (history_luma > upper) {
-			history_signal.rgb *= (exp2(upper) - 1.0) / max(exp2(history_luma) - 1.0, 1e-6);
+			float bound = (exp2(upper) - 1.0) / max(exp2(history_luma) - 1.0, 1e-6);
+			history_signal.rgb *= bound;
+#ifndef MODE_SPECULAR
+			history_broad.rgb *= bound;
+#endif
 		}
 	}
-	float luma = gi_signal_luma(signal);
 	vec2 moments = vec2(luma, luma * luma);
 	if (weight > 0.0) {
 		moments = mix(moments, old.xy, weight);
@@ -231,5 +257,8 @@ void main() {
 		signal = mix(signal, history_signal, weight);
 	}
 	imageStore(next_signal, sig_pixel, signal);
-	imageStore(next_moments, sig_pixel, vec4(moments, min(old.z + 1.0, 32.0), hit_dist));
+#ifndef MODE_SPECULAR
+	imageStore(next_broad, sig_pixel, mix(broad, history_broad, weight));
+#endif
+	imageStore(next_moments, sig_pixel, vec4(moments, min(1.0 / (1.0 - weight), 32.0), hit_dist));
 }

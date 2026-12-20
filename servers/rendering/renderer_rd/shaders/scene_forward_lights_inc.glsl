@@ -483,6 +483,16 @@ half get_omni_attenuation(float distance, float inv_range, float decay) {
 	return half(nd * pow(max(distance, 0.0001), -decay));
 }
 
+#ifdef DEFERRED_DIRECT
+// The deferred material set has no transmissive, rim or custom light lobes.
+// Its Lambert/Burley diffuse and GGX specular both contain max(NdotL, 0).
+// Use exactly the same half-precision sum as light_compute, including the
+// emitter angular size: a finite light can still contribute below the horizon.
+bool deferred_light_below_horizon(hvec3 normal, hvec3 direction, half size) {
+	return size + dot(normal, direction) <= half(0.0);
+}
+#endif
+
 void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3 vertex_ddx, vec3 vertex_ddy, hvec3 f0, half roughness, half metallic, float taa_frame_count, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
@@ -508,6 +518,12 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float light_length = length(light_rel_vec);
 	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
 
+#ifdef DEFERRED_DIRECT
+	if (omni_attenuation <= HALF_FLT_MIN) {
+		return;
+	}
+	vec3 light_rel_vec_norm = light_rel_vec / light_length;
+#endif
 	// Compute size.
 	half size = half(0.0);
 	if (sc_use_light_soft_shadows() && omni_lights.data[idx].size > 0.0) {
@@ -516,6 +532,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		size = max(half(1.0) - size, half(0.0));
 	}
 
+#ifdef DEFERRED_DIRECT
+	if (deferred_light_below_horizon(normal, hvec3(light_rel_vec_norm), size)) {
+		return;
+	}
+#endif
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
@@ -748,7 +769,9 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		}
 	}
 
+#ifndef DEFERRED_DIRECT
 	vec3 light_rel_vec_norm = light_rel_vec / light_length;
+#endif
 	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, half(omni_lights.data[idx].specular_amount), albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
@@ -826,6 +849,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		size = max(half(1.0) - size, half(0.0));
 	}
 
+#ifdef DEFERRED_DIRECT
+	if (spot_attenuation <= HALF_FLT_MIN || deferred_light_below_horizon(normal, light_rel_vec_norm, size)) {
+		return;
+	}
+#endif
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.

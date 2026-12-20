@@ -4,24 +4,30 @@ bool probe_visible(ivec2 pixel, vec3 p, vec3 n, ivec2 anchor, vec3 q, vec3 other
 	if (abs(pixel.x - anchor.x) <= 2 && abs(pixel.y - anchor.y) <= 2) {
 		return true;
 	}
-	bool ortho = gi.projection[2][3] == 0.0;
-	float inv_pz = ortho ? 0.0 : 1.0 / p.z;
-	float inv_qz = ortho ? 0.0 : 1.0 / q.z;
+	float clip_z_slope = gi.projection[2][2];
+	float clip_w_slope = gi.projection[2][3];
+	float clip_w_offset = gi.projection[3][3];
+	float inv_pw = 1.0 / (clip_w_slope * p.z + clip_w_offset);
+	float inv_qw = 1.0 / (clip_w_slope * q.z + clip_w_offset);
 	mat3 inv_view_rot = mat3(gi.inverse_view);
-	// Device Z is affine in 1/view_z (perspective) or view_z (ortho).
-	// Reject samples behind the chord before reconstructing position.
-	// An oblique near plane also depends on the rounded texel's XY.
+	// On a perspective or ortho chord, device Z and reciprocal W are
+	// affine in screen t. Compare to projected (ray_z + tolerance) without
+	// unprojecting each witness. Leave the oblique case to the view-Z test.
 	bool oblique = gi.projection[0][2] != 0.0 || gi.projection[1][2] != 0.0;
 	for (int i = 1; i <= 3; ++i) {
 		float t = float(i) * 0.25;
 		ivec2 point = ivec2(round(mix(vec2(pixel), vec2(anchor), t)));
 		float depth = texelFetch(hiz, point, 0).r;
-		if (depth > (oblique ? 0.0 : mix(depths.x, depths.y, t))) {
-			float ray_z = ortho ? mix(p.z, q.z, t) : 1.0 / mix(inv_pz, inv_qz, t);
+		float chord = mix(depths.x, depths.y, t);
+		float dz_over_w = tolerance * mix(inv_pw, inv_qw, t);
+		float w_ratio = 1.0 + clip_w_slope * dz_over_w;
+		bool nearer = w_ratio > 0.0 && (depth - chord) * w_ratio > (clip_z_slope - clip_w_slope * chord) * dz_over_w;
+		if (depth > 0.0 && (oblique || nearer)) {
 			vec3 sample_position = gi_position(point, depth);
 			// Rounding the segment to a texel shifts its depth, especially on
 			// grazing floors. A nearer point on both planes is not a blocker.
-			if (sample_position.z > ray_z + tolerance) {
+			float ray_z = clip_w_slope == 0.0 ? mix(p.z, q.z, t) : 1.0 / mix(1.0 / p.z, 1.0 / q.z, t);
+			if (!oblique || sample_position.z > ray_z + tolerance) {
 				vec3 from_p = inv_view_rot * (sample_position - p);
 				vec3 from_q = inv_view_rot * (sample_position - q);
 				vec2 planes = vec2(dot(n, from_p), dot(other_n, from_q));

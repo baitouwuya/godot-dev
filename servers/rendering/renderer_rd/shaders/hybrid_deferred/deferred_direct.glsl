@@ -169,18 +169,15 @@ void main() {
 		ivec2 sig_size = textureSize(radiance_diffuse, 0);
 		uvec2 expected_id = uvec2(selected.instance_id_low, selected.instance_id_high);
 		bool full_rate = all(equal(sig_size, full_size));
-		bool exact_receiver = false;
-		bool spec_supported = false;
+		vec2 support = vec2(1.0);
 #ifndef MULTISAMPLED
 		// The same single-sample G-buffer generated this exact signal texel.
 		// Only interpolated pixels need to fetch and validate neighboring IDs.
 		if (full_rate || all(equal(pixel & 1, ivec2(0)))) {
 			ivec2 exact = full_rate ? pixel : pixel / 2;
-			exact_receiver = depth > 0.0 && any(notEqual(expected_id, uvec2(0)));
-			if (exact_receiver) {
+			if (depth > 0.0 && any(notEqual(expected_id, uvec2(0)))) {
 				gi_diffuse = texelFetch(radiance_diffuse, exact, 0);
 				gi_specular = texelFetch(radiance_specular, exact, 0);
-				spec_supported = true;
 			}
 #else
 		if (full_rate || all(equal(pixel & 1, ivec2(0)))) {
@@ -194,31 +191,36 @@ void main() {
 			float tolerance = max(0.005, 2.0 * abs(inv_proj[1][1]) * viewport_pixel.y / h.w);
 			matches = matches && dot(world_normal, gi_normal(chosen)) > 0.85 &&
 					abs(selected_h.z / max(selected_h.w, 1e-8) - vertex.z) <= tolerance;
-			exact_receiver = matches;
 			if (matches) {
 				gi_diffuse = texelFetch(radiance_diffuse, exact, 0);
 				if (gi_same_lobe(roughness, gi_roughness(chosen))) {
 					gi_specular = texelFetch(radiance_specular, exact, 0);
-					spec_supported = true;
 				}
 			}
 #endif
 		} else {
-			vec3 world_normal = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
-			gi_gather_half(radiance_diffuse, radiance_specular, radiance_geometry, pixel, sig_size, expected_id,
-					(selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u, world_normal, vertex, viewport_uv, viewport_pixel,
-					inv_proj, h.w, roughness, gi_diffuse, gi_specular, spec_supported);
+			support = gi_gather_half(radiance_diffuse, radiance_specular, radiance_geometry, pixel, sig_size, expected_id,
+					(selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u, geo_normal, vertex, viewport_pixel,
+					inv_proj, depth, h.w, roughness, gi_diffuse, gi_specular);
 		}
-		// Receiver recovery already checked both the face and the ray
-		// fallback for an exact receiver. Repeating them cannot add support.
-		// Keep full-res deferred shading free of per-pixel DDA raymarching
-		// to avoid warp stalls and VGPR spilling; use O(1)
-		// face-cache irradiance for diffuse seams and full-res env IBL for
-		// unsupported specular seams.
-		if (!exact_receiver && gi_diffuse.a <= 0.0 && hybrid_cache.ambient_scale > 0.0) {
+		// A thin receiver can lose all compatible half-rate neighbors as
+		// the grid slides. Blend supported cache faces before that limit.
+		// Sharp lobes never borrow diffuse transport from another receiver.
+		bool broad = gi_broad_weight(roughness) >= 1.0;
+		if (gi_diffuse.a <= 0.0) {
+			support = vec2(0.0);
+		}
+		if ((support.x < 1.0 || (broad && support.y < 1.0)) && hybrid_cache.ambient_scale > 0.0) {
 			vec3 world = deferred_world_position(vertex);
 			vec3 receiver_n = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
-			gi_diffuse = hybrid_receiver_irradiance(world, receiver_n);
+			vec4 cached = hybrid_receiver_irradiance(world, receiver_n);
+			if (cached.a > 0.0) {
+				gi_diffuse = mix(cached, gi_diffuse, support.x);
+				vec4 local;
+				if (broad && support.y < 1.0 && hybrid_receiver_local(cached, local)) {
+					gi_specular = mix(local, gi_specular, support.y);
+				}
+			}
 		}
 	}
 #endif

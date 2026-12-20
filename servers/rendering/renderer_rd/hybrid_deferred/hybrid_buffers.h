@@ -76,7 +76,8 @@ public:
 		RID geometry;
 		RID placement;
 		RID probe_batches;
-		RID signal[2]; // Diffuse, specular.
+		RID signal[2]; // Diffuse, glossy.
+		RID broad; // Premultiplied local lobe, accumulated with diffuse.
 		RID moments[2];
 	};
 	struct View {
@@ -90,9 +91,10 @@ public:
 		RID probe_indirect;
 		RID reflection_tiles;
 		RID reflection_indirect;
+		RID reflection; // Broad and glossy composition, not temporal history.
 		RID hit_distance;
 		RID raw[2];
-		RID wavelet; // Intermediate only; the last pass reuses raw[signal].
+		RID wavelet; // Diffuse scratch, then glossy trace and wavelet scratch.
 		RID filtered[2];
 		Projection previous_projection;
 		Projection previous_unjittered;

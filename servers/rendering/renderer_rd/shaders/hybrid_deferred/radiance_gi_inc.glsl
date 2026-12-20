@@ -12,6 +12,13 @@ layout(set = 0, binding = 0, std140) uniform RadianceFrame {
 	vec4 eye_offset;
 } gi;
 
+int gi_signal_stride() {
+	return int(gi.settings.w);
+}
+
+// Keep placement, history lookup and the receiver stencil on one lattice.
+const int GI_PROBE_TILE = 16; // In signal texels, not framebuffer pixels.
+
 const float GI_PI = 3.14159265359;
 const float GI_SKIPPED_RAY = -1.0;
 const float GI_UNRESOLVED_RAY = -2.0;
@@ -81,25 +88,33 @@ ivec2 gi_previous_pixel(vec2 uv, int stride) {
 	return min(max(nearest, first), last);
 }
 
-// RG16F velocity is previous minus current unjittered UV. It contains
-// object motion (including skinning), but NOT the object's previous Z.
-// A moving match can transport lighting, never a stationary quadrature ring.
-bool gi_reprojection_valid(ivec2 pixel, uvec4 surface, vec2 previous_uv, ivec2 previous_pixel,
-		uvec4 previous, utexture2D history_geometry, out bool depth_motion) {
-	depth_motion = false;
-	if (!gi_has_owner(surface) || any(notEqual(surface.xy, previous.xy)) || dot(gi_normal(surface), gi_normal(previous)) < 0.85) {
-		return false;
-	}
+bool gi_history_position(ivec2 pixel, uvec4 surface, vec2 previous_uv, out float depth, out vec3 expected) {
 	vec3 current_view = gi_position(pixel, gi_depth(surface));
 	vec4 previous_clip = gi.previous_view_projection * vec4(mat3(gi.inverse_view) * current_view, 1.0);
 	if (previous_clip.w <= 0.0 || previous_clip.z < 0.0 || previous_clip.z > previous_clip.w) {
 		return false;
 	}
+	depth = previous_clip.z / previous_clip.w;
+	expected = gi_unproject(gi.previous_inverse_projection, previous_uv, depth);
+	return true;
+}
+
+// RG16F velocity is previous minus current unjittered UV. It contains
+// object motion (including skinning), but NOT the object's previous Z.
+// A moving match can transport lighting, never a stationary quadrature ring.
+bool gi_reprojection_match(uvec4 surface, vec3 normal, vec2 previous_uv, ivec2 previous_pixel,
+		uvec4 previous, utexture2D history_geometry, float depth, vec3 expected, out bool depth_motion) {
+	depth_motion = false;
+	if (any(notEqual(surface.xy, previous.xy))) {
+		return false;
+	}
+	vec3 previous_normal = gi_normal(previous);
+	if (dot(normal, previous_normal) < 0.85) {
+		return false;
+	}
 	vec2 tap_uv = gi_uv(vec2(previous_pixel) + 0.5);
-	float depth = previous_clip.z / previous_clip.w;
-	vec3 expected = gi_unproject(gi.previous_inverse_projection, previous_uv, depth);
 	vec3 sampled = gi_unproject(gi.previous_inverse_projection, tap_uv, gi_depth(previous));
-	vec3 previous_n = (gi.previous_inverse_projection * (gi.previous_view_projection * vec4(gi_normal(previous), 0.0))).xyz;
+	vec3 previous_n = (gi.previous_inverse_projection * (gi.previous_view_projection * vec4(previous_normal, 0.0))).xyz;
 	// The snapped texel can be a whole pixel away at half rate. At grazing
 	// angles the corresponding Z change can exceed the old eight-pixel cap
 	// even on a perfectly flat wall. Only allow the slope of that plane.
@@ -130,12 +145,22 @@ bool gi_reprojection_valid(ivec2 pixel, uvec4 surface, vec2 previous_uv, ivec2 p
 		return false;
 	}
 	uvec4 neighbor = texelFetch(history_geometry, witness, 0);
-	if (any(notEqual(neighbor.xy, surface.xy)) || dot(gi_normal(previous), gi_normal(neighbor)) < 0.95) {
+	if (any(notEqual(neighbor.xy, surface.xy)) || dot(previous_normal, gi_normal(neighbor)) < 0.95) {
 		return false;
 	}
 	vec3 other = gi_unproject(gi.previous_inverse_projection, gi_uv(vec2(witness) + 0.5), gi_depth(neighbor));
 	depth_motion = abs(dot(previous_n, other - sampled)) <= footprint;
 	return depth_motion;
+}
+
+bool gi_reprojection_valid(ivec2 pixel, uvec4 surface, vec2 previous_uv, ivec2 previous_pixel,
+		uvec4 previous, utexture2D history_geometry, out bool depth_motion) {
+	depth_motion = false;
+	float depth;
+	vec3 expected;
+	return gi_has_owner(surface) && all(equal(surface.xy, previous.xy)) &&
+			gi_history_position(pixel, surface, previous_uv, depth, expected) &&
+			gi_reprojection_match(surface, gi_normal(surface), previous_uv, previous_pixel, previous, history_geometry, depth, expected, depth_motion);
 }
 
 uint gi_hash(uint n) {
@@ -155,4 +180,9 @@ float gi_signal_luma(vec4 value) {
 	luma /= max(value.a, 1e-6);
 #endif
 	return log2(1.0 + luma);
+}
+
+vec4 gi_broad_moments(vec4 local, float count) {
+	float luma = log2(1.0 + dot(local.rgb, GI_LUMA) / max(local.a, 1e-6));
+	return vec4(luma, luma * luma, count, gi.settings.x);
 }

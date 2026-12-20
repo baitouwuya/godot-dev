@@ -42,7 +42,7 @@ void main() {
 		ivec2 at = tile.xy + ivec2(0, (i / 4) * grid_size.y);
 		sh[i] = texelFetch(probe_sh_in, ivec3(at, base_layer + (i % 4)), 0);
 	}
-	sh[1].a = sh[2].a = sh[3].a = 0.0; // Discard batch count and scramble.
+	sh[1].a = sh[2].a = sh[3].a = 0.0; // Discard batch count and phase.
 	float total_w = 1.0;
 
 	for (int dy = -1; dy <= 1; ++dy) {

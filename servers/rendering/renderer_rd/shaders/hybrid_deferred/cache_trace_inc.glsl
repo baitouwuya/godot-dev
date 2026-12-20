@@ -121,7 +121,6 @@ struct CacheHit {
 	float distance;
 	float opacity; // Geometric blockage, even without outgoing radiance.
 	float measured; // Subset with a valid lighting sample, including measured black.
-	float pitch; // Footprint of the first hit, not necessarily cascade zero.
 };
 
 // Intersect a half-open clipmap without dividing by zero on axis-aligned rays.
@@ -225,7 +224,7 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 			entries[c] = span.x;
 		}
 	}
-	CacheHit result = CacheHit(vec3(0.0), max_distance, 0.0, 0.0, 0.0);
+	CacheHit result = CacheHit(vec3(0.0), max_distance, 0.0, 0.0);
 	float t = 0.0;
 	// Cache only the current absolute brick, never a wrapped torus address.
 	// The next finer entry (including pending-brick exits) expires the mask
@@ -296,7 +295,6 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 				bool second = hit_b < hit_a || (hit_a == hit_b && dot(cache_face_normal(a), ray) > dot(cache_face_normal(b), ray));
 				if (result.opacity == 0.0) {
 					result.distance = min(hit_a, hit_b);
-					result.pitch = pitch;
 				}
 				uvec4 surface = second ? b : a;
 				float opacity = float(surface.y >> 24u) / 255.0;

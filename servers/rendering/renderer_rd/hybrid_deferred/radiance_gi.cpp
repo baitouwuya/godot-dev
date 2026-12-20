@@ -71,6 +71,7 @@ struct RadianceGI::Kernels {
 		INTEGRATE_SPLINE,
 		RECOVER,
 		CLASSIFY,
+		COMPOSE_REFLECTIONS,
 		REFLECT,
 		REFLECT_MSAA,
 		REFLECT_STEREO,
@@ -186,11 +187,11 @@ void RadianceGI::init(bool p_sky_array) {
 	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAYS_16\n", "\n#define PROBE_RAYS_32\n", "\n#define PROBE_RAYS_64\n" }, sky + "\n#define PROBE_BATCHES " + itos(HybridBuffers::PROBE_BATCHES) + "\n");
 	k.filter.initialize(Vector<String>{ "" });
 	k.integrate.initialize(Vector<String>{ "\n#define LINEAR_GATHER\n", "", "\n#define RECOVER_RECEIVERS\n" }, sky);
-	k.classify.initialize(Vector<String>{ "" });
+	k.classify.initialize(Vector<String>{ "", "\n#define COMPOSE_GLOSSY\n" });
 	k.reflect.initialize(Vector<String>{ "", ms, vr, vr + ms }, sky);
 	k.temporal.initialize(Vector<String>{ "", specular });
 	k.atrous.initialize(Vector<String>{ "", specular });
-	const int variant_counts[] = { 9, 1, 3, 1, 3, 1, 4, 2, 2 };
+	const int variant_counts[] = { 9, 1, 3, 1, 3, 2, 4, 2, 2 };
 	uint32_t slot = 0;
 	for (uint32_t i = 0; i < 9; ++i) {
 		k.versions[i] = k.programs[i]->version_create();
@@ -355,55 +356,62 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const uint32_t integrate_pass = level == 0 ? Kernels::INTEGRATE_LINEAR : Kernels::INTEGRATE_SPLINE;
 	const RID receivers = cache_set(Kernels::RECOVER);
 	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, current.probe_batches), image(4, eye.filtered_probes), texture(5, eye.hiz) }, nullptr, 0, RID(), 2) ||
-			!k.dispatch(integrate_pass, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.filtered_probes), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.wavelet) }) ||
-			!k.dispatch(Kernels::RECOVER, signal_groups, { ubo, texture(1, current.geometry), image(5, eye.raw[0]), image(6, eye.wavelet) }, nullptr, 0, receivers)) {
+			!k.dispatch(integrate_pass, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.filtered_probes), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.raw[1]) }) ||
+			!k.dispatch(Kernels::RECOVER, signal_groups, { ubo, texture(1, current.geometry), image(5, eye.raw[0]), image(6, eye.raw[1]) }, nullptr, 0, receivers)) {
 		return false;
 	}
 	const int passes = CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/denoiser_passes")), 0, 5);
-	// Integration writes the broad directional estimate to the wavelet scratch.
-	// Consume it before either denoiser starts ping-ponging that allocation.
+	const RD::Uniform g = texture(1, current.geometry);
+	const RD::Uniform m = texture(2, eye.motion);
+	const RD::Uniform old_g = texture(3, previous.geometry);
+	// Keep the local, premultiplied part of E/pi separate from the visible sky.
+	// Transport both with exactly the same receiver weights, before tracing any
+	// glossy rays. The glossy history destination is scratch until then.
+	RSG::viewport->capture_pass_timestamp("Hybrid GI Denoise Diffuse");
+	if (!k.dispatch(Kernels::TEMPORAL_DIFFUSE, signal_groups, { ubo, g, m, old_g, texture(4, eye.raw[0]), texture(5, previous.signal[0]), texture(6, previous.moments[0]), texture(7, eye.raw[1]), image(8, current.signal[0]), image(9, current.moments[0]), texture(10, previous.broad), image(11, current.broad) })) {
+		return false;
+	}
+	RID diffuse = current.signal[0];
+	RID broad = current.broad;
+	for (int pass = 0; pass < passes; ++pass) {
+		const int step = 1 << pass;
+		const bool to_raw = (passes - pass) & 1;
+		const RID destination = to_raw ? eye.raw[0] : eye.wavelet;
+		const RID local = to_raw ? eye.raw[1] : current.signal[1];
+		if (!k.dispatch(Kernels::ATROUS_DIFFUSE, signal_groups, { ubo, g, texture(2, diffuse), texture(3, current.moments[0]), image(4, destination), texture(5, broad), image(6, local) }, &step, sizeof(step))) {
+			return false;
+		}
+		diffuse = destination;
+		broad = local;
+	}
+	eye.filtered[0] = diffuse;
+
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Reflections");
-	const RID final_specular = passes ? eye.raw[1] : current.signal[1];
-	if (!k.dispatch(Kernels::CLASSIFY, signal_groups, { ubo, texture(1, current.geometry), texture(2, eye.wavelet), image(3, final_specular), image(4, current.moments[1]), storage(5, eye.reflection_tiles), storage(6, eye.reflection_indirect) }) ||
+	const RD::Uniform active_tiles = storage(10, eye.reflection_tiles);
+	if (!k.dispatch(Kernels::CLASSIFY, signal_groups, { ubo, g, texture(2, broad), image(3, eye.reflection), image(4, current.moments[1]), storage(5, eye.reflection_tiles), storage(6, eye.reflection_indirect), texture(7, current.moments[0]) }) ||
 			!k.dispatch_indirect(Kernels::REFLECT + source_variant, eye.reflection_indirect,
-					{ ubo, depth, geometry, velocity, previous_geometry, previous_radiance, texture(6, mrt(HybridBuffers::NORMALS)), image(7, eye.raw[1]), image(8, eye.hit_distance), texture(9, eye.wavelet), storage(10, eye.reflection_tiles) },
+					{ ubo, depth, geometry, velocity, previous_geometry, previous_radiance, texture(6, mrt(HybridBuffers::NORMALS)), image(7, eye.wavelet), image(8, eye.hit_distance), texture(9, broad), active_tiles },
 					multiview ? source_push : nullptr, multiview ? sizeof(source_push) : 0, reflection_set)) {
 		return false;
 	}
-	for (uint32_t signal = 0; signal < 2; ++signal) {
-		RSG::viewport->capture_pass_timestamp(signal == 0 ? "Hybrid GI Denoise Diffuse" : "Hybrid GI Denoise Specular");
-		const RD::Uniform g = texture(1, current.geometry);
-		const RD::Uniform m = texture(2, eye.motion);
-		const RD::Uniform old_g = texture(3, previous.geometry);
-		const RD::Uniform raw = texture(4, eye.raw[signal]);
-		const RD::Uniform history = texture(5, previous.signal[signal]);
-		const RD::Uniform old_m = texture(6, previous.moments[signal]);
-		const RD::Uniform output = image(8, current.signal[signal]);
-		const RD::Uniform moments = image(9, current.moments[signal]);
-		const RD::Uniform active_tiles = storage(10, eye.reflection_tiles);
-		const bool filtered = signal == 0 ?
-				k.dispatch(Kernels::TEMPORAL_DIFFUSE, signal_groups, { ubo, g, m, old_g, raw, history, old_m, output, moments }) :
-				k.dispatch_indirect(Kernels::TEMPORAL_SPECULAR, eye.reflection_indirect, { ubo, g, m, old_g, raw, history, old_m, texture(7, eye.hit_distance), output, moments, active_tiles });
-		if (!filtered) {
+	RSG::viewport->capture_pass_timestamp("Hybrid GI Denoise Specular");
+	if (!k.dispatch_indirect(Kernels::TEMPORAL_SPECULAR, eye.reflection_indirect, { ubo, g, m, old_g, texture(4, eye.wavelet), texture(5, previous.signal[1]), texture(6, previous.moments[1]), texture(7, eye.hit_distance), image(8, current.signal[1]), image(9, current.moments[1]), active_tiles })) {
+		return false;
+	}
+	// Keep the glossy history unblended; apply roughness once after filtering.
+	RID specular = current.signal[1];
+	for (int pass = 0; pass < passes; ++pass) {
+		const int step = 1 << pass;
+		const RID destination = ((passes - pass) & 1) ? eye.wavelet : eye.reflection;
+		if (!k.dispatch_indirect(Kernels::ATROUS_SPECULAR, eye.reflection_indirect, { ubo, g, texture(2, specular), texture(3, current.moments[1]), image(4, destination), active_tiles }, &step, sizeof(step))) {
 			return false;
 		}
-		RID source = current.signal[signal];
-		for (int pass = 0; pass < passes; ++pass) {
-			const int step = 1 << pass;
-			// Temporal consumed raw. Ping-pong backwards from that destination
-			// so both lobes can share one temporary, for any pass count.
-			const RID target = ((passes - pass) & 1) ? eye.raw[signal] : eye.wavelet;
-			const RD::Uniform statistics = texture(3, current.moments[signal]);
-			const bool denoised = signal == 0 ?
-					k.dispatch(Kernels::ATROUS_DIFFUSE, signal_groups, { ubo, g, texture(2, source), statistics, image(4, target) }, &step, sizeof(step)) :
-					k.dispatch_indirect(Kernels::ATROUS_SPECULAR, eye.reflection_indirect, { ubo, g, texture(2, source), statistics, image(4, target), active_tiles }, &step, sizeof(step));
-			if (!denoised) {
-				return false;
-			}
-			source = target;
-		}
-		eye.filtered[signal] = source;
+		specular = destination;
 	}
+	if (!k.dispatch_indirect(Kernels::COMPOSE_REFLECTIONS, eye.reflection_indirect, { ubo, g, texture(2, broad), image(3, eye.reflection), texture(4, specular), texture(5, current.moments[1]), active_tiles })) {
+		return false;
+	}
+	eye.filtered[1] = eye.reflection;
 	eye.last_frame = frame;
 	eye.previous_camera = camera;
 	eye.previous_projection = projection;

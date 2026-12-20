@@ -26,9 +26,12 @@ vec2 screen_pixel(vec4 clip) {
 ScreenHit screen_history(ivec2 pixel, uvec4 surface, vec2 sample_pixel, float hit_t, bool diffuse) {
 	vec2 uv = gi_previous_uv(pixel, texelFetch(velocity, pixel, 0).xy);
 	ivec2 nearest = gi_previous_pixel(uv, 1);
-	if (!gi_inside(nearest)) {
+	float depth;
+	vec3 expected;
+	if (!gi_inside(nearest) || !gi_has_owner(surface) || !gi_history_position(pixel, surface, uv, depth, expected)) {
 		return ScreenHit(vec3(0.0), hit_t, 0.0);
 	}
+	vec3 normal = gi_normal(surface);
 	vec2 coord = vec2(gi.region.xy) + uv * vec2(gi.region.zw) - 0.5;
 	ivec2 base = ivec2(floor(coord));
 	vec3 sum = vec3(0.0);
@@ -39,8 +42,10 @@ ScreenHit screen_history(ivec2 pixel, uvec4 surface, vec2 sample_pixel, float hi
 		vec2 w = 1.0 - abs(vec2(tap) - coord);
 		float weight = diffuse ? w.x * w.y : 1.0;
 		bool depth_motion;
-		if (!gi_inside(tap) || !gi_reprojection_valid(pixel, surface, uv, tap,
-				texelFetch(previous_geometry, tap, 0), previous_geometry, depth_motion)) {
+		if (weight <= 0.0) {
+			continue;
+		}
+		if (!gi_inside(tap) || !gi_reprojection_match(surface, normal, uv, tap, texelFetch(previous_geometry, tap, 0), previous_geometry, depth, expected, depth_motion)) {
 			complete = false;
 			continue;
 		}
@@ -223,21 +228,17 @@ vec4 hybrid_trace(ivec2 pixel, uvec4 source, vec3 position, vec3 world_normal, v
 	if (!blocked) {
 		return vec4(hit.radiance, hit.opacity);
 	}
-	if (screen.confidence > 0.0) {
-		if (hit.opacity > 0.0 && hit.distance + hit.pitch < screen.distance) {
-			// A distinct nearer layer owns its share of transmittance.
-			return vec4(hit.radiance + screen.radiance * (1.0 - hit.opacity), 1.0);
-		}
-		// Both sources describe this crossing. Only cross-fade measured mass.
-		missing = 0.0;
-		return vec4(hit.radiance * (1.0 - screen.confidence) +
-				screen.radiance * (1.0 - hit.measured * (1.0 - screen.confidence)), 1.0);
+	float uncovered = 1.0 - hit.opacity;
+	vec4 contact = vec4(0.0);
+	if (uncovered > 0.0) {
+		vec3 point = world + world_normal * cache_bias(0) + world_direction * screen.distance;
+		contact = screen_contact_radiance(point, world_direction);
 	}
-	if (hit.opacity < 1.0) {
-		vec3 contact = world + world_normal * cache_bias(0) + world_direction * screen.distance;
-		vec4 value = screen_contact_radiance(contact, world_direction);
-		missing += (1.0 - hit.opacity) * (1.0 - value.a);
-		hit.radiance += value.rgb * (1.0 - hit.opacity);
-	}
-	return vec4(hit.radiance, 1.0);
+	// Treat the screen and cache as alternative measurements of this path.
+	// The fallback composites contact behind any nearer cache layer using
+	// only its remaining transmittance. Fade the entire fallback out as the
+	// screen becomes reliable, including at both confidence endpoints.
+	hit_distance = mix(hit_distance, screen.distance, screen.confidence);
+	missing = (missing + uncovered * (1.0 - contact.a)) * (1.0 - screen.confidence);
+	return vec4(mix(hit.radiance + uncovered * contact.rgb, screen.radiance, screen.confidence), 1.0);
 }

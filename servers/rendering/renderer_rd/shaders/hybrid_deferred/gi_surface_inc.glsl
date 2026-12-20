@@ -2,7 +2,7 @@
 const float GI_MIRROR_ROUGHNESS = 0.04;
 const float GI_LOBE_TOLERANCE = 0.08;
 
-// Transition from the narrow VNDF estimator to probe L0/L1 as GGX alpha
+// Transition from the narrow VNDF estimator to local irradiance as GGX alpha
 // widens. The tile cutoff is only an optimization at zero narrow weight.
 float gi_broad_weight(float roughness) {
 	return smoothstep(0.0, 0.5, roughness * roughness);
@@ -79,16 +79,13 @@ bool gi_spatial_match(uvec2 owner, bool moving, uvec4 tap) {
 
 // A bevel can meet either tangent plane, or turn between the two. A
 // parallel step has both signed offsets on the same side: reject it once
-// the gap exceeds a pixel. All arguments are in world space and metres.
-float gi_seam_weight(vec3 delta, vec3 n, vec3 other_n, float footprint, float radius) {
-	float alignment = dot(n, other_n);
+// the gap exceeds a pixel. Distances are in metres in the same basis.
+float gi_seam_weight(vec3 delta, vec2 planes, float alignment, float footprint, float radius) {
 	float distance_squared = dot(delta, delta);
 	if (alignment < 0.0 || distance_squared >= radius * radius) {
 		return 0.0;
 	}
-	float a = dot(n, delta);
-	float b = dot(other_n, delta);
-	float gap = a * b > 0.0 ? min(abs(a), abs(b)) : 0.0;
+	float gap = planes.x * planes.y > 0.0 ? min(abs(planes.x), abs(planes.y)) : 0.0;
 	return (1.0 - smoothstep(0.0, footprint, gap)) * (1.0 - distance_squared / (radius * radius)) *
 			(0.5 + 0.5 * alignment);
 }

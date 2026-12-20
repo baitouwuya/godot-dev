@@ -14,6 +14,10 @@ layout(set = 0, binding = 1) uniform utexture2D geometry;
 layout(set = 0, binding = 2) uniform texture2D signal_in;
 layout(set = 0, binding = 3) uniform texture2D moments;
 layout(rgba16f, set = 0, binding = 4) uniform restrict writeonly image2D signal_out;
+#ifndef MODE_SPECULAR
+layout(set = 0, binding = 5) uniform texture2D broad_in;
+layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D broad_out;
+#endif
 layout(push_constant, std430) uniform Params {
 	int step_size;
 } params;
@@ -32,18 +36,27 @@ void main() {
 	ivec2 full_size = textureSize(geometry, 0);
 	ivec2 pixel = min(sig_pixel * scale, full_size - 1);
 	uvec4 surface = texelFetch(geometry, pixel, 0);
-	vec4 center = texelFetch(signal_in, sig_pixel, 0);
 	float roughness = gi_roughness(surface);
 #ifdef MODE_SPECULAR
-	bool filter_pixel = roughness > GI_MIRROR_ROUGHNESS && gi_broad_weight(roughness) < 1.0 &&
+	if (!gi_valid(surface) || gi_broad_weight(roughness) >= 1.0) {
+		return;
+	}
+#endif
+	vec4 center = texelFetch(signal_in, sig_pixel, 0);
+#ifdef MODE_SPECULAR
+	bool filter_pixel = roughness > GI_MIRROR_ROUGHNESS &&
 			float(params.step_size) <= mix(1.0, 8.0, gi_broad_weight(roughness));
 #else
+	vec4 broad = texelFetch(broad_in, sig_pixel, 0);
 	// An unsupported center is not a measurement of black. Only the first
 	// (adjacent) stencil may fill it; wider steps must not jump an occluder.
 	bool filter_pixel = center.a > 0.0 || params.step_size == 1;
 #endif
 	if (!gi_valid(surface) || !filter_pixel) {
 		imageStore(signal_out, sig_pixel, center);
+#ifndef MODE_SPECULAR
+		imageStore(broad_out, sig_pixel, broad);
+#endif
 		return;
 	}
 	vec4 statistics = texelFetch(moments, sig_pixel, 0);
@@ -53,6 +66,7 @@ void main() {
 	// A converged center can skip the entire stencil, not the first pass.
 	if (params.step_size > 1 && variance == 0.0) {
 		imageStore(signal_out, sig_pixel, center);
+		imageStore(broad_out, sig_pixel, broad);
 		return;
 	}
 #endif
@@ -70,8 +84,22 @@ void main() {
 #endif
 	float total = supported ? kernel[0] * kernel[0] : 0.0;
 	vec4 sum = center * total;
+	mat3 inv_view_rotation = mat3(gi.inverse_view);
+#ifndef MODE_SPECULAR
+	vec4 broad_sum = broad * total;
+	float step_size = float(params.step_size);
+	float exponent = -1.0 / deviation;
+	float variance_scale = variance / (deviation * deviation);
+#endif
 	for (int y = -1; y <= 1; ++y) {
 		for (int x = -1; x <= 1; ++x) {
+#ifndef MODE_SPECULAR
+			// Wide passes correct low frequencies only. A cross stencil avoids
+			// diagonal jumps across silhouettes and halves their tap count.
+			if (params.step_size > 1 && x != 0 && y != 0) {
+				continue;
+			}
+#endif
 			ivec2 tap_sig = sig_pixel + ivec2(x, y) * params.step_size;
 			if ((x == 0 && y == 0) || any(lessThan(tap_sig, ivec2(0))) || any(greaterThanEqual(tap_sig, size))) {
 				continue;
@@ -84,25 +112,31 @@ void main() {
 			if (!gi_valid(neighbor)) {
 				continue; // Zero ID also identifies forward receivers; depth distinguishes empty taps.
 			}
-			vec3 other = gi_position(tap, gi_depth(neighbor));
-			vec3 other_normal = gi_normal(neighbor);
-			float plane_error = gi_plane_error(position, normal, other, other_normal);
-			float alignment = clamp(dot(normal, other_normal), 0.0, 1.0);
 			bool same_group = gi_spatial_match(surface.xy, gi_dynamic(surface), neighbor);
 			bool hole_fill = false;
 #ifndef MODE_SPECULAR
 			hole_fill = !supported && params.step_size == 1 &&
 					(same_group || (!gi_dynamic(neighbor) && !gi_dynamic(surface)));
 #endif
+			if (!same_group && !hole_fill) {
+				continue;
+			}
+			vec3 other_normal = gi_normal(neighbor);
+			float alignment = min(dot(normal, other_normal), 1.0);
+			if (!hole_fill && alignment < 0.85) {
+				continue;
+			}
+			vec3 delta = inv_view_rotation * (gi_position(tap, gi_depth(neighbor)) - position);
+			vec2 planes = vec2(dot(normal, delta), dot(other_normal, delta));
 			float geom_weight;
 			if (hole_fill) {
-				vec3 delta = mat3(gi.inverse_view) * (other - position);
-				geom_weight = gi_seam_weight(delta, normal, other_normal, tolerance, 2.0 * float(scale) * footprint);
+				geom_weight = gi_seam_weight(delta, planes, alignment, tolerance, 2.0 * float(scale) * footprint);
 				if (geom_weight <= 0.0) {
 					continue;
 				}
 			} else {
-				if (!same_group || plane_error >= tolerance || alignment < 0.85) {
+				float plane_error = max(abs(planes.x), abs(planes.y));
+				if (plane_error >= tolerance) {
 					continue;
 				}
 				geom_weight = 1.0 - smoothstep(0.0, tolerance, plane_error);
@@ -114,9 +148,10 @@ void main() {
 #endif
 			vec4 sample_signal = texelFetch(signal_in, tap_sig, 0);
 			// A low-confidence estimate must not gate a well-supported neighbor.
-			float delta_luma = abs(gi_signal_luma(sample_signal) - center_luma) * min(1.0, min(center.a, sample_signal.a));
-			float weight = kernel[abs(x)] * kernel[abs(y)] * geom_weight * exp2(-delta_luma / deviation);
+			float weight = kernel[abs(x)] * kernel[abs(y)] * geom_weight;
 #ifdef MODE_SPECULAR
+			float delta_luma = abs(gi_signal_luma(sample_signal) - center_luma) * min(1.0, min(center.a, sample_signal.a));
+			weight *= exp2(-delta_luma / deviation);
 			vec4 other_statistics = texelFetch(moments, tap_sig, 0);
 			if (other_statistics.z == 0.0) {
 				continue;
@@ -138,20 +173,27 @@ void main() {
 			if (sample_signal.a <= 0.0) {
 				continue;
 			}
-			weight *= hole_fill ? 1.0 : pow(alignment, 16.0);
 			if (supported) {
-				// Visibility boundaries survive even when two sides have equal
-				// luminance. Widen the kernel only for uncertain signals.
-				float difference = abs(gi_coverage(sample_signal) - gi_coverage(center));
-				weight *= exp2(-difference * float(params.step_size) / deviation);
+				// Diffuse coverage and luma are independent stop terms; combine
+				// their exponents instead of evaluating two transcendental ops.
+				float difference = abs(sample_signal.a - center.a);
+				float delta_luma = abs(gi_signal_luma(sample_signal) - center_luma);
+				float n2 = alignment * alignment;
+				float n4 = n2 * n2;
+				float n8 = n4 * n4;
+				weight *= n8 * n8 * exp2((difference * step_size + delta_luma) * exponent);
 				if (params.step_size > 1) {
-					weight *= variance / (deviation * deviation);
+					weight *= variance_scale;
 				}
 			}
+			broad_sum += texelFetch(broad_in, tap_sig, 0) * weight;
 #endif
 			sum += sample_signal * weight;
 			total += weight;
 		}
 	}
 	imageStore(signal_out, sig_pixel, total > 0.0 ? sum / total : center);
+#ifndef MODE_SPECULAR
+	imageStore(broad_out, sig_pixel, total > 0.0 ? broad_sum / total : broad);
+#endif
 }

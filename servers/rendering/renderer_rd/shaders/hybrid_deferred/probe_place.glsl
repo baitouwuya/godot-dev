@@ -22,7 +22,7 @@ layout(set = 0, binding = 4, std430) restrict buffer IndirectDispatch {
 	uint pad;
 };
 
-// One workgroup evaluates the 64 even texels in a 16x16 tile. Reduce
+// One workgroup evaluates the 64 even signal texels in a GI_PROBE_TILE tile. Reduce
 // non-negative scores and break ties in raster order as in a serial scan.
 shared uint best_score;
 shared uint best_lane;
@@ -49,11 +49,11 @@ void elect(float score) {
 void main() {
 	ivec2 tile = ivec2(gl_WorkGroupID.xy);
 	ivec2 local = ivec2(gl_LocalInvocationID.xy) * 2;
-	ivec2 pixel = tile * 16 + local;
+	ivec2 pixel = (tile * GI_PROBE_TILE + local) * gi_signal_stride();
 	ivec2 size = textureSize(geometry, 0);
 	uvec4 surface = all(lessThan(pixel, size)) ? texelFetch(geometry, pixel, 0) : uvec4(0u);
 	bool valid = gi_valid(surface);
-	vec2 offset = vec2(local) - 7.5;
+	vec2 offset = vec2(local) - 0.5 * float(GI_PROBE_TILE - 1);
 	float depth = gi_depth(surface);
 	float priority = depth / (1.0 + dot(offset, offset) * 0.008);
 	elect(valid ? priority : -1.0);

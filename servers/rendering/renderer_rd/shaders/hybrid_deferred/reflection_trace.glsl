@@ -55,11 +55,8 @@ void main() {
 	if (gi_valid(surface)) {
 		float roughness = gi_roughness(surface);
 		float broad_weight = gi_broad_weight(roughness);
-		vec4 broad = texelFetch(broad_reflection, sig_pixel, 0);
 		if (broad_weight >= 1.0) {
-			imageStore(reflection, sig_pixel, broad);
-			imageStore(hit_distance, sig_pixel, vec4(distance_to_hit));
-			return;
+			return; // Classification already published the filtered broad lobe.
 		}
 		// A checkerboard hole is legal only if its receiver had a real glossy
 		// sample last frame. Trace newly exposed edges instead of extrapolating
@@ -118,6 +115,7 @@ void main() {
 			vec3 world_direction = mat3(gi.inverse_view) * direction;
 			float missing;
 			radiance = hybrid_trace(pixel, surface, p, gi_normal(surface), world_direction, false, distance_to_hit, missing);
+			vec4 broad = missing > 0.0 ? texelFetch(broad_reflection, sig_pixel, 0) : vec4(0.0);
 			if (missing > 0.0 && broad.a > 0.0) {
 				// Inpaint unknown hit radiance with the local conditional mean.
 				// Do not change the silhouette or add environment on a blocked ray.
@@ -129,10 +127,10 @@ void main() {
 			}
 		} else {
 			// A rejected VNDF sample is not a black ray. The split-sum DFG
-			// already integrates the shading horizon.
-			radiance = broad;
+			// already integrates the shading horizon. Do not record a broad
+			// proxy as a new observation of the glossy lobe.
+			distance_to_hit = GI_SKIPPED_RAY;
 		}
-		radiance = mix(radiance, broad, broad_weight);
 	}
 	imageStore(reflection, sig_pixel, vec4(clamp(radiance.rgb, vec3(0.0), vec3(65504.0)), radiance.a));
 	imageStore(hit_distance, sig_pixel, vec4(distance_to_hit));

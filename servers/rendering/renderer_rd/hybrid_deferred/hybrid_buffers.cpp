@@ -111,7 +111,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 	if (view.allocated && view.signal_scale == target_scale && view.signal_size == target_signal_size) {
 		return true;
 	}
-	const Size2i probe_tiles = (size + Size2i(15, 15)) / 16;
+	const Size2i probe_tiles = (target_signal_size + Size2i(15, 15)) / 16;
 	const Size2i signal_groups = (target_signal_size + Size2i(7, 7)) / 8;
 	const String prefix = "radiance_eye_" + itos(p_view) + "_";
 	const String sig_prefix = prefix + (target_scale == 2 ? "h_" : "f_");
@@ -145,27 +145,15 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 		// Mono single-sample already has a 2D velocity SRV. MSAA needs the
 		// selected sample index, and XR inputs are array SRVs even per eye.
 		view.motion = msaa || views.size() > 1 ? texture(prefix, "motion") : layered_mrt[VELOCITY];
-		// One resolved grid followed by a ring of unfiltered quadrature batches.
-		// Keep eight array layers (two anchors x four coefficients) on all devices.
-		// Stack the visible environment and the premultiplied local field in Y.
-		const Size2i fields(probe_tiles.x, probe_tiles.y * 2);
-		const Size2i atlas(fields.x * (1 + PROBE_BATCHES), fields.y);
-		view.filtered_probes = texture(prefix, "filtered_probes", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fields, 8);
 		if (view.frame_uniforms.is_null()) {
 			view.frame_uniforms = RD::get_singleton()->uniform_buffer_create(sizeof(HybridGPU::RadianceGIUniforms));
-		}
-		if (view.probe_list.is_null()) {
-			const uint32_t max_probes = MAX(1u, uint32_t(probe_tiles.x * probe_tiles.y * 2));
-			view.probe_list = RD::get_singleton()->storage_buffer_create(max_probes * sizeof(uint32_t));
 		}
 		if (view.probe_indirect.is_null()) {
 			view.probe_indirect = RD::get_singleton()->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		}
-		if (view.motion.is_null() || view.filtered_probes.is_null() ||
-				view.frame_uniforms.is_null() || view.probe_list.is_null() || view.probe_indirect.is_null()) {
+		if (view.motion.is_null() || view.frame_uniforms.is_null() || view.probe_indirect.is_null()) {
 			return false;
 		}
-		view.probe_tiles = probe_tiles;
 		for (uint32_t i = 0; i < 2; ++i) {
 			History &history = view.history[i];
 			const String index = itos(i);
@@ -174,14 +162,25 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 			history.radiance = msaa ? texture(prefix, "scene_" + index) :
 					texture(prefix, "scene_" + index, RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, size, 1, 1, MRT_USAGE);
 			history.geometry = texture(prefix, "geometry_" + index, RD::DATA_FORMAT_R32G32B32A32_UINT);
-			history.placement = texture(prefix, "placement_" + index, RD::DATA_FORMAT_R32_UINT, probe_tiles, 2);
-			// Reprojection can follow an anchor into another tile or layer. Never
-			// race a neighboring workgroup overwriting the previous frame's ring.
-			history.probe_batches = texture(prefix, "probe_batches_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
-			if (history.radiance.is_null() || history.geometry.is_null() || history.placement.is_null() || history.probe_batches.is_null()) {
+			if (history.radiance.is_null() || history.geometry.is_null()) {
 				return false;
 			}
 		}
+	}
+	// One resolved grid followed by a ring of unfiltered quadrature batches.
+	// Keep eight array layers (two anchors x four coefficients) on all devices.
+	// Stack the visible environment and the premultiplied local field in Y.
+	const Size2i fields(probe_tiles.x, probe_tiles.y * 2);
+	const Size2i atlas(fields.x * (1 + PROBE_BATCHES), fields.y);
+	view.filtered_probes = texture(sig_prefix, "filtered_probes", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fields, 8);
+	view.probe_tiles = probe_tiles;
+	if (view.probe_list.is_valid()) {
+		RD::get_singleton()->free_rid(view.probe_list);
+	}
+	const uint32_t max_probes = uint32_t(probe_tiles.x * probe_tiles.y * 2);
+	view.probe_list = RD::get_singleton()->storage_buffer_create(max_probes * sizeof(uint32_t));
+	if (view.filtered_probes.is_null() || view.probe_list.is_null()) {
+		return false;
 	}
 	if (view.reflection_tiles.is_valid()) {
 		RD::get_singleton()->free_rid(view.reflection_tiles);
@@ -192,14 +191,20 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 	if (view.reflection_indirect.is_null()) {
 		view.reflection_indirect = RD::get_singleton()->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	}
+	view.reflection = texture(sig_prefix, "reflection", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
 	view.hit_distance = texture(sig_prefix, "hit_distance", RD::DATA_FORMAT_R32_SFLOAT, target_signal_size);
 	view.wavelet = texture(sig_prefix, "wavelet", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
-	if (view.wavelet.is_null() || view.hit_distance.is_null() || view.reflection_tiles.is_null() || view.reflection_indirect.is_null()) {
+	if (view.reflection.is_null() || view.wavelet.is_null() || view.hit_distance.is_null() || view.reflection_tiles.is_null() || view.reflection_indirect.is_null()) {
 		return false;
 	}
 	for (uint32_t i = 0; i < 2; ++i) {
 		History &history = view.history[i];
 		const String index = itos(i);
+		history.placement = texture(sig_prefix, "placement_" + index, RD::DATA_FORMAT_R32_UINT, probe_tiles, 2);
+		// Reprojection can follow an anchor into another tile or layer. Never
+		// race a neighboring workgroup overwriting the previous frame's ring.
+		history.probe_batches = texture(sig_prefix, "probe_batches_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
+		history.broad = texture(sig_prefix, "broad_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
 		view.raw[i] = texture(sig_prefix, "raw_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
 		for (uint32_t j = 0; j < 2; ++j) {
 			const String suffix = index + "_" + itos(j);
@@ -209,7 +214,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 				return false;
 			}
 		}
-		if (view.raw[i].is_null()) {
+		if (view.raw[i].is_null() || history.placement.is_null() || history.probe_batches.is_null() || history.broad.is_null()) {
 			return false;
 		}
 	}
