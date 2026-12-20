@@ -82,7 +82,7 @@ if env["platform"] != "web" and (env["vulkan"] or env["d3d12"] or (env["platform
     env_fsr3_vendor.disable_warnings()
     fsr3_sources = ["ffx_assert.cpp", "ffx_message.cpp", "ffx_object_management.cpp", "ffx_fsr3upscaler.cpp"]
     env_fsr3_vendor.add_source_files(env.servers_sources, [fsr3_dir + f for f in fsr3_sources])
-    env_fsr3.add_source_files(env.servers_sources, "fsr3.cpp")
+    env_fsr3.add_source_files(env.servers_sources, ["fsr3.cpp", "temporal_input_preparation.cpp"])
     if env["platform"] == "windows" and env["arch"] == "x86_64":
         env_ffx_api = env.Clone()
         env_ffx_api.Prepend(CPPPATH=["#thirdparty", "#thirdparty/vulkan/include"])
@@ -94,9 +94,12 @@ if env["platform"] != "web" and (env["vulkan"] or env["d3d12"] or (env["platform
 # Godot source files
 
 module_obj = []
+if env["platform"] == "macos" and env["metal"]:
+    env_effects.add_source_files(module_obj, "metal_fx_frame_interpolation.cpp")
 
 if not methods.add_source_files_scu(env_effects, module_obj, "*.cpp"):
-    env_effects.add_source_files(module_obj, [f for f in Glob("*.cpp") if f.name not in ("fsr3.cpp", "fsr3_ffx_api.cpp")])
+    separate = ("fsr3.cpp", "fsr3_ffx_api.cpp", "temporal_input_preparation.cpp", "metal_fx_frame_interpolation.cpp")
+    env_effects.add_source_files(module_obj, [f for f in Glob("*.cpp") if f.name not in separate])
 env.servers_sources += module_obj
 
 # Needed to force rebuilding the module files when the thirdparty library is updated.

@@ -36,43 +36,27 @@
 
 #ifdef METAL_ENABLED
 
-#include "core/templates/paged_allocator.h"
 #include "servers/rendering/renderer_rd/effects/spatial_upscaler.h"
 #include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_device_driver.h"
 
 namespace MTLFX {
-class SpatialScalerBase;
-class TemporalScalerBase;
+class FrameInterpolatableScaler;
+class SpatialScaler;
+class TemporalScaler;
 } //namespace MTLFX
 
 namespace RendererRD {
 
 struct MFXSpatialContext {
-	MTLFX::SpatialScalerBase *scaler = nullptr;
+	MTLFX::SpatialScaler *scaler = nullptr;
 	MFXSpatialContext() = default;
+	MFXSpatialContext(const MFXSpatialContext &) = delete;
+	MFXSpatialContext &operator=(const MFXSpatialContext &) = delete;
 	~MFXSpatialContext();
 };
 
 class MFXSpatialEffect : public SpatialUpscaler {
-	struct CallbackArgs {
-		MFXSpatialEffect *owner = nullptr;
-		MTLFX::SpatialScalerBase *scaler = nullptr;
-		RDD::TextureID src;
-		RDD::TextureID dst;
-
-		CallbackArgs(MFXSpatialEffect *p_owner, RDD::TextureID p_src, RDD::TextureID p_dst, const MFXSpatialContext &p_ctx) :
-				owner(p_owner), scaler(p_ctx.scaler), src(p_src), dst(p_dst) {}
-
-		static void free(CallbackArgs **p_args) {
-			(*p_args)->owner->args_allocator.free(*p_args);
-			*p_args = nullptr;
-		}
-	};
-
-	PagedAllocator<CallbackArgs, true, 16> args_allocator;
-	static void callback(RDD *p_driver, RDD::CommandBufferID p_command_buffer, CallbackArgs *p_userdata);
-
 public:
 	virtual const Span<char> get_label() const final { return "MetalFX Spatial Upscale"; }
 	virtual void ensure_context(Ref<RenderSceneBuffersRD> p_render_buffers) final;
@@ -86,65 +70,25 @@ public:
 	};
 
 	MFXSpatialContext *create_context(CreateParams p_params) const;
-
-	MFXSpatialEffect();
-	~MFXSpatialEffect();
 };
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 
 struct MFXTemporalContext {
-	MTLFX::TemporalScalerBase *scaler = nullptr;
+	MTLFX::TemporalScaler *scaler = nullptr;
+	bool reactive_enabled = false;
+	RID zero_mask;
+
+	// Borrowed. Attach only when this scaler is encoded before FI in the same frame.
+	MTLFX::FrameInterpolatableScaler *get_frame_interpolatable_scaler() const;
 	MFXTemporalContext() = default;
+	MFXTemporalContext(const MFXTemporalContext &) = delete;
+	MFXTemporalContext &operator=(const MFXTemporalContext &) = delete;
 	~MFXTemporalContext();
 };
 
 class MFXTemporalEffect {
-	struct CallbackArgs {
-		MFXTemporalEffect *owner = nullptr;
-		MTLFX::TemporalScalerBase *scaler = nullptr;
-		RDD::TextureID src;
-		RDD::TextureID depth;
-		RDD::TextureID motion;
-		RDD::TextureID exposure;
-		Vector2 jitter_offset;
-		RDD::TextureID dst;
-		bool reset = false;
-
-		CallbackArgs(
-				MFXTemporalEffect *p_owner,
-				RDD::TextureID p_src,
-				RDD::TextureID p_depth,
-				RDD::TextureID p_motion,
-				RDD::TextureID p_exposure,
-				Vector2 p_jitter_offset,
-				RDD::TextureID p_dst,
-				const MFXTemporalContext &p_ctx,
-				bool p_reset) :
-				owner(p_owner),
-				scaler(p_ctx.scaler),
-				src(p_src),
-				depth(p_depth),
-				motion(p_motion),
-				exposure(p_exposure),
-				jitter_offset(p_jitter_offset),
-				dst(p_dst),
-				reset(p_reset) {}
-
-		static void free(CallbackArgs **p_args) {
-			(*p_args)->owner->args_allocator.free(*p_args);
-			*p_args = nullptr;
-		}
-	};
-
-	PagedAllocator<CallbackArgs, true, 16> args_allocator;
-
-	static void callback(RDD *p_driver, RDD::CommandBufferID p_command_buffer, CallbackArgs *p_userdata);
-
 public:
-	MFXTemporalEffect();
-	~MFXTemporalEffect();
-
 	struct CreateParams {
 		Vector2i input_size;
 		Vector2i output_size;
@@ -162,13 +106,14 @@ public:
 		RID src;
 		RID depth;
 		RID motion;
-		RID exposure;
+		RID exposure; // Supplied by the current Forward+ caller; not a MetalFX exposure multiplier.
+		RID reactive;
 		RID dst;
 		Vector2 jitter_offset;
 		bool reset = false;
 	};
 
-	void process(MFXTemporalContext *p_ctx, Params p_params);
+	Error process(MFXTemporalContext *p_ctx, const Params &p_params);
 };
 
 #endif

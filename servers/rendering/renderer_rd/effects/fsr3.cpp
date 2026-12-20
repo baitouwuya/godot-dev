@@ -35,23 +35,21 @@
 #ifdef FSR3_NATIVE_ENABLED
 
 #include "fsr3_frame.h"
+#include "temporal_input_preparation.h"
 
 #include "core/config/project_settings.h"
 #include "core/math/math_funcs_binary.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_accumulate_pass.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_autogen_reactive_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_clear_uint.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_debug_view_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_exposure.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_luma_instability_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_luma_pyramid_pass.glsl.gen.h"
-#include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_prepare_inputs_godot.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_prepare_inputs_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_prepare_reactivity_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_rcas_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_shading_change_pass.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/fsr3/fsr3_shading_change_pyramid_pass.glsl.gen.h"
-#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 
@@ -133,9 +131,7 @@ FfxSurfaceFormat to_sdk_format(RD::DataFormat p_format) {
 		}
 	}
 	// The SDK samples the depth aspect as a float.
-	if (p_format == RD::DATA_FORMAT_D16_UNORM || p_format == RD::DATA_FORMAT_X8_D24_UNORM_PACK32 ||
-			p_format == RD::DATA_FORMAT_D32_SFLOAT || p_format == RD::DATA_FORMAT_D24_UNORM_S8_UINT ||
-			p_format == RD::DATA_FORMAT_D32_SFLOAT_S8_UINT) {
+	if (TemporalInputPreparation::is_depth_format(p_format)) {
 		return FFX_SURFACE_FORMAT_R32_FLOAT;
 	}
 	return FFX_SURFACE_FORMAT_UNKNOWN;
@@ -329,14 +325,9 @@ struct FSR3Effect::Pipelines : RefCounted {
 	};
 
 	Pass passes[FFX_FSR3UPSCALER_PASS_COUNT];
-	Pass reactive_r8;
-	Pass prepare_velocity;
-	Pass prepare_velocity_msaa;
-	Pass prepare_velocity_and_depth;
+	TemporalInputPreparation inputs;
 	Pass exposure;
 	Pass clear_uint;
-	RID point_sampler;
-	RID linear_sampler;
 
 	Fsr3PrepareInputsPassShaderRD prepare_inputs_shader;
 	Fsr3LumaPyramidPassShaderRD luma_pyramid_shader;
@@ -347,23 +338,12 @@ struct FSR3Effect::Pipelines : RefCounted {
 	Fsr3AccumulatePassShaderRD accumulate_shader;
 	Fsr3RcasPassShaderRD rcas_shader;
 	Fsr3DebugViewPassShaderRD debug_view_shader;
-	Fsr3AutogenReactivePassShaderRD reactive_shader;
-	Fsr3PrepareInputsGodotShaderRD prepare_velocity_shader;
 	Fsr3ExposureShaderRD exposure_shader;
 	Fsr3ClearUintShaderRD clear_uint_shader;
 
 	bool initialize() {
 		RD *rd = RD::get_singleton();
-		RD::SamplerState sampler;
-		sampler.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
-		sampler.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
-		sampler.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
-		point_sampler = rd->sampler_create(sampler);
-		sampler.mag_filter = RD::SAMPLER_FILTER_LINEAR;
-		sampler.min_filter = RD::SAMPLER_FILTER_LINEAR;
-		sampler.mip_filter = RD::SAMPLER_FILTER_LINEAR;
-		linear_sampler = rd->sampler_create(sampler);
-		if (point_sampler.is_null() || linear_sampler.is_null()) {
+		if (!inputs.initialize()) {
 			return false;
 		}
 
@@ -402,14 +382,9 @@ struct FSR3Effect::Pipelines : RefCounted {
 		auto init = [&](FfxFsr3UpscalerPass p_pass, ShaderRD &r_shader, Span<const Binding> p_bindings) {
 			return init_pass(passes[p_pass], r_shader, init_shader(r_shader, 1), 0, p_bindings);
 		};
-		prepare_velocity_shader.initialize(Vector<String>({ "", "#define RESOLVE_MSAA\n", "#define COPY_DEPTH\n" }));
-		reactive_shader.initialize(Vector<String>({ "", "#define FSR3UPSCALER_GODOT_REACTIVE_R8\n" }), defines);
-		const RID reactive_version = reactive_shader.version_create();
-		passes[FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE].owner = &reactive_shader;
-		passes[FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE].version = reactive_version;
-		const RID velocity_version = prepare_velocity_shader.version_create();
-		prepare_velocity.owner = &prepare_velocity_shader;
-		prepare_velocity.version = velocity_version;
+		// The native SDK references this pass; the shared preparation owns its lifetime.
+		const auto &reactive = inputs.get_reactive_r32_pass();
+		passes[FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE] = { nullptr, RID(), reactive.shader, reactive.pipeline, AUTOGEN_REACTIVE };
 		if (!(init(FFX_FSR3UPSCALER_PASS_PREPARE_INPUTS, prepare_inputs_shader, PREPARE_INPUTS) &&
 					init(FFX_FSR3UPSCALER_PASS_LUMA_PYRAMID, luma_pyramid_shader, LUMA_PYRAMID) &&
 					init(FFX_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID, shading_change_pyramid_shader, SHADING_CHANGE_PYRAMID) &&
@@ -418,9 +393,6 @@ struct FSR3Effect::Pipelines : RefCounted {
 					init(FFX_FSR3UPSCALER_PASS_LUMA_INSTABILITY, luma_instability_shader, LUMA_INSTABILITY) &&
 					init(FFX_FSR3UPSCALER_PASS_RCAS, rcas_shader, RCAS) &&
 					init(FFX_FSR3UPSCALER_PASS_DEBUG_VIEW, debug_view_shader, DEBUG_VIEW) &&
-					init_pass(passes[FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE], reactive_shader, reactive_version, 0, AUTOGEN_REACTIVE) &&
-					init_pass(prepare_velocity, prepare_velocity_shader, velocity_version, 0, {}) &&
-					init_pass(prepare_velocity_msaa, prepare_velocity_shader, velocity_version, 1, {}) &&
 					init_pass(exposure, exposure_shader, init_shader(exposure_shader, 1), 0, {}) &&
 					init_pass(clear_uint, clear_uint_shader, init_shader(clear_uint_shader, 1), 0, {}))) {
 			return false;
@@ -430,12 +402,6 @@ struct FSR3Effect::Pipelines : RefCounted {
 		const bool ready = init_pass(passes[FFX_FSR3UPSCALER_PASS_ACCUMULATE], accumulate_shader, version, 0, ACCUMULATE) &&
 				init_pass(sharpen, accumulate_shader, version, 1, ACCUMULATE);
 		sharpen.version = RID(); // Both permutations share the accumulate version.
-#ifdef FSR3_FFX_API_ENABLED
-		if (rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R8_UNORM, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT)) {
-			init_pass(reactive_r8, reactive_shader, reactive_version, 1, AUTOGEN_REACTIVE);
-			init_pass(prepare_velocity_and_depth, prepare_velocity_shader, velocity_version, 2, {});
-		}
-#endif
 		return ready;
 	}
 
@@ -449,31 +415,15 @@ struct FSR3Effect::Pipelines : RefCounted {
 				p_pass.owner->version_free(p_pass.version);
 			}
 		};
-		if (reactive_r8.pipeline.is_valid()) {
-			rd->free_rid(reactive_r8.pipeline);
-		}
 		// Accumulate and its sharpen permutation share a shader version.
 		free_pass(passes[FFX_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN]);
 		for (uint32_t i = 0; i < FFX_FSR3UPSCALER_PASS_COUNT; ++i) {
-			if (i != FFX_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN) {
+			if (i != FFX_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN && i != FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE) {
 				free_pass(passes[i]);
 			}
 		}
-		if (prepare_velocity_msaa.pipeline.is_valid()) {
-			rd->free_rid(prepare_velocity_msaa.pipeline);
-		}
-		if (prepare_velocity_and_depth.pipeline.is_valid()) {
-			rd->free_rid(prepare_velocity_and_depth.pipeline);
-		}
-		free_pass(prepare_velocity);
 		free_pass(exposure);
 		free_pass(clear_uint);
-		if (point_sampler.is_valid()) {
-			rd->free_rid(point_sampler);
-		}
-		if (linear_sampler.is_valid()) {
-			rd->free_rid(linear_sampler);
-		}
 	}
 };
 
@@ -720,8 +670,8 @@ struct FSR3Context::NativeProvider {
 	Error execute_compute(const FfxComputeJobDescription &p_job) {
 		const auto &pass = *static_cast<const FSR3Effect::Pipelines::Pass *>(p_job.pipeline.pipeline);
 		LocalVector<RD::Uniform> uniforms;
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, POINT_SAMPLER, pipelines->point_sampler));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, LINEAR_SAMPLER, pipelines->linear_sampler));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, POINT_SAMPLER, pipelines->inputs.get_point_sampler()));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, LINEAR_SAMPLER, pipelines->inputs.get_linear_sampler()));
 		for (uint32_t i = 0; i < p_job.pipeline.srvTextureCount; ++i) {
 			Resource *resource = resolve(p_job.srvTextures[i].resource);
 			ERR_FAIL_NULL_V(resource, ERR_INVALID_PARAMETER);
@@ -952,18 +902,12 @@ struct FSR3Context::FramePreparation {
 	Ref<FSR3Effect::Pipelines> pipelines;
 	Size2i render_size;
 	Size2i target_size;
-	RID prepared_velocity;
-	RID prepared_depth;
+	TemporalInputPreparation::Buffers buffers{ render_size };
 	RID converted_exposure;
-	RID generated_reactive;
-	RID generated_reactive_r8;
-	RID reactive_constants;
 
 	~FramePreparation() {
-		for (RID texture : { prepared_velocity, prepared_depth, converted_exposure, generated_reactive, generated_reactive_r8, reactive_constants }) {
-			if (texture.is_valid()) {
-				rd->free_rid(texture);
-			}
+		if (converted_exposure.is_valid()) {
+			rd->free_rid(converted_exposure);
 		}
 	}
 
@@ -999,7 +943,7 @@ struct FSR3Context::FramePreparation {
 				ERR_INVALID_PARAMETER);
 		ERR_FAIL_COND_V(!ensure_r32_image(converted_exposure, Size2i(1, 1), "FSR3 Exposure"), ERR_CANT_CREATE);
 		const auto &pass = pipelines->exposure;
-		RD::Uniform input(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ pipelines->point_sampler, p_luminance }));
+		RD::Uniform input(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ pipelines->inputs.get_point_sampler(), p_luminance }));
 		RD::Uniform output(RD::UNIFORM_TYPE_IMAGE, 1, converted_exposure);
 		RID set = UniformSetCacheRD::get_singleton()->get_cache(pass.shader, 0, input, output);
 		ERR_FAIL_COND_V(set.is_null(), ERR_CANT_CREATE);
@@ -1009,111 +953,6 @@ struct FSR3Context::FramePreparation {
 		rd->compute_list_bind_uniform_set(list, set, 0);
 		rd->compute_list_set_push_constant(list, scale, sizeof(scale));
 		rd->compute_list_dispatch(list, 1, 1, 1);
-		rd->compute_list_end();
-		return OK;
-	}
-
-	Error prepare_reactive(RID p_opaque, RID p_color, bool p_r8) {
-		RD::TextureFormat opaque_format;
-		ERR_FAIL_COND_V(!validate_texture(p_opaque, render_size, RD::TEXTURE_USAGE_SAMPLING_BIT, opaque_format) || opaque_format.format != RD::DATA_FORMAT_R16G16B16A16_SFLOAT, ERR_INVALID_PARAMETER);
-		RID &mask = p_r8 ? generated_reactive_r8 : generated_reactive;
-		if (mask.is_null()) {
-			RD::TextureFormat format;
-			format.width = render_size.x;
-			format.height = render_size.y;
-			format.format = p_r8 ? RD::DATA_FORMAT_R8_UNORM : RD::DATA_FORMAT_R32_SFLOAT;
-			format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-			mask = rd->texture_create(format, RD::TextureView());
-			ERR_FAIL_COND_V(mask.is_null(), ERR_CANT_CREATE);
-			rd->set_resource_name(mask, "FSR3 Reactive Mask");
-		}
-		if (reactive_constants.is_null()) {
-			const Fsr3UpscalerGenerateReactiveConstants constants = { 0.9f, 0.0f, 0.0f,
-				FFX_FSR3UPSCALER_AUTOREACTIVEFLAGS_APPLY_TONEMAP | FFX_FSR3UPSCALER_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX };
-			reactive_constants = rd->uniform_buffer_create(sizeof(constants), Span(reinterpret_cast<const uint8_t *>(&constants), sizeof(constants)));
-			ERR_FAIL_COND_V(reactive_constants.is_null(), ERR_CANT_CREATE);
-		}
-		const auto &pass = p_r8 ? pipelines->reactive_r8 : pipelines->passes[FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE];
-		RD::Uniform opaque(RD::UNIFORM_TYPE_TEXTURE, 0, p_opaque);
-		RD::Uniform color(RD::UNIFORM_TYPE_TEXTURE, 1, p_color);
-		RD::Uniform output(RD::UNIFORM_TYPE_IMAGE, 2, mask);
-		RD::Uniform constants(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 5, reactive_constants);
-		RD::Uniform point(RD::UNIFORM_TYPE_SAMPLER, POINT_SAMPLER, pipelines->point_sampler);
-		RD::Uniform linear(RD::UNIFORM_TYPE_SAMPLER, LINEAR_SAMPLER, pipelines->linear_sampler);
-		RID set = UniformSetCacheRD::get_singleton()->get_cache(pass.shader, 0, opaque, color, output, constants, point, linear);
-		ERR_FAIL_COND_V(set.is_null(), ERR_CANT_CREATE);
-		RD::ComputeListID list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, pass.pipeline);
-		rd->compute_list_bind_uniform_set(list, set, 0);
-		rd->compute_list_dispatch_threads(list, render_size.x, render_size.y, 1);
-		rd->compute_list_end();
-		return OK;
-	}
-
-	Error prepare_motion(const TemporalUpscalerParameters &p_params, bool p_copy_depth) {
-		if (prepared_velocity.is_null()) {
-			RD::TextureFormat format;
-			format.width = render_size.x;
-			format.height = render_size.y;
-			format.format = RD::DATA_FORMAT_R16G16_SFLOAT;
-			format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-			prepared_velocity = rd->texture_create(format, RD::TextureView());
-			ERR_FAIL_COND_V(prepared_velocity.is_null(), ERR_CANT_CREATE);
-			rd->set_resource_name(prepared_velocity, "FSR3 Prepared Velocity");
-		}
-		const bool msaa = p_params.multisampled_velocity.is_valid();
-		int samples = 1;
-		if (msaa) {
-			ERR_FAIL_COND_V(!rd->texture_is_valid(p_params.multisampled_depth) || !rd->texture_is_valid(p_params.multisampled_velocity), ERR_INVALID_PARAMETER);
-			const RD::TextureFormat ms_depth = rd->texture_get_format(p_params.multisampled_depth);
-			const RD::TextureFormat ms_motion = rd->texture_get_format(p_params.multisampled_velocity);
-			const auto valid_msaa_input = [this](const RD::TextureFormat &p_format) {
-				return p_format.texture_type == RD::TEXTURE_TYPE_2D && p_format.array_layers == 1 && p_format.mipmaps == 1 &&
-						p_format.width == uint32_t(render_size.x) && p_format.height == uint32_t(render_size.y) &&
-						(p_format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) != 0;
-			};
-			ERR_FAIL_COND_V(!valid_msaa_input(ms_depth) || to_sdk_format(ms_depth.format) != FFX_SURFACE_FORMAT_R32_FLOAT ||
-							!valid_msaa_input(ms_motion) || ms_motion.format != RD::DATA_FORMAT_R16G16_SFLOAT ||
-							ms_depth.samples == RD::TEXTURE_SAMPLES_1 || ms_depth.samples >= RD::TEXTURE_SAMPLES_MAX || ms_motion.samples != ms_depth.samples,
-					ERR_INVALID_PARAMETER);
-			samples = 1 << ms_depth.samples;
-		}
-		if (msaa || p_copy_depth) {
-			ERR_FAIL_COND_V(!ensure_r32_image(prepared_depth, render_size, "FSR3 Prepared Depth"), ERR_CANT_CREATE);
-		}
-		const auto &pass = msaa ? pipelines->prepare_velocity_msaa : (p_copy_depth ? pipelines->prepare_velocity_and_depth : pipelines->prepare_velocity);
-		RD::Uniform depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ pipelines->point_sampler, p_params.depth }));
-		RD::Uniform motion(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ pipelines->point_sampler, p_params.velocity }));
-		RD::Uniform output(RD::UNIFORM_TYPE_IMAGE, 2, prepared_velocity);
-		RID set;
-		if (msaa) {
-			RD::Uniform ms_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ pipelines->point_sampler, p_params.multisampled_depth }));
-			RD::Uniform ms_motion(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ pipelines->point_sampler, p_params.multisampled_velocity }));
-			RD::Uniform out_depth(RD::UNIFORM_TYPE_IMAGE, 5, prepared_depth);
-			set = UniformSetCacheRD::get_singleton()->get_cache(pass.shader, 0, output, ms_depth, ms_motion, out_depth);
-		} else if (p_copy_depth) {
-			RD::Uniform out_depth(RD::UNIFORM_TYPE_IMAGE, 5, prepared_depth);
-			set = UniformSetCacheRD::get_singleton()->get_cache(pass.shader, 0, depth, motion, output, out_depth);
-		} else {
-			set = UniformSetCacheRD::get_singleton()->get_cache(pass.shader, 0, depth, motion, output);
-		}
-		ERR_FAIL_COND_V(set.is_null(), ERR_CANT_CREATE);
-		struct {
-			float reprojection[16];
-			float jitter_pixels[2];
-			int32_t samples;
-			int32_t padding;
-		} push = {};
-		static_assert(sizeof(push) == 80);
-		MaterialStorage::store_camera(p_params.reprojection, push.reprojection);
-		push.jitter_pixels[0] = p_params.jitter_pixels.x;
-		push.jitter_pixels[1] = p_params.jitter_pixels.y;
-		push.samples = samples;
-		RD::ComputeListID list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, pass.pipeline);
-		rd->compute_list_bind_uniform_set(list, set, 0);
-		rd->compute_list_set_push_constant(list, &push, sizeof(push));
-		rd->compute_list_dispatch_threads(list, render_size.x, render_size.y, 1);
 		rd->compute_list_end();
 		return OK;
 	}
@@ -1136,26 +975,20 @@ struct FSR3Context::FramePreparation {
 		ERR_FAIL_COND_V(p_params.transparency_and_composition.is_valid() && (!validate_texture(p_params.transparency_and_composition, render_size, RD::TEXTURE_USAGE_SAMPLING_BIT, composition) || composition.format != RD::DATA_FORMAT_R8_UNORM), ERR_INVALID_PARAMETER);
 		ERR_FAIL_COND_V(p_params.exposure.is_valid() && (!validate_texture(p_params.exposure, Size2i(1, 1), RD::TEXTURE_USAGE_SAMPLING_BIT, exposure) || (exposure.format != RD::DATA_FORMAT_R32_SFLOAT && exposure.format != RD::DATA_FORMAT_R32G32_SFLOAT)), ERR_INVALID_PARAMETER);
 
-		// The resolve shader reads the same sample index in both per-eye 2D views.
-		const bool msaa = p_params.multisampled_velocity.is_valid();
-		ERR_FAIL_COND_V(msaa != p_params.multisampled_depth.is_valid(), ERR_INVALID_PARAMETER);
 		r_prepared = p_params;
-		if (msaa || p_params.reconstruct_missing_velocity) {
-			const Error error = prepare_motion(p_params, p_external);
+		if (p_params.multisampled_velocity.is_valid() || p_params.multisampled_depth.is_valid() || p_params.reconstruct_missing_velocity) {
+			const Error error = pipelines->inputs.prepare_motion(buffers, p_params, p_external, r_prepared.velocity, r_prepared.depth);
 			if (error != OK) {
 				return error;
-			}
-			r_prepared.velocity = prepared_velocity;
-			if (p_external || msaa) {
-				r_prepared.depth = prepared_depth;
 			}
 		}
 		if (r_prepared.reactive.is_null() && p_params.opaque_color.is_valid()) {
-			const Error error = prepare_reactive(p_params.opaque_color, p_params.color, p_external);
+			RD::TextureFormat opaque_format;
+			ERR_FAIL_COND_V(!validate_texture(p_params.opaque_color, render_size, RD::TEXTURE_USAGE_SAMPLING_BIT, opaque_format) || opaque_format.format != RD::DATA_FORMAT_R16G16B16A16_SFLOAT, ERR_INVALID_PARAMETER);
+			const Error error = pipelines->inputs.prepare_reactive(buffers, p_params.opaque_color, p_params.color, p_external ? RD::DATA_FORMAT_R8_UNORM : RD::DATA_FORMAT_R32_SFLOAT, r_prepared.reactive);
 			if (error != OK) {
 				return error;
 			}
-			r_prepared.reactive = p_external ? generated_reactive_r8 : generated_reactive;
 		}
 		if (r_prepared.exposure.is_null() && p_params.average_luminance.is_valid()) {
 			const Error error = prepare_exposure(p_params.average_luminance, p_params.auto_exposure_scale);
@@ -1316,7 +1149,7 @@ FSR3Context *FSR3Effect::create_context(Size2i p_internal_size, Size2i p_target_
 	FSR3Context *context = memnew(FSR3Context);
 	context->state = memnew(FSR3Context::State(pipelines, p_internal_size, p_target_size));
 #ifdef FSR3_FFX_API_ENABLED
-	if (pipelines->reactive_r8.pipeline.is_valid() && pipelines->prepare_velocity_and_depth.pipeline.is_valid() && GLOBAL_GET("rendering/scaling_3d/fsr3_use_ffx_api")) {
+	if (pipelines->inputs.supports_r8() && pipelines->inputs.supports_depth_copy() && GLOBAL_GET("rendering/scaling_3d/fsr3_use_ffx_api")) {
 		context->state->external = FFXApiProvider::create(p_internal_size, p_target_size);
 	}
 #endif
