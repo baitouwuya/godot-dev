@@ -40,7 +40,7 @@ void main() {
 #include "../scene_forward_gi_inc.glsl"
 // Keep the shared omni/spot PCF implementation, but expose its loop
 // bound to the pipeline compiler. The other shadow kernels stay dynamic.
-layout(constant_id = 4) const uint deferred_pcf_samples = 0u;
+layout(constant_id = 5) const uint deferred_pcf_samples = 0u;
 #define sc_soft_shadow_samples() deferred_pcf_samples
 #include "../scene_forward_lights_inc.glsl"
 #undef sc_soft_shadow_samples
@@ -95,6 +95,7 @@ layout(set = 2, binding = 7, std430) restrict readonly buffer MetadataTable {
 	Metadata data[];
 } metadata;
 #ifdef WRITE_RADIANCE
+layout(constant_id = 4) const bool full_rate = false;
 layout(set = 2, binding = 8) uniform texture2D radiance_diffuse;
 layout(set = 2, binding = 9) uniform texture2D radiance_specular;
 layout(set = 2, binding = 10) uniform utexture2D radiance_geometry;
@@ -177,10 +178,8 @@ void main() {
 	vec4 gi_specular = vec4(0.0);
 #ifdef WRITE_RADIANCE
 	{
-		ivec2 full_size = textureSize(radiance_geometry, 0);
 		ivec2 sig_size = textureSize(radiance_diffuse, 0);
 		uvec2 expected_id = uvec2(selected.instance_id_low, selected.instance_id_high);
-		bool full_rate = all(equal(sig_size, full_size));
 		vec2 support = vec2(1.0);
 		if (full_rate || all(equal(pixel & 1, ivec2(0)))) {
 			ivec2 exact = full_rate ? pixel : pixel / 2;

@@ -278,7 +278,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	const uint32_t pcf_samples = (p_frame.sc_packed_0 >> 8) & 63u;
 	if (pcf_samples != pipelines->pcf_samples) {
 		RD::PipelineSpecializationConstant samples;
-		samples.constant_id = 4;
+		samples.constant_id = 5;
 		samples.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
 		samples.int_value = pcf_samples;
 		const Vector<RD::PipelineSpecializationConstant> constants = { samples };
@@ -354,7 +354,9 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		const auto format = rd->framebuffer_get_format(target);
 		ERR_FAIL_COND_V(rd->framebuffer_format_get_texture_samples(format) != rb.get_texture_samples(), false);
 		eye.lighting_fb = target;
-		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format, false, 0, lighting_features);
+		// ID 4 removes the bilateral gather entirely for full-rate GI.
+		const uint32_t full_rate = uint32_t(eye.radiance && view.signal_scale == 1) << 4;
+		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format, false, 0, lighting_features | full_rate);
 		ERR_FAIL_COND_V(eye.lighting_pipeline.is_null(), false);
 	}
 	HybridGPU::LightingPushConstant pc = {};
