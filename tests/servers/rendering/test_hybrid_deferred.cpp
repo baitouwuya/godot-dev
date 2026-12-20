@@ -322,12 +322,13 @@ struct TestDevice {
 	HashMap<RD::Limit, uint64_t> limits;
 	bool storage_barriers = true;
 	RD::DataFormat unsupported_format = RD::DATA_FORMAT_MAX;
+	RD::TextureUsageBits unsupported_usage = RD::TEXTURE_USAGE_SAMPLING_BIT;
 
 	String get_device_api_name() const { return api; }
 	uint64_t limit_get(RD::Limit p_limit) const { return limits.has(p_limit) ? limits[p_limit] : 4096; }
 	bool has_feature(RD::Features) const { return true; }
 	bool get_driver_trait(RDD::ApiTrait p_trait) const { return p_trait != RDD::API_TRAIT_SUPPORTS_STORAGE_TEXTURE_BARRIERS || storage_barriers; }
-	bool texture_is_format_supported_for_usage(RD::DataFormat p_format, BitField<RD::TextureUsageBits>) const { return p_format != unsupported_format; }
+	bool texture_is_format_supported_for_usage(RD::DataFormat p_format, BitField<RD::TextureUsageBits> p_usage) const { return p_format != unsupported_format || !p_usage.has_flag(unsupported_usage); }
 };
 
 TEST_CASE("[HybridDeferred] Clustered renderer capability and native device preflight") {
@@ -390,6 +391,19 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
 	device.api = "WebGPU";
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("unsupported RenderingDevice API 'WebGPU'"));
+}
+
+TEST_CASE("[HybridDeferred] Metal requires R32UI color and storage support independently of texture atomics") {
+	TestDevice device;
+	device.api = "Metal";
+	device.unsupported_format = RD::DATA_FORMAT_R32_UINT;
+	device.unsupported_usage = RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT;
+	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
+
+	device.unsupported_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("color attachments"));
+	device.unsupported_usage = RD::TEXTURE_USAGE_STORAGE_BIT;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("storage volumes"));
 }
 
 TEST_CASE("[HybridDeferred] RD renderer selection preserves fallback order and detects no usable renderer") {

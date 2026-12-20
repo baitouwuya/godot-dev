@@ -749,7 +749,8 @@ void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_records, RID p_
 		rd->compute_list_bind_compute_pipeline(list, p_kernels->pipelines[Kernels::RELIGHT]);
 		rd->compute_list_bind_uniform_set(list, relight, 0);
 		rd->compute_list_dispatch_threads(list, 2 * BRICK, BRICK, BRICK * relight_count);
-		rd->compute_list_add_barrier(list);
+		rd->compute_list_end();
+		list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, p_kernels->pipelines[Kernels::BOUNCE]);
 		rd->compute_list_bind_uniform_set(list, bounce, 0);
 		rd->compute_list_dispatch_threads(list, 2 * BRICK, BRICK, BRICK * relight_count);

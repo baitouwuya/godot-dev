@@ -681,6 +681,11 @@ Vector<uint8_t> RenderingDeviceDriverMetal::texture_get_data(TextureID p_texture
 	return image_data;
 }
 
+bool RenderingDeviceDriverMetal::texture_supports_sampled_color_samples(DataFormat p_format, TextureSamples p_samples) {
+	const MTLFmtCaps required = p_samples == TEXTURE_SAMPLES_1 ? kMTLFmtCapsRC : kMTLFmtCapsRCM;
+	return (device_properties->features.supportedSampleCounts & (1u << p_samples)) && flags::all(pixel_formats->getCapabilities(p_format), required);
+}
+
 BitField<RDD::TextureUsageBits> RenderingDeviceDriverMetal::texture_get_usages_supported_by_format(DataFormat p_format, bool p_cpu_readable) {
 	PixelFormats &pf = *pixel_formats;
 	if (pf.getMTLPixelFormat(p_format) == MTL::PixelFormatInvalid) {
@@ -702,7 +707,7 @@ BitField<RDD::TextureUsageBits> RenderingDeviceDriverMetal::texture_get_usages_s
 	if (!flags::any(caps, kMTLFmtCapsRead)) {
 		supported.clear_flag(TEXTURE_USAGE_SAMPLING_BIT);
 	}
-	if (!flags::any(caps, kMTLFmtCapsAtomic)) {
+	if (!flags::any(caps, kMTLFmtCapsAtomic) || !device_properties->features.supports_native_image_atomics) {
 		supported.clear_flag(TEXTURE_USAGE_STORAGE_ATOMIC_BIT);
 	}
 
