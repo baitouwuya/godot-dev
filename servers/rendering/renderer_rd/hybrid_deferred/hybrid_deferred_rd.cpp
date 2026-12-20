@@ -93,6 +93,7 @@ struct HybridDeferredRD::Pipelines {
 	// Layout bits: separate specular, array source, MSAA, radiance history.
 	static constexpr uint32_t LIGHTING_LAYOUTS = 8;
 	PipelineCacheRD lighting[2 * LIGHTING_LAYOUTS];
+	uint32_t pcf_samples = 0;
 	PipelineCacheRD velocity[2];
 	PipelineCacheRD debug_draw[DEBUG_VARIANT_COUNT * 2];
 	RID debug_shaders[DEBUG_VARIANT_COUNT * 2];
@@ -269,9 +270,23 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	const uint32_t group = (views > 1 ? 2 : 0) + split;
 	// PipelineCacheRD maps each bit to a bool constant ID. Keep projector
 	// and finite-emitter bits in their clustered packed_0 positions; move
-	// packed_1's area bit (5) to ID 3. Sample counts stay dynamic.
+	// packed_1's area bit (5) to ID 3.
 	const uint32_t lighting_features = uint32_t(p_frame.render_data.directional_light_count != 0) |
 			(p_frame.sc_packed_0 & 0x6u) | ((p_frame.sc_packed_1 & (1u << 5)) >> 2);
+	// Positional PCF quality is renderer-wide. Specialize the loop bound
+	// once per quality change, not per light or per material.
+	const uint32_t pcf_samples = (p_frame.sc_packed_0 >> 8) & 63u;
+	if (pcf_samples != pipelines->pcf_samples) {
+		RD::PipelineSpecializationConstant samples;
+		samples.constant_id = 4;
+		samples.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		samples.int_value = pcf_samples;
+		const Vector<RD::PipelineSpecializationConstant> constants = { samples };
+		for (PipelineCacheRD &lighting : pipelines->lighting) {
+			lighting.update_specialization_constants(constants);
+		}
+		pipelines->pcf_samples = pcf_samples;
+	}
 	auto *sets = UniformSetCacheRD::get_singleton();
 	auto *fbs = FramebufferCacheRD::get_singleton();
 	const RID depth = msaa ? rb.get_depth_msaa() : rb.get_depth_texture();

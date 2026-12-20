@@ -38,7 +38,12 @@ void main() {
 #include "cache_plane_inc.glsl"
 #include "../forward_clustered/scene_forward_clustered_inc.glsl"
 #include "../scene_forward_gi_inc.glsl"
+// Keep the shared omni/spot PCF implementation, but expose its loop
+// bound to the pipeline compiler. The other shadow kernels stay dynamic.
+layout(constant_id = 4) const uint deferred_pcf_samples = 0u;
+#define sc_soft_shadow_samples() deferred_pcf_samples
 #include "../scene_forward_lights_inc.glsl"
+#undef sc_soft_shadow_samples
 // The inverse view is stored as a transposed affine 3x4. Use the same world
 // space for height fog and world-cache lookups; no extra eye offset.
 vec3 deferred_world_position(vec3 view_position) {

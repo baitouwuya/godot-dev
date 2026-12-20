@@ -14,11 +14,22 @@ vec2 gi_gather_half(texture2D radiance_diffuse, texture2D radiance_specular, ute
 	vec4 spec_sum = vec4(0.0);
 	float diff_weight = 0.0;
 	float spec_weight = 0.0;
-	for (int y = 0; y <= last.y; ++y) {
-		for (int x = 0; x <= last.x; ++x) {
-			ivec2 tap_sig = base_sig + ivec2(x, y);
-			ivec2 tap_full = tap_sig * 2;
-			uvec4 tap_geo = texelFetch(radiance_geometry, tap_full, 0);
+	// Two independent taps per pair. A 1x2 footprint pairs vertically;
+	// a 2x2 footprint still accumulates both rows in raster order. Clamp
+	// the second address even for the single-tap odd-size tail.
+	ivec2 pair_step = last.x != 0 ? ivec2(1, 0) : ivec2(0, last.y);
+	for (int row = 0; row <= min(last.x, last.y); ++row) {
+		ivec2 first = base_sig + ivec2(0, row);
+		ivec2 second = first + pair_step;
+		uvec4 geometry_a = texelFetch(radiance_geometry, first * 2, 0);
+		uvec4 geometry_b = texelFetch(radiance_geometry, second * 2, 0);
+		vec4 diffuse_a = texelFetch(radiance_diffuse, first, 0);
+		vec4 diffuse_b = texelFetch(radiance_diffuse, second, 0);
+		vec4 specular_a = texelFetch(radiance_specular, first, 0);
+		vec4 specular_b = texelFetch(radiance_specular, second, 0);
+		for (int i = 0; i <= max(last.x, last.y); ++i) {
+			ivec2 tap_full = (i == 0 ? first : second) * 2;
+			uvec4 tap_geo = i == 0 ? geometry_a : geometry_b;
 			if (!gi_valid(tap_geo)) {
 				continue;
 			}
@@ -46,7 +57,7 @@ vec2 gi_gather_half(texture2D radiance_diffuse, texture2D radiance_specular, ute
 			if (weight <= 0.0) {
 				continue;
 			}
-			vec4 diffuse = texelFetch(radiance_diffuse, tap_sig, 0);
+			vec4 diffuse = i == 0 ? diffuse_a : diffuse_b;
 			if (diffuse.a > 0.0) {
 				diff_sum += diffuse * weight;
 				diff_weight += weight;
@@ -59,7 +70,7 @@ vec2 gi_gather_half(texture2D radiance_diffuse, texture2D radiance_specular, ute
 				spec_w = tangent * (1.0 - smoothstep(0.0, GI_LOBE_TOLERANCE, abs(roughness - tap_roughness)));
 			}
 			if (spec_w > 0.0) {
-				spec_sum += texelFetch(radiance_specular, tap_sig, 0) * spec_w;
+				spec_sum += (i == 0 ? specular_a : specular_b) * spec_w;
 				spec_weight += spec_w;
 			}
 		}
