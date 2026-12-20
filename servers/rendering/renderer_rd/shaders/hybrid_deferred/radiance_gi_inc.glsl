@@ -173,6 +173,15 @@ float gi_random(uint seed) {
 	return float(gi_hash(seed) >> 8u) * (1.0 / 16777216.0);
 }
 
+// Effective number of contributing directions: sum(Y)^2 / sum(Y^2).
+// Soften batches dominated by one emitter, not bright hemispheres. Three
+// equally bright contributions already retain full energy at any exposure.
+float gi_local_ray_weight(vec3 sum, float sum_squared_luma) {
+	float luma = dot(sum, GI_LUMA);
+	float threshold = 3.0 * sum_squared_luma;
+	return luma * luma >= threshold ? 1.0 : smoothstep(0.0, threshold, luma * luma);
+}
+
 // Compare straight radiance, not the checkerboard's premultiplied coverage.
 float gi_signal_luma(vec4 value) {
 	float luma = dot(value.rgb, GI_LUMA);

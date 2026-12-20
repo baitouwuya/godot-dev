@@ -193,9 +193,11 @@ void main() {
 			sh[field * 4 + axis + 1][sample_index] = value * direction[axis];
 		}
 	}
-	// Sky L1.x alpha is reserved for ring state after reduction. Use it
-	// as scratch for the discrete cosine mean instead of a ninth array.
+	// Sky L1 alphas carry ring state only after reduction. Fold both statistics
+	// into the existing tree, with the same per-ray normalization as local L0.
 	sh[1][sample_index].a = cosine / float(PROBE_RAY_COUNT);
+	float luma = dot(local.rgb, GI_LUMA) / float(PROBE_RAY_COUNT);
+	sh[2][sample_index].a = luma * luma;
 	barrier();
 	for (uint stride = uint(PROBE_RAY_COUNT) >> 1u; stride >= 8u; stride >>= 1u) {
 		if (lane < stride) {
@@ -219,6 +221,11 @@ void main() {
 		if (band > 0) {
 			// Subtract the discrete mean: a constant field has zero L1.
 			coefficient -= sh[field * 4][0] * (sh[1][0].a * normal[band - 1]);
+		}
+		if (field == 1) {
+			// Scale all four local bands together before storing this batch.
+			// Sky, measured hit mass and previously stored batches are unchanged.
+			coefficient.rgb *= gi_local_ray_weight(sh[4][0].rgb, sh[2][0].a);
 		}
 		coefficient = clamp(coefficient, vec4(-65504.0), vec4(65504.0));
 		coefficient.xy = unpackHalf2x16(packHalf2x16(coefficient.xy));

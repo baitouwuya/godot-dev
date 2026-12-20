@@ -157,10 +157,7 @@ void main() {
 	}
 #endif
 
-	// A stationary validated receiver samples the same integral. A single
-	// frame's correlated neighborhood is not a bound on that integral.
-	// Jitter can move a static receiver to another texel at full rate.
-	// Test the unjittered velocity, not the reprojected integer coordinate.
+	// Test unjittered motion; jitter alone can change the nearest history texel.
 	bool stationary = !depth_motion && all(lessThan(abs(motion) * vec2(gi.region.zw), vec2(0.5)));
 	vec2 neighborhood = vec2(0.0);
 	float count = 0.0;
@@ -168,11 +165,13 @@ void main() {
 	float history_luma = gi_signal_luma(history_signal);
 	bool test_neighborhood = old.z > 0.0 && !stationary;
 #ifndef MODE_SPECULAR
-	// Skip the geometric stencil when two validated low-frequency estimates
-	// already agree to within the stochastic variance plus quantization.
+	// Camera motion changes the glossy lobe, not the incident diffuse integral
+	// on a reprojected static surface. All five neighbors can share one noisy
+	// probe, so their spread cannot bound its history. Keep the visibility test
+	// below for moving occluders, and the neighborhood test for moving owners.
 	float old_variance = max(0.0, old.y - old.x * old.x);
 	float difference = luma - history_luma;
-	test_neighborhood = test_neighborhood && difference * difference > 4.0 * old_variance + 1e-4;
+	test_neighborhood = test_neighborhood && gi_dynamic(surface) && difference * difference > 4.0 * old_variance + 1e-4;
 #endif
 	if (test_neighborhood) {
 		vec3 p = gi_position(pixel, gi_depth(surface));
@@ -222,6 +221,11 @@ void main() {
 #ifndef MODE_SPECULAR
 	float visibility_agreement = 1.0 - abs(gi_coverage(signal) - gi_coverage(history_signal));
 	old.z *= visibility_agreement * visibility_agreement;
+	if (!stationary && !gi_dynamic(surface)) {
+		// Nearest-tap reprojection can walk along a plane. Keep at least
+		// 1/13 new light while panning, even with fully matching coverage.
+		old.z = min(old.z, 12.0);
+	}
 #endif
 	float weight = old.z / (old.z + 1.0);
 	if (count > 1.0 && history_signal.a > 0.0) {

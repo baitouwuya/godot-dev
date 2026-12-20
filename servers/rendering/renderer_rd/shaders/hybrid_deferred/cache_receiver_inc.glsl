@@ -88,6 +88,7 @@ void recover_receiver(vec3 world, vec3 n, float max_distance, bool trace_missing
 	vec3 bitangent = cross(n, tangent);
 	vec3 environment = vec3(0.0);
 	vec3 local = vec3(0.0);
+	float sum_squared_luma = 0.0;
 	float measured = 0.0;
 	float covered = 0.0;
 	for (int i = 0; i < 4; ++i) {
@@ -98,10 +99,14 @@ void recover_receiver(vec3 world, vec3 n, float max_distance, bool trace_missing
 		covered += hit.opacity;
 		measured += hit.measured;
 		local += hit.radiance;
+		float luma = dot(hit.radiance, GI_LUMA);
+		sum_squared_luma += luma * luma;
 		if (hit.opacity < 1.0) {
 			environment += cache_sky_miss(dir) * (1.0 - hit.opacity);
 		}
 	}
+	// A single bright recovery ray can otherwise fill all unmeasured coverage.
+	local *= gi_local_ray_weight(local, sum_squared_luma);
 	vec3 conditional = measured > 0.0 ? local / measured : vec3(0.0);
 	if (measured > 0.0 || covered < 4.0) {
 		diffuse = vec4((environment + conditional * covered) * 0.25, 1.0 + covered * 0.25);
