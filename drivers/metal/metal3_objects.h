@@ -562,6 +562,11 @@ public:
 		}
 	} blit;
 
+	// An external encoder can be the first command in a graph continuation.
+	_FORCE_INLINE_ MTL::CommandBuffer *get_or_create_command_buffer() {
+		return command_buffer();
+	}
+
 	_FORCE_INLINE_ MTL::CommandBuffer *get_command_buffer() const {
 		return commandBuffer.get();
 	}

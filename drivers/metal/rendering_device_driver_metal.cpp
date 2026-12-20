@@ -2802,6 +2802,10 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 			return device_properties->features.metal_fx_spatial;
 		case SUPPORTS_METALFX_TEMPORAL:
 			return device_properties->features.metal_fx_temporal;
+		case SUPPORTS_METALFX_TEMPORAL_REACTIVE:
+			return device_properties->features.metal_fx_temporal_reactive;
+		case SUPPORTS_METALFX_FRAME_INTERPOLATION:
+			return device_properties->features.metal_fx_frame_interpolation;
 		case SUPPORTS_HDR_OUTPUT:
 			return true;
 		case SUPPORTS_IMAGE_ATOMIC_32_BIT:

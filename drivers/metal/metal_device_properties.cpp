@@ -183,6 +183,14 @@ void MetalDeviceProperties::init_features(MTL::Device *p_device) {
 		features.metal_fx_spatial = MTLFX::SpatialScalerDescriptor::supportsDevice(p_device);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 		features.metal_fx_temporal = MTLFX::TemporalScalerDescriptor::supportsDevice(p_device);
+#ifdef MACOS_ENABLED
+		if (__builtin_available(macOS 14.4, *)) {
+			features.metal_fx_temporal_reactive = features.metal_fx_temporal;
+		}
+		if (__builtin_available(macOS 26.0, *)) {
+			features.metal_fx_frame_interpolation = MTLFX::FrameInterpolatorDescriptor::supportsDevice(p_device);
+		}
+#endif
 #else
 		features.metal_fx_temporal = false;
 #endif
