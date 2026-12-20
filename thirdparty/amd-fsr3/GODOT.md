@@ -14,6 +14,11 @@ the vendor root. The Vulkan compute entry points live under `shaders/`.
   stages only the reactive CB and declares only the reactive output it writes.
 - Constant structs share one vendor header for host and ABI tests. The host
   also uses a bounded wide-string copy on non-MSVC compilers.
+- Host binding tables use `FFX_ARRAY_ELEMENTS` instead of `_countof`, and
+  `ffx_message.cpp` includes `ffx_util.h` for `FFX_UNUSED`.
+- The private context embeds wide pipeline and binding names. Scale its opaque
+  storage by `sizeof(wchar_t)` relative to the SDK’s 2-byte Windows baseline,
+  preserving the Windows ABI and the SDK’s context-size assertion.
 - RD uploads initial data during texture creation, so the host omits the four
   AMD backend-specific staging-resource releases. Those helpers assume a
   staging resource is allocated at the next SDK resource index.
