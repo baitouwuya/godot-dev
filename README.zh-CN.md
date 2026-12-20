@@ -14,7 +14,7 @@
 | **嵌入式 MCP 模块** | 协议 `2025-11-25`（兼容 `2025-06-18`、`2025-03-26`）· 渐进发现扩展 `io.godot/tool-discovery v1` | 内置 113 个结构化工具；服务端上报 `VERSION_FULL_CONFIG`；SCons 选项 `mcp=auto\|yes\|no`（`template_release` 禁用） |
 | **WebGPU 渲染后端** | Emscripten `6.0.1+`（建议使用 `6.0.12+`，`dlink_enabled` + `threads` 必需，`--use-port=emdawnwebgpu`） | 使用 `WGP2` 着色器容器；SCons 选项 `webgpu=yes`、`webgpu_precompile_shaders=yes`、`dlink_enabled=yes\|no` |
 | **WGSL / SPIR-V 工具链** | SPIRV-Tools `v2026.2`（`3605cce5`）· Dawn Tint（`main` + 6 个自研补丁） | 内嵌于 `drivers/webgpu/` 与 `thirdparty/{tint,spirv-tools,spirv-headers}` |
-| **Hybrid Deferred 与 FSR 3** | `hybrid_deferred`（`RadianceGI`）· FidelityFX SDK `v1.1.4`（FSR `3.1.4`，MIT）· `amd-ffx-api` `v2.4.0`（MIT 头文件） | 内置于桌面端 RD 构建（Vulkan + D3D12）；Windows 可选动态加载签名 `ffx_api` DLL |
+| **Hybrid Deferred 与 FSR 3** | `hybrid_deferred`（`RadianceGI`）· FidelityFX SDK `v1.1.4`（FSR `3.1.4`，MIT）· `amd-ffx-api` `v2.4.0`（MIT 头文件） | 内置于桌面端 RD 构建（Vulkan + D3D12 + macOS Metal）；Windows 可选动态加载签名 `ffx_api` DLL |
 
 ## 自定义模块概览
 
@@ -42,7 +42,7 @@
 ### 3. Hybrid Deferred（`RadianceGI`）与模块化 AMD FSR 3.1.4 / `ffx_api`（`servers/rendering/renderer_rd/hybrid_deferred/`、`servers/rendering/renderer_rd/effects/fsr3*`）
 - 受 Lumen 启发的 **`hybrid_deferred`** 渲染方式：紧凑 G-buffer 通道（复杂材质自动回退 Forward+）、Hi-Z 深度金字塔、4 级联世界空间辐射缓存（Radiance Cache）、屏幕空间探针 GI、光泽反射及时间/À-trous 降噪（项目设置项位于 `rendering/hybrid_deferred/radiance_gi/*`）。
 - 模块化 `RendererRD::TemporalUpscaler` 抽象接口，提供 `VIEWPORT_SCALING_3D_MODE_FSR3`。
-- 内置基于原生 RD 的 **AMD FSR 3.1.4** 超分辨率（同时支持 Vulkan 与 D3D12，`thirdparty/amd-fsr3/`），并支持 Windows x86-64 可选动态加载 **`ffx_api` v2.4.0** 后端（`rendering/scaling_3d/fsr3_use_ffx_api`，`thirdparty/amd-ffx-api/`）；未部署外部 AMD DLL 时自动安全回退至原生 RD 实现。
+- 内置基于原生 RD 的 **AMD FSR 3.1.4** 超分辨率（支持 Vulkan、D3D12 与 macOS Metal，`thirdparty/amd-fsr3/`），并支持 Windows x86-64 可选动态加载 **`ffx_api` v2.4.0** 后端（`rendering/scaling_3d/fsr3_use_ffx_api`，`thirdparty/amd-ffx-api/`）；未部署外部 AMD DLL 时自动安全回退至原生 RD 实现。
 - 配套单元测试位于 `tests/servers/rendering/test_hybrid_deferred.cpp` 与 `tests/servers/rendering/test_fsr3.cpp`。
 
 **集成说明：**
@@ -53,6 +53,7 @@
 ```bash
 # 桌面编辑器（包含 Hybrid Deferred、FSR 3.1.4，并默认通过 mcp=auto 启用嵌入式 MCP）
 scons platform=windows target=editor
+scons platform=macos arch=arm64 target=editor metal=yes vulkan=no
 
 # WebGPU Release 导出模板（建议使用 Emscripten 6.0.12+，启用引擎内置着色器预编译）
 scons platform=web target=template_release threads=no webgpu=yes webgpu_precompile_shaders=yes optimize=speed

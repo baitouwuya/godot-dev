@@ -42,6 +42,8 @@ TEST_FORCE_LINK(test_hybrid_deferred)
 #include "servers/rendering/renderer_rd/hybrid_deferred/radiance_gi.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 
+#include <iterator>
+
 namespace RendererRD {
 
 struct RadianceCacheTestAccess {
@@ -396,6 +398,7 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 TEST_CASE("[HybridDeferred] Metal requires R32UI color and storage support independently of texture atomics") {
 	TestDevice device;
 	device.api = "Metal";
+	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes();
 	device.unsupported_format = RD::DATA_FORMAT_R32_UINT;
 	device.unsupported_usage = RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT;
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());

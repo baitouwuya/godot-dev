@@ -61,6 +61,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cwchar>
+#include <iterator>
 
 namespace RendererRD {
 
@@ -182,7 +183,7 @@ FfxResource wrap_texture(const RID &p_texture, const RD::TextureFormat &p_format
 	FfxResource resource = {};
 	if (p_texture.is_valid()) {
 		resource.resource = const_cast<RID *>(&p_texture);
-		resource.description = { FFX_RESOURCE_TYPE_TEXTURE2D, to_sdk_format(p_format.format), p_format.width, p_format.height, 1, p_format.mipmaps,
+		resource.description = { FFX_RESOURCE_TYPE_TEXTURE2D, to_sdk_format(p_format.format), { p_format.width }, { p_format.height }, { 1 }, p_format.mipmaps,
 			FFX_RESOURCE_FLAGS_NONE, (p_format.usage_bits & RD::TEXTURE_USAGE_STORAGE_BIT) ? FFX_RESOURCE_USAGE_UAV : FFX_RESOURCE_USAGE_READ_ONLY };
 	}
 	return resource;

@@ -47,6 +47,8 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
 
+#include <iterator>
+
 namespace RendererRD {
 
 String HybridDeferredRD::get_unsupported_reason(const RenderingDevice &p_rd) {
