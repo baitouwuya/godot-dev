@@ -152,6 +152,9 @@ struct BlitToScreen {
 		float upscale = 1.0;
 		float aspect_ratio = 1.0;
 	} lens_distortion;
+
+	RID interpolated_src; // Optional RD texture, already composited with foreground canvas.
+	double frame_interval_sec = 0.0;
 };
 
 /* BACKGROUND */

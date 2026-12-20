@@ -104,10 +104,23 @@ class TemporalUpscaler;
 class RenderSceneBuffers : public RefCounted {
 	GDCLASS(RenderSceneBuffers, RefCounted);
 
+	bool metal_fx_frame_interpolation_enabled = false;
+	RID interpolated_color; // Borrowed from this frame only.
+	double frame_interval_sec = 0.0;
+
 protected:
 	static void _bind_methods();
 
 public:
+	void set_metal_fx_frame_interpolation_enabled(bool p_enabled) { metal_fx_frame_interpolation_enabled = p_enabled; }
+	bool is_metal_fx_frame_interpolation_enabled() const { return metal_fx_frame_interpolation_enabled; }
+	void set_interpolated_color(RID p_color, double p_interval_sec) {
+		interpolated_color = p_color;
+		frame_interval_sec = p_interval_sec;
+	}
+	RID get_interpolated_color() const { return interpolated_color; }
+	double get_frame_interval_sec() const { return frame_interval_sec; }
+
 	RenderSceneBuffers() {}
 	virtual ~RenderSceneBuffers() {}
 

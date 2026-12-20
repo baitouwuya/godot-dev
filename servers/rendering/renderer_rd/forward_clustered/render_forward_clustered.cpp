@@ -134,51 +134,61 @@ bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_temporal_u
 	return true;
 }
 
+RendererRD::TemporalUpscalerFrameKey RenderForwardClustered::RenderBufferDataForwardClustered::temporal_frame(const RenderDataRD &p_render_data, uint32_t p_eye) const {
+	const auto &camera = *p_render_data.camera_data;
+	RendererRD::TemporalUpscalerFrameKey frame;
+	frame.camera = camera.camera;
+	frame.scenario = camera.scenario;
+	frame.region = p_render_data.render_region;
+	frame.frame = RSG::rasterizer->get_frame_number();
+	frame.backend = render_buffers->get_scaling_3d_mode();
+	frame.camera_cut_version = camera.temporal_history_version;
+	frame.render_size = render_buffers->get_internal_size();
+	frame.target_size = render_buffers->get_target_size();
+	frame.eye = p_eye;
+	frame.view_count = render_buffers->get_view_count();
+	return frame;
+}
+
+RendererRD::TemporalUpscalerParameters RenderForwardClustered::RenderBufferDataForwardClustered::temporal_inputs(const RenderDataRD &p_data, uint32_t p_eye, bool p_reset) const {
+	const auto &camera = *p_data.camera_data;
+	RendererRD::TemporalUpscalerParameters params;
+	params.reset_accumulation = p_reset;
+	if (!p_reset) {
+		const auto &previous = *p_data.prev_camera_data;
+		Projection correction;
+		correction.set_depth_correction(true, true, false); // The reconstruction shader takes clip Z in [-1, 1].
+		params.reprojection = (correction * previous.view_projection[p_eye]) * previous.main_transform.affine_inverse() *
+				camera.main_transform * (correction * camera.view_projection[p_eye]).inverse();
+	}
+	params.internal_size = render_buffers->get_internal_size();
+	params.color = render_buffers->get_internal_texture(p_eye);
+	params.depth = render_buffers->get_depth_texture(p_eye);
+	params.velocity = render_buffers->get_velocity_buffer(false, p_eye);
+	params.reconstruct_missing_velocity = true;
+	if (render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+		params.multisampled_depth = render_buffers->get_depth_msaa(p_eye);
+		params.multisampled_velocity = render_buffers->get_velocity_buffer(true, p_eye);
+	}
+	params.jitter_pixels = camera.temporal_upscaling ? camera.temporal_jitter_pixels : camera.taa_jitter * Vector2(params.internal_size) * 0.5f;
+	return params;
+}
+
 bool RenderForwardClustered::RenderBufferDataForwardClustered::upscale_temporal(const RenderDataRD &p_render_data, bool p_has_opaque_color, RID p_luminance, float p_auto_exposure_scale, float p_delta_time) {
 	const auto &camera = *p_render_data.camera_data;
-	const auto &previous_camera = *p_render_data.prev_camera_data;
-	const Size2i internal_size = render_buffers->get_internal_size();
-	Projection correction;
-	correction.set_depth_correction(true, true, false); // The reprojection shader takes clip Z in [-1, 1].
-
 	bool succeeded = true;
 	for (uint32_t eye = 0; eye < render_buffers->get_view_count(); eye++) {
-		RendererRD::TemporalUpscalerFrameKey frame;
-		frame.camera = camera.camera;
-		frame.scenario = camera.scenario;
-		frame.region = p_render_data.render_region;
-		frame.frame = RSG::rasterizer->get_frame_number();
-		frame.backend = render_buffers->get_scaling_3d_mode();
-		frame.camera_cut_version = camera.temporal_history_version;
-		frame.render_size = internal_size;
-		frame.target_size = render_buffers->get_target_size();
-		frame.eye = eye;
-		frame.view_count = render_buffers->get_view_count();
-
-		RendererRD::TemporalUpscalerParameters params;
-		params.reset_accumulation = temporal_history[eye].needs_reset(frame, p_render_data.camera_data == p_render_data.prev_camera_data);
+		const auto frame = temporal_frame(p_render_data, eye);
+		const bool reset = temporal_history[eye].needs_reset(frame, p_render_data.camera_data == p_render_data.prev_camera_data);
+		auto params = temporal_inputs(p_render_data, eye, reset);
 		// Stereo view projections include the eye transform relative to the combined camera.
 		const Projection eye_projection = camera.view_projection[eye] * Projection(camera.view_offset[eye]);
-		if (!params.reset_accumulation) {
-			params.reprojection = (correction * previous_camera.view_projection[eye]) * previous_camera.main_transform.affine_inverse() *
-					camera.main_transform * (correction * camera.view_projection[eye]).inverse();
-		}
-		params.internal_size = internal_size;
-		params.color = render_buffers->get_internal_texture(eye);
-		params.depth = render_buffers->get_depth_texture(eye);
-		params.velocity = render_buffers->get_velocity_buffer(false, eye);
-		params.reconstruct_missing_velocity = true;
-		if (render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
-			params.multisampled_depth = render_buffers->get_depth_msaa(eye);
-			params.multisampled_velocity = render_buffers->get_velocity_buffer(true, eye);
-		}
 		if (p_has_opaque_color) {
 			params.opaque_color = render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, SNAME("temporal_opaque_color"), eye, 0);
 		}
 		params.average_luminance = p_luminance;
 		params.auto_exposure_scale = p_auto_exposure_scale;
 		params.output = render_buffers->get_upscaled_texture(eye);
-		params.jitter_pixels = camera.temporal_jitter_pixels;
 		params.z_near = eye_projection.get_z_near();
 		params.z_far = eye_projection.get_z_far();
 		params.vertical_fov_radians = 2.0f * Math::atan(1.0f / eye_projection.columns[1][1]);
@@ -201,22 +211,149 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(Rende
 }
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
-bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect) {
-	if (mfx_temporal_context == nullptr) {
-		RendererRD::MFXTemporalEffect::CreateParams params;
-		params.input_size = render_buffers->get_internal_size();
-		params.output_size = render_buffers->get_target_size();
-		params.input_format = render_buffers->get_base_data_format();
-		params.depth_format = render_buffers->get_depth_format(false, false, render_buffers->get_can_be_storage());
-		params.motion_format = render_buffers->get_velocity_format();
-		params.reactive_format = render_buffers->get_base_data_format(); // Reactive is derived from input.
-		params.output_format = render_buffers->get_base_data_format();
-		params.motion_vector_scale = render_buffers->get_internal_size();
-		mfx_temporal_context = p_effect->create_context(params);
-		return true;
+void RenderForwardClustered::RenderBufferDataForwardClustered::MetalFXEye::clear() {
+#ifdef MACOS_ENABLED
+	if (interpolator) {
+		interpolator->detach_scaler();
+		memdelete(interpolator);
+		interpolator = nullptr;
 	}
-	return false;
+	interpolation_history.invalidate();
+	last_ticks_usec = 0;
+	if (inputs) {
+		memdelete(inputs);
+		inputs = nullptr;
+	}
+#endif
+	if (temporal) {
+		memdelete(temporal);
+		temporal = nullptr;
+	}
 }
+
+#ifdef MACOS_ENABLED
+bool RenderForwardClustered::ensure_mfx_inputs() {
+	if (!mfx_inputs) {
+		mfx_inputs = memnew(RendererRD::TemporalInputPreparation);
+		if (!mfx_inputs->initialize()) {
+			memdelete(mfx_inputs);
+			mfx_inputs = nullptr;
+			return false;
+		}
+	}
+	return true;
+}
+#endif
+
+bool RenderForwardClustered::RenderBufferDataForwardClustered::upscale_mfx(RenderForwardClustered &p_renderer, const RenderDataRD &p_data, bool p_has_opaque_color) {
+	ERR_FAIL_COND_V(render_buffers->get_view_count() > MAX_RENDER_VIEWS, false);
+#ifdef MACOS_ENABLED
+	ERR_FAIL_COND_V(!p_renderer.ensure_mfx_inputs(), false);
+#endif
+	for (uint32_t view = 0; view < render_buffers->get_view_count(); ++view) {
+		MetalFXEye &eye = mfx_eyes[view];
+		const auto frame = temporal_frame(p_data, view);
+		const bool reset = temporal_history[view].needs_reset(frame, p_data.camera_data == p_data.prev_camera_data);
+		const auto inputs = temporal_inputs(p_data, view, reset);
+		RendererRD::MFXTemporalEffect::Params params;
+		params.src = inputs.color;
+		params.dst = render_buffers->get_upscaled_texture(view);
+		params.jitter_offset = inputs.jitter_pixels;
+		params.reset = reset;
+#ifdef MACOS_ENABLED
+		if (!eye.inputs) {
+			eye.inputs = memnew(RendererRD::TemporalInputPreparation::Buffers(frame.render_size));
+		}
+		if (p_renderer.mfx_inputs->prepare_motion(*eye.inputs, inputs, true, params.motion, params.depth) != OK) {
+			return false;
+		}
+		if (p_has_opaque_color) {
+			const RID opaque = render_buffers->get_texture_slice(RB_SCOPE_FORWARD_CLUSTERED, SNAME("temporal_opaque_color"), view, 0);
+			if (p_renderer.mfx_inputs->prepare_reactive(*eye.inputs, opaque, inputs.color, RD::DATA_FORMAT_R8_UNORM, params.reactive) != OK) {
+				return false;
+			}
+		}
+#else
+		params.depth = inputs.depth;
+		params.motion = inputs.velocity;
+#endif
+		if (!eye.temporal) {
+			RendererRD::MFXTemporalEffect::CreateParams desc;
+			desc.input_size = frame.render_size;
+			desc.output_size = frame.target_size;
+			desc.input_format = render_buffers->get_base_data_format();
+			desc.depth_format = RD::get_singleton()->texture_get_format(params.depth).format;
+			desc.motion_format = render_buffers->get_velocity_format();
+			desc.output_format = render_buffers->get_base_data_format();
+			desc.motion_vector_scale = frame.render_size;
+			eye.temporal = p_renderer.mfx_temporal_effect->create_context(desc);
+		}
+		if (!eye.temporal || p_renderer.mfx_temporal_effect->process(eye.temporal, params) != OK) {
+			temporal_history[view].invalidate();
+			return false;
+		}
+		temporal_history[view].commit(frame);
+	}
+	return true;
+}
+
+#ifdef MACOS_ENABLED
+void RenderForwardClustered::RenderBufferDataForwardClustered::interpolate_frame(RenderForwardClustered &p_renderer, const RenderDataRD &p_data, bool p_attach_temporal) {
+	// Presentation is mono only. Use the uncorrected perspective projection, not the GPU reverse-Z matrix.
+	const Projection &projection = p_data.camera_data->main_projection;
+	if (p_data.camera_data->is_orthogonal || projection.columns[1][1] <= 0 || !p_renderer.ensure_mfx_inputs()) {
+		return;
+	}
+	MetalFXEye &eye = mfx_eyes[0];
+	const auto frame = temporal_frame(p_data, 0);
+	const uint64_t now = OS::get_singleton()->get_ticks_usec();
+	const bool reset = eye.interpolation_history.needs_reset(frame, p_data.camera_data == p_data.prev_camera_data);
+	const double interval = eye.last_ticks_usec && now > eye.last_ticks_usec ? double(now - eye.last_ticks_usec) / 1000000.0 : 0.0;
+	RendererRD::MFXFrameInterpolatorEffect::Params params;
+	params.input_size = frame.render_size;
+	params.output_size = frame.target_size;
+	params.near_plane = projection.get_z_near();
+	params.far_plane = projection.get_z_far();
+	params.vertical_fov_deg = Math::rad_to_deg(2.0f * Math::atan(1.0f / projection.columns[1][1]));
+	params.aspect_ratio = projection.get_aspect();
+	if (!(params.near_plane > 0 && params.far_plane > params.near_plane && params.aspect_ratio > 0)) {
+		return;
+	}
+	params.delta_time_sec = float(interval);
+	params.reset_history = reset || interval <= 0;
+	if (p_attach_temporal) {
+		// These exact inputs and this scaler produced the current frame before tonemapping.
+		params.jitter_offset = p_data.camera_data->taa_jitter * Vector2(frame.render_size) * 0.5f;
+		params.motion = eye.inputs->velocity;
+		params.depth = eye.inputs->depth;
+		params.attached_scaler = eye.temporal->get_frame_interpolatable_scaler();
+	} else {
+		if (!eye.inputs) {
+			eye.inputs = memnew(RendererRD::TemporalInputPreparation::Buffers(frame.render_size));
+		}
+		const auto inputs = temporal_inputs(p_data, 0, reset);
+		params.jitter_offset = inputs.jitter_pixels;
+		if (p_renderer.mfx_inputs->prepare_motion(*eye.inputs, inputs, true, params.motion, params.depth) != OK) {
+			return;
+		}
+	}
+	RendererRD::TextureStorage *storage = RendererRD::TextureStorage::get_singleton();
+	const RID target = render_buffers->get_render_target();
+	storage->render_target_do_msaa_resolve(target);
+	params.cur_color = storage->render_target_get_rd_texture(target);
+	if (!eye.interpolator) {
+		eye.interpolator = memnew(RendererRD::MFXFrameInterpolatorContext);
+	}
+	RendererRD::MFXFrameInterpolatorEffect::Result result;
+	if (RendererRD::MFXFrameInterpolatorEffect::process(*eye.interpolator, params, result) == OK) {
+		eye.interpolation_history.commit(frame);
+		eye.last_ticks_usec = now;
+		if (result.generated_valid_frame) {
+			render_buffers->set_interpolated_color(result.output, interval);
+		}
+	}
+}
+#endif
 #endif
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
@@ -243,9 +380,8 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	}
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
-	if (mfx_temporal_context) {
-		memdelete(mfx_temporal_context);
-		mfx_temporal_context = nullptr;
+	for (MetalFXEye &eye : mfx_eyes) {
+		eye.clear();
 	}
 #endif
 
@@ -2121,7 +2257,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool hybrid_gbuffer_drawn = false;
 	bool hybrid_route_drawn = false;
 	const bool radiance_owner = hybrid_view && world_cache && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
-	const bool motion_vectors_required = hybrid_view || using_debug_mvs || ce_needs_motion_vectors || (!is_reflection_probe && (using_taa || using_upscaling));
+	const bool interpolate = rb_data.is_valid() && rb->is_metal_fx_frame_interpolation_enabled() && !is_reflection_probe &&
+			rb->get_view_count() == 1 && get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_DISABLED && p_render_data->camera_data->camera.is_valid();
+	const bool motion_vectors_required = interpolate || hybrid_view || using_debug_mvs || ce_needs_motion_vectors || (!is_reflection_probe && (using_taa || using_upscaling));
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 	p_render_data->scene_data->directional_light_count = 0;
 	p_render_data->scene_data->opaque_prepass_threshold = 0.99f;
@@ -2603,7 +2741,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					c.push_back(Color(0, 0, 0, 0)); // Separate specular.
 					c.push_back(Color(0, 0, 0, 0)); // Motion vector. Pushed to the clear color vector even if the framebuffer isn't bound.
 				}
-			} else if (hybrid_view) {
+			} else if (hybrid_view || (interpolate && !using_motion_pass)) {
 				// Keep only background color. RD numbers clears by bound attachments.
 				draw_flags.set_flag(RD::DRAW_CLEAR_COLOR_1);
 				if (using_separate_specular) {
@@ -2612,9 +2750,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				c.resize(using_separate_specular ? 3 : 2);
 				c.fill(Color(0, 0, 0, 0));
 			}
-			if (hybrid_view && (scale_type == SCALE_FSR2 || using_temporal_upscaler)) {
-				// The sky has no geometry pass. FSR2 and FSR3 reconstruct camera motion
-				// for the missing-velocity sentinel, not for stationary pixels.
+			if ((hybrid_view && using_upscaling) || (interpolate && !using_motion_pass && !using_taa)) {
+				// The sky has no geometry pass. Reconstruct its camera motion from the sentinel.
 				c.write[using_separate_specular ? 2 : 1] = Color(-1, -1, 0, 0);
 			}
 
@@ -2694,11 +2831,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RD::get_singleton()->draw_command_end_label();
 
 		if (using_motion_pass) {
+#if defined(METAL_MFXTEMPORAL_ENABLED) && !defined(MACOS_ENABLED)
 			if (scale_type == SCALE_MFX) {
 				motion_vectors_store->process(rb,
 						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
 						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform);
-			} else {
+			} else
+#endif
+			{
 				Vector<Color> motion_vector_clear_colors;
 				motion_vector_clear_colors.push_back(Color(-1, -1, 0, 0));
 				RD::get_singleton()->draw_list_begin(rb_data->get_velocity_only_fb(), RD::DRAW_CLEAR_ALL, motion_vector_clear_colors);
@@ -2877,7 +3017,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	RID temporal_opaque_color;
-	if (using_temporal_upscaler && rb_data->needs_opaque_color() && !render_list[RENDER_LIST_ALPHA].elements.is_empty()) {
+	const bool capture_opaque = (using_temporal_upscaler && rb_data->needs_opaque_color()) ||
+			(scale_type == SCALE_MFX && RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_TEMPORAL_REACTIVE));
+	if (capture_opaque && !render_list[RENDER_LIST_ALPHA].elements.is_empty()) {
 		// Capture lit opaque color, including sky and opaque fallbacks, not the deferred alpha channel.
 		RD *rd = RD::get_singleton();
 		const StringName name = SNAME("temporal_opaque_color");
@@ -3036,30 +3178,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RD::get_singleton()->draw_command_end_label();
 		} else if (scale_type == SCALE_MFX) {
 #ifdef METAL_MFXTEMPORAL_ENABLED
-			bool reset = rb_data->ensure_mfx_temporal(mfx_temporal_effect);
-
-			RID exposure;
-			if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
-				exposure = luminance->get_current_luminance_buffer(rb);
-			}
-
 			RD::get_singleton()->draw_command_begin_label("MetalFX Temporal");
-			Vector2 jitter = p_render_data->scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
-
-			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-				RendererRD::MFXTemporalEffect::Params params;
-				params.src = rb->get_internal_texture(v);
-				params.depth = rb->get_depth_texture(v);
-				params.motion = rb->get_velocity_buffer(false, v);
-				params.exposure = exposure;
-				params.dst = rb->get_upscaled_texture(v);
-				params.jitter_offset = jitter;
-				params.reset = reset || p_render_data->camera_data == p_render_data->prev_camera_data;
-
-				mfx_temporal_effect->process(rb_data->get_mfx_temporal_context(), params);
-			}
-			p_render_data->temporal_upscale_succeeded = true;
-
+			p_render_data->temporal_upscale_succeeded = rb_data->upscale_mfx(*this, *p_render_data, temporal_opaque_color.is_valid());
 			RD::get_singleton()->draw_command_end_label();
 #endif
 		} else if (using_taa) {
@@ -3076,6 +3196,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		pass_timestamp("Tonemap");
 
 		_render_buffers_post_process_and_tonemap(p_render_data);
+#if defined(METAL_MFXTEMPORAL_ENABLED) && defined(MACOS_ENABLED)
+		if (interpolate) {
+			rb_data->interpolate_frame(*this, *p_render_data, scale_type == SCALE_MFX && p_render_data->temporal_upscale_succeeded);
+		}
+#endif
 		if (hybrid_view) {
 			pass_timestamp("Hybrid Post End");
 		}
@@ -5926,7 +6051,9 @@ RenderForwardClustered::RenderForwardClustered(RenderingMode p_mode) :
 #endif
 	ss_effects = memnew(RendererRD::SSEffects);
 #ifdef METAL_MFXTEMPORAL_ENABLED
+#ifndef MACOS_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
+#endif
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
 #endif
 }
@@ -5965,10 +6092,16 @@ RenderForwardClustered::~RenderForwardClustered() {
 		mfx_temporal_effect = nullptr;
 	}
 
+#ifdef MACOS_ENABLED
+	if (mfx_inputs) {
+		memdelete(mfx_inputs);
+	}
+#else
 	if (motion_vectors_store) {
 		memdelete(motion_vectors_store);
 		motion_vectors_store = nullptr;
 	}
+#endif
 #endif
 
 	RD::get_singleton()->free_rid(shadow_sampler);

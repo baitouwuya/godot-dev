@@ -522,6 +522,15 @@ public:
 	// Android uses this with Swappy library. Some implementations or platforms may ignore this hint.
 	virtual void swap_chain_set_max_fps(SwapChainID p_swap_chain, int p_max_fps) {}
 
+	// Queried before canvas composition and again after acquisition. Never acquire a drawable here.
+	virtual bool swap_chain_supports_interpolated_present(SwapChainID p_swap_chain) const { return false; }
+
+	// Deferred graph callback after both layer-format writes, for this acquisition only.
+	// The textures are borrowed and reused next frame. Order both reads on the render
+	// queue before reuse and retain native resources until GPU completion. The interval
+	// is between real frames, not the half interval between presentations.
+	virtual void swap_chain_set_interpolated_present_pair(CommandBufferID p_cmd_buffer, SwapChainID p_swap_chain, TextureID p_interpolated_color, TextureID p_real_color, double p_frame_interval_sec) {}
+
 	// Wait until all rendering associated to the swap chain is finished before deleting it.
 	virtual void swap_chain_free(SwapChainID p_swap_chain) = 0;
 

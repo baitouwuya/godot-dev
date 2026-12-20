@@ -106,6 +106,8 @@ protected:
 		uint32_t pad[2]; // 8 - 96 (padding to reach 16-byte boundary)
 	};
 
+	static_assert(sizeof(BlitPushConstant) == 96);
+
 	struct BlitPipelines {
 		RID pipelines[BLIT_MODE_MAX];
 	};
@@ -120,7 +122,14 @@ protected:
 		RID sampler;
 	} blit;
 
-	HashMap<RID, RID> render_target_descriptors;
+	struct PresentPair {
+		Size2i size;
+		RD::DataFormat format = RD::DATA_FORMAT_MAX;
+		RID colors[2];
+		void clear();
+	};
+	HashMap<DisplayServerEnums::WindowID, PresentPair> present_pairs;
+	bool _blit_window(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount, RID p_framebuffer, bool p_interpolated);
 
 	double time = 0.0;
 	double delta = 0.0;

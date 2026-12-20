@@ -52,10 +52,64 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		return;
 	}
 
-	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
+	RD *rd = RD::get_singleton();
+	double interval = 0.0;
+	for (int i = 0; i < p_amount; ++i) {
+		if (p_render_targets[i].interpolated_src.is_valid()) {
+			interval = p_render_targets[i].frame_interval_sec;
+			break;
+		}
+	}
+	if (interval > 0.0 && rd->screen_supports_interpolated_present(p_screen)) {
+		PresentPair &pair = present_pairs[p_screen];
+		const Size2i size(rd->screen_get_width(p_screen), rd->screen_get_height(p_screen));
+		const RD::DataFormat format = rd->screen_get_color_format(p_screen);
+		if (pair.size != size || pair.format != format) {
+			pair.clear();
+			pair.size = size;
+			pair.format = format;
+		}
+		RD::TextureFormat tf;
+		tf.format = format;
+		tf.width = size.x;
+		tf.height = size.y;
+		tf.usage_bits = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		bool complete = true;
+		for (int i = 0; i < 2; ++i) {
+			if (pair.colors[i].is_null()) {
+				pair.colors[i] = rd->texture_create(tf, RD::TextureView());
+			}
+			RID fb = pair.colors[i].is_valid() ? framebuffer_cache->get_cache(pair.colors[i]) : RID();
+			if (fb.is_null() || !_blit_window(p_screen, p_render_targets, p_amount, fb, i == 0)) {
+				complete = false;
+				break;
+			}
+		}
+		if (complete && rd->screen_present_set_interpolated_pair(p_screen, pair.colors[0], pair.colors[1], interval) == OK) {
+			return;
+		}
+	} else if (PresentPair *pair = present_pairs.getptr(p_screen)) {
+		pair->clear();
+		present_pairs.erase(p_screen);
+	}
+	_blit_window(p_screen, p_render_targets, p_amount, RID(), false);
+}
 
-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin_for_screen(p_screen);
-	ERR_FAIL_COND(draw_list == RD::INVALID_ID);
+void RendererCompositorRD::PresentPair::clear() {
+	for (RID &color : colors) {
+		if (color.is_valid()) {
+			RD::get_singleton()->free_rid(color);
+			color = RID();
+		}
+	}
+}
+
+bool RendererCompositorRD::_blit_window(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount, RID p_framebuffer, bool p_interpolated) {
+	RD *rd = RD::get_singleton();
+	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(p_framebuffer.is_valid() ? rd->framebuffer_get_format(p_framebuffer) : rd->screen_get_framebuffer_format(p_screen));
+	const Color clear_color;
+	RD::DrawListID draw_list = p_framebuffer.is_valid() ? rd->draw_list_begin(p_framebuffer, RD::DRAW_CLEAR_COLOR_0, clear_color) : rd->draw_list_begin_for_screen(p_screen);
+	ERR_FAIL_COND_V(draw_list == RD::INVALID_ID, false);
 
 	const RD::ColorSpace color_space = RD::get_singleton()->screen_get_color_space(p_screen);
 	const float reference_luminance = RD::get_singleton()->get_context_driver()->window_get_hdr_output_reference_luminance(p_screen);
@@ -64,30 +118,19 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	const float reference_multiplier = _compute_reference_multiplier(color_space, reference_luminance, linear_luminance_scale);
 
 	for (int i = 0; i < p_amount; i++) {
-		RID rd_texture = texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
+		RID rd_texture = p_interpolated && p_render_targets[i].interpolated_src.is_valid() ? p_render_targets[i].interpolated_src : texture_storage->render_target_get_rd_texture(p_render_targets[i].render_target);
 		ERR_CONTINUE(rd_texture.is_null());
 
 		BlitMode mode = p_render_targets[i].lens_distortion.apply ? BLIT_MODE_LENS : (p_render_targets[i].multi_view.use_layer ? BLIT_MODE_USE_LAYER : BLIT_MODE_NORMAL);
 
-		HashMap<RID, RID>::Iterator it = render_target_descriptors.find(rd_texture);
-		if (it == render_target_descriptors.end() || !RD::get_singleton()->uniform_set_is_valid(it->value)) {
-			Vector<RD::Uniform> uniforms;
-			RD::Uniform u;
-			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
-			u.binding = 0;
-			u.append_id(blit.sampler);
-			u.append_id(rd_texture);
-			uniforms.push_back(u);
-			RID uniform_set = RD::get_singleton()->uniform_set_create(uniforms, blit.shader.version_get_shader(blit.shader_version, mode), 0);
-
-			it = render_target_descriptors.insert(rd_texture, uniform_set);
-		}
+		RD::Uniform source(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ blit.sampler, rd_texture }));
+		RID uniform_set = uniform_set_cache->get_cache(blit.shader.version_get_shader(blit.shader_version, mode), 0, source);
 
 		Size2 screen_size(RD::get_singleton()->screen_get_width(p_screen), RD::get_singleton()->screen_get_height(p_screen));
 
 		RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, blit_pipelines.pipelines[mode]);
 		RD::get_singleton()->draw_list_bind_index_array(draw_list, blit.array);
-		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, it->value, 0);
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
 
 		// We need to invert the phone rotation.
 		const int screen_rotation_degrees = -RD::get_singleton()->screen_get_pre_rotation_degrees(p_screen);
@@ -125,6 +168,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 	}
 
 	RD::get_singleton()->draw_list_end();
+	return true;
 }
 
 void RendererCompositorRD::begin_frame(double frame_step) {
@@ -182,6 +226,10 @@ void RendererCompositorRD::initialize() {
 uint64_t RendererCompositorRD::frame = 1;
 
 void RendererCompositorRD::finalize() {
+	for (KeyValue<DisplayServerEnums::WindowID, PresentPair> &entry : present_pairs) {
+		entry.value.clear();
+	}
+	present_pairs.clear();
 	texture_storage->_tex_blit_shader_free();
 	memdelete(scene);
 	memdelete(canvas);

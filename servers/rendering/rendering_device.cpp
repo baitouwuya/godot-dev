@@ -5662,6 +5662,49 @@ Error RenderingDevice::screen_prepare_for_drawing(DisplayServerEnums::WindowID p
 	return OK;
 }
 
+bool RenderingDevice::screen_supports_interpolated_present(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+	const RDD::SwapChainID *chain = screen_swap_chains.getptr(p_screen);
+	return chain && driver->swap_chain_supports_interpolated_present(*chain);
+}
+
+RenderingDevice::DataFormat RenderingDevice::screen_get_color_format(DisplayServerEnums::WindowID p_screen) const {
+	_THREAD_SAFE_METHOD_
+	const RDD::SwapChainID *chain = screen_swap_chains.getptr(p_screen);
+	ERR_FAIL_NULL_V(chain, DATA_FORMAT_MAX);
+	return driver->swap_chain_get_format(*chain);
+}
+
+Error RenderingDevice::screen_present_set_interpolated_pair(DisplayServerEnums::WindowID p_screen, RID p_interpolated_color, RID p_real_color, double p_frame_interval_sec) {
+	_THREAD_SAFE_METHOD_
+	ERR_RENDER_THREAD_GUARD_V(ERR_UNAVAILABLE);
+	ERR_FAIL_COND_V(!screen_framebuffers.has(p_screen) || !screen_supports_interpolated_present(p_screen), ERR_UNAVAILABLE);
+	const Texture *interpolated = texture_owner.get_or_null(p_interpolated_color);
+	const Texture *real = texture_owner.get_or_null(p_real_color);
+	ERR_FAIL_COND_V(!interpolated || !real || interpolated == real || !(p_frame_interval_sec > 0.0), ERR_INVALID_PARAMETER);
+	struct PresentPair {
+		RDD::SwapChainID chain;
+		RDD::TextureID interpolated;
+		RDD::TextureID real;
+		double interval_sec;
+	};
+	PresentPair *pair = memnew(PresentPair({ screen_swap_chains[p_screen], interpolated->driver_id, real->driver_id, p_frame_interval_sec }));
+	CallbackResource resources[] = {
+		{ .rid = p_interpolated_color, .usage = CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
+		{ .rid = p_real_color, .usage = CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
+	};
+	RDD::DriverCallback callback = [](RDD *p_driver, RDD::CommandBufferID p_cmd_buffer, void *p_data) {
+		PresentPair *pending = static_cast<PresentPair *>(p_data);
+		p_driver->swap_chain_set_interpolated_present_pair(p_cmd_buffer, pending->chain, pending->interpolated, pending->real, pending->interval_sec);
+		memdelete(pending);
+	};
+	const Error err = driver_callback_add(callback, pair, VectorView<CallbackResource>(resources, 2), RDD::PIPELINE_STAGE_ALL_COMMANDS_BIT);
+	if (err != OK) {
+		memdelete(pair);
+	}
+	return err;
+}
+
 int RenderingDevice::screen_get_width(DisplayServerEnums::WindowID p_screen) const {
 	_THREAD_SAFE_METHOD_
 

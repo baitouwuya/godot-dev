@@ -47,6 +47,7 @@
 #include "servers/rendering/storage/texture_storage.h"
 
 #ifdef RD_ENABLED
+#include "servers/rendering/renderer_rd/renderer_canvas_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #endif
 
@@ -369,7 +370,12 @@ void RendererViewport::capture_pass_timestamp(const char *p_name) const {
 	}
 }
 
-void RendererViewport::_draw_viewport(Viewport *p_viewport) {
+void RendererViewport::_draw_viewport(Viewport *p_viewport, bool p_present) {
+	// Never reuse a previous result when this viewport skips 3D or only draws canvas.
+	if (p_viewport->render_buffers.is_valid()) {
+		p_viewport->render_buffers->set_interpolated_color(RID(), 0.0);
+	}
+
 	if (p_viewport->measure_render_time) {
 		measuring_render_time = true;
 		String rt_id = "vp_begin_" + itos(p_viewport->self.get_id());
@@ -434,6 +440,10 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 		p_viewport->render_buffers = RSG::scene->render_buffers_create();
 
 		_configure_3d_render_buffers(p_viewport);
+	}
+
+	if (p_viewport->render_buffers.is_valid()) {
+		p_viewport->render_buffers->set_metal_fx_frame_interpolation_enabled(p_present && p_viewport->frame_interpolation_active);
 	}
 
 	Color bgcolor = p_viewport->transparent_bg ? Color(0, 0, 0, 0) : RSG::texture_storage->get_default_clear_color();
@@ -715,20 +725,27 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 			RENDER_TIMESTAMP("< Render DirectionalLight2D Shadows");
 		}
 
-		if (scenario_draw_canvas_bg && canvas_map.begin() && canvas_map.begin()->key.get_layer() > scenario_canvas_max_layer) {
-			// There may be an outstanding clear request if a clear was requested, but no 2D elements were drawn.
-			// Clear now otherwise we copy over garbage from the render target.
+		auto draw_scene_after_background = [&]() {
+			// A clear can still be pending when the background canvas had no visible items.
 			RSG::texture_storage->render_target_do_clear_request(p_viewport->render_target);
-			if (!can_draw_3d) {
-				RSG::scene->render_empty_scene(p_viewport->render_buffers, p_viewport->scenario, p_viewport->shadow_atlas, p_viewport->window_output_max_value);
-			} else {
+			if (can_draw_3d) {
 				_draw_3d(p_viewport);
+			} else {
+				RSG::scene->render_empty_scene(p_viewport->render_buffers, p_viewport->scenario, p_viewport->shadow_atlas, p_viewport->window_output_max_value);
 			}
 			scenario_draw_canvas_bg = false;
-		}
+		};
 
+#ifdef RD_ENABLED
+		RID interpolated_fb;
+#endif
 		int canvas_idx = 0;
 		for (const KeyValue<Viewport::CanvasKey, Viewport::CanvasData *> &E : canvas_map) {
+			// With FI the first layer above the threshold is foreground, even if the
+			// exact boundary layer is missing or has multiple sublayers.
+			if (scenario_draw_canvas_bg && (canvas_idx == 0 || p_viewport->frame_interpolation_active) && E.key.get_layer() > scenario_canvas_max_layer) {
+				draw_scene_after_background();
+			}
 			RendererCanvasCull::Canvas *canvas = static_cast<RendererCanvasCull::Canvas *>(E.value->canvas);
 
 			Transform2D xform = _canvas_get_transform(p_viewport, canvas, E.value, clip_rect.size);
@@ -756,7 +773,30 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 
 			RENDER_TIMESTAMP("> Render Canvas " + itos(canvas_idx));
 
+#ifdef RD_ENABLED
+			// ENV_BG_CANVAS layers precede _draw_3d and are already part of both images.
+			RendererCanvasRenderRD *paired_canvas = nullptr;
+			if (!scenario_draw_canvas_bg && p_viewport->frame_interpolation_active && p_viewport->render_buffers.is_valid() && p_viewport->render_buffers->get_interpolated_color().is_valid()) {
+				if (interpolated_fb.is_null() && RD::get_singleton()->screen_supports_interpolated_present(p_viewport->viewport_to_screen)) {
+					interpolated_fb = static_cast<RenderSceneBuffersRD *>(p_viewport->render_buffers.ptr())->prepare_interpolated_canvas_framebuffer();
+				}
+				if (interpolated_fb.is_valid()) {
+					paired_canvas = static_cast<RendererCanvasRenderRD *>(RSG::canvas_render);
+					paired_canvas->set_interpolated_framebuffer(interpolated_fb);
+				} else {
+					p_viewport->render_buffers->set_interpolated_color(RID(), 0.0);
+				}
+			}
+#endif
 			RSG::canvas->render_canvas(p_viewport->render_target, canvas, xform, canvas_lights, canvas_directional_lights, clip_rect, p_viewport->texture_filter, p_viewport->texture_repeat, p_viewport->snap_2d_transforms_to_pixel, p_viewport->snap_2d_vertices_to_pixel, p_viewport->canvas_cull_mask, &p_viewport->render_info);
+#ifdef RD_ENABLED
+			if (paired_canvas) {
+				if (!paired_canvas->has_interpolated_framebuffer()) {
+					p_viewport->render_buffers->set_interpolated_color(RID(), 0.0);
+				}
+				paired_canvas->set_interpolated_framebuffer(RID());
+			}
+#endif
 
 			RENDER_TIMESTAMP("< Render Canvas " + itos(canvas_idx));
 
@@ -764,31 +804,15 @@ void RendererViewport::_draw_viewport(Viewport *p_viewport) {
 				p_viewport->sdf_active = true;
 			}
 
-			if (scenario_draw_canvas_bg && E.key.get_layer() >= scenario_canvas_max_layer) {
-				// There may be an outstanding clear request if a clear was requested, but no 2D elements were drawn.
-				// Clear now otherwise we copy over garbage from the render target.
-				RSG::texture_storage->render_target_do_clear_request(p_viewport->render_target);
-				if (!can_draw_3d) {
-					RSG::scene->render_empty_scene(p_viewport->render_buffers, p_viewport->scenario, p_viewport->shadow_atlas, p_viewport->window_output_max_value);
-				} else {
-					_draw_3d(p_viewport);
-				}
-
-				scenario_draw_canvas_bg = false;
+			if (scenario_draw_canvas_bg && !p_viewport->frame_interpolation_active && E.key.get_layer() >= scenario_canvas_max_layer) {
+				draw_scene_after_background();
 			}
 
 			canvas_idx++;
 		}
 
 		if (scenario_draw_canvas_bg) {
-			// There may be an outstanding clear request if a clear was requested, but no 2D elements were drawn.
-			// Clear now otherwise we copy over garbage from the render target.
-			RSG::texture_storage->render_target_do_clear_request(p_viewport->render_target);
-			if (!can_draw_3d) {
-				RSG::scene->render_empty_scene(p_viewport->render_buffers, p_viewport->scenario, p_viewport->shadow_atlas, p_viewport->window_output_max_value);
-			} else {
-				_draw_3d(p_viewport);
-			}
+			draw_scene_after_background();
 		}
 	}
 
@@ -959,7 +983,7 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 				RSG::scene->set_debug_draw_mode(vp->debug_draw);
 
 				// and draw viewport
-				_draw_viewport(vp);
+				_draw_viewport(vp, p_swap_buffers);
 
 				// commit our eyes
 				Vector<RenderingServerTypes::BlitToScreen> blits = xr_interface->post_draw_viewport(vp->render_target, vp->viewport_to_screen_rect);
@@ -986,12 +1010,16 @@ void RendererViewport::draw_viewports(bool p_swap_buffers) {
 			RSG::scene->set_debug_draw_mode(vp->debug_draw);
 
 			// render standard mono camera
-			_draw_viewport(vp);
+			_draw_viewport(vp, p_swap_buffers);
 
 			if (vp->viewport_to_screen != DisplayServerEnums::INVALID_WINDOW_ID && (!vp->viewport_render_direct_to_screen || !RSG::rasterizer->is_low_end())) {
 				//copy to screen if set as such
 				RenderingServerTypes::BlitToScreen blit;
 				blit.render_target = vp->render_target;
+				if (vp->frame_interpolation_active && vp->render_buffers.is_valid()) {
+					blit.interpolated_src = vp->render_buffers->get_interpolated_color();
+					blit.frame_interval_sec = vp->render_buffers->get_frame_interval_sec();
+				}
 				if (vp->viewport_to_screen_rect != Rect2()) {
 					blit.dst_rect = vp->viewport_to_screen_rect;
 				} else {
@@ -1072,6 +1100,7 @@ void RendererViewport::viewport_set_use_xr(RID p_viewport, bool p_use_xr) {
 	}
 
 	viewport->use_xr = p_use_xr;
+	_update_frame_interpolation(viewport);
 
 	// Re-configure the 3D render buffers when disabling XR. They'll get
 	// re-configured when enabling XR in draw_viewports().
@@ -1082,6 +1111,33 @@ void RendererViewport::viewport_set_use_xr(RID p_viewport, bool p_use_xr) {
 	}
 }
 #endif // !XR_DISABLED
+
+void RendererViewport::viewport_set_metal_fx_frame_interpolation_enabled(RID p_viewport, bool p_enabled) {
+	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL(viewport);
+	viewport->metal_fx_frame_interpolation_enabled = p_enabled;
+	_update_frame_interpolation(viewport);
+}
+
+void RendererViewport::_update_frame_interpolation(Viewport *p_viewport) {
+	bool active = false;
+#ifdef RD_ENABLED
+	active = p_viewport->metal_fx_frame_interpolation_enabled && !p_viewport->use_xr &&
+			p_viewport->viewport_to_screen == DisplayServerEnums::MAIN_WINDOW_ID && OS::get_singleton()->is_clustered_rendering_method() &&
+			RD::get_singleton() && RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_FRAME_INTERPOLATION) &&
+			DisplayServer::get_singleton()->get_name() != "headless";
+#endif
+	if (active == p_viewport->frame_interpolation_active) {
+		return;
+	}
+	const bool before = _viewport_requires_motion_vectors(p_viewport);
+	p_viewport->frame_interpolation_active = active;
+	const bool after = _viewport_requires_motion_vectors(p_viewport);
+	if (before != after) {
+		num_viewports_with_motion_vectors += after ? 1 : -1;
+	}
+	_configure_3d_render_buffers(p_viewport);
+}
 
 void RendererViewport::viewport_set_scaling_3d_mode(RID p_viewport, RSE::ViewportScaling3DMode p_mode) {
 	ERR_FAIL_INDEX(int(p_mode), RSE::VIEWPORT_SCALING_3D_MODE_MAX);
@@ -1188,7 +1244,7 @@ bool RendererViewport::_viewport_requires_motion_vectors(Viewport *p_viewport) {
 	const bool temporal_scaling = RSE::scaling_3d_mode_type(mode) == RSE::VIEWPORT_SCALING_3D_TYPE_TEMPORAL &&
 			(!RSE::scaling_3d_mode_uses_temporal_upscaler(mode) || RSG::rasterizer->get_scene()->get_temporal_upscaler(mode));
 	// RadianceGI needs temporal geometry even without temporal anti-aliasing or upscaling.
-	return (!p_viewport->disable_3d && OS::get_singleton()->is_hybrid_deferred()) || p_viewport->use_taa || temporal_scaling ||
+	return (!p_viewport->disable_3d && (p_viewport->frame_interpolation_active || OS::get_singleton()->is_hybrid_deferred())) || p_viewport->use_taa || temporal_scaling ||
 			p_viewport->debug_draw == RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS || p_viewport->force_motion_vectors;
 }
 
@@ -1245,6 +1301,7 @@ void RendererViewport::viewport_attach_to_screen(RID p_viewport, const Rect2 &p_
 		viewport->viewport_to_screen_rect = Rect2();
 		viewport->viewport_to_screen = DisplayServerEnums::INVALID_WINDOW_ID;
 	}
+	_update_frame_interpolation(viewport);
 }
 
 void RendererViewport::viewport_set_render_direct_to_screen(RID p_viewport, bool p_enable) {
@@ -1355,6 +1412,9 @@ void RendererViewport::viewport_set_disable_3d(RID p_viewport, bool p_disable) {
 	ERR_FAIL_NULL(viewport);
 
 	const bool motion_vectors_before = _viewport_requires_motion_vectors(viewport);
+	if (viewport->disable_3d != p_disable && viewport->frame_interpolation_active) {
+		viewport->temporal_history_version++;
+	}
 	viewport->disable_3d = p_disable;
 	const bool motion_vectors_after = _viewport_requires_motion_vectors(viewport);
 	if (motion_vectors_before != motion_vectors_after) {
@@ -1491,6 +1551,9 @@ void RendererViewport::viewport_set_msaa_2d(RID p_viewport, RSE::ViewportMSAA p_
 	}
 	viewport->msaa_2d = p_msaa;
 	RSG::texture_storage->render_target_set_msaa(viewport->render_target, p_msaa);
+	if (viewport->frame_interpolation_active) {
+		_configure_3d_render_buffers(viewport);
+	}
 }
 
 void RendererViewport::viewport_set_msaa_3d(RID p_viewport, RSE::ViewportMSAA p_msaa) {

@@ -311,6 +311,8 @@ public:
 		}
 	}
 
+	RID prepare_interpolated_canvas_framebuffer();
+
 	// Upscaled.
 	void ensure_upscaled();
 

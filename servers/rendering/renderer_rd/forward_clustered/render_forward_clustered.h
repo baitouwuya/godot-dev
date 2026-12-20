@@ -46,6 +46,10 @@
 
 #ifdef METAL_ENABLED
 #include "servers/rendering/renderer_rd/effects/metal_fx.h"
+#ifdef MACOS_ENABLED
+#include "servers/rendering/renderer_rd/effects/metal_fx_frame_interpolation.h"
+#include "servers/rendering/renderer_rd/effects/temporal_input_preparation.h"
+#endif
 #endif
 
 #define RB_SCOPE_FORWARD_CLUSTERED SNAME("forward_clustered")
@@ -116,8 +120,19 @@ public:
 		bool capture_opaque_color = false;
 
 		void free_temporal_upscaler();
+		RendererRD::TemporalUpscalerFrameKey temporal_frame(const RenderDataRD &p_data, uint32_t p_eye) const;
+		RendererRD::TemporalUpscalerParameters temporal_inputs(const RenderDataRD &p_data, uint32_t p_eye, bool p_reset) const;
 #ifdef METAL_MFXTEMPORAL_ENABLED
-		RendererRD::MFXTemporalContext *mfx_temporal_context = nullptr;
+		struct MetalFXEye {
+			RendererRD::MFXTemporalContext *temporal = nullptr;
+#ifdef MACOS_ENABLED
+			RendererRD::TemporalInputPreparation::Buffers *inputs = nullptr;
+			RendererRD::MFXFrameInterpolatorContext *interpolator = nullptr;
+			RendererRD::TemporalUpscalerHistory interpolation_history;
+			uint64_t last_ticks_usec = 0;
+#endif
+			void clear();
+		} mfx_eyes[MAX_RENDER_VIEWS];
 #endif
 
 	public:
@@ -171,8 +186,10 @@ public:
 		RendererRD::FSR2Context *get_fsr2_context() const { return fsr2_context; }
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
-		bool ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect);
-		RendererRD::MFXTemporalContext *get_mfx_temporal_context() const { return mfx_temporal_context; }
+		bool upscale_mfx(RenderForwardClustered &p_renderer, const RenderDataRD &p_data, bool p_has_opaque_color);
+#ifdef MACOS_ENABLED
+		void interpolate_frame(RenderForwardClustered &p_renderer, const RenderDataRD &p_data, bool p_attach_temporal);
+#endif
 #endif
 
 		RID get_color_only_fb();
@@ -827,8 +844,13 @@ private:
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
-#endif
+#ifdef MACOS_ENABLED
+	RendererRD::TemporalInputPreparation *mfx_inputs = nullptr;
+	bool ensure_mfx_inputs();
+#else
 	RendererRD::MotionVectorsStore *motion_vectors_store = nullptr;
+#endif
+#endif
 
 	/* Cluster builder */
 

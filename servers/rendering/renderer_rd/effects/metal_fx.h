@@ -95,7 +95,6 @@ public:
 		RDD::DataFormat input_format;
 		RDD::DataFormat depth_format;
 		RDD::DataFormat motion_format;
-		RDD::DataFormat reactive_format;
 		RDD::DataFormat output_format;
 		Vector2 motion_vector_scale;
 	};
@@ -106,7 +105,6 @@ public:
 		RID src;
 		RID depth;
 		RID motion;
-		RID exposure; // Supplied by the current Forward+ caller; not a MetalFX exposure multiplier.
 		RID reactive;
 		RID dst;
 		Vector2 jitter_offset;

@@ -595,6 +595,11 @@ void Viewport::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_TREE: {
 			_update_viewport_path();
+#ifndef _3D_DISABLED
+			if (get_tree()->get_root() == this && !Engine::get_singleton()->is_editor_hint()) {
+				set_metal_fx_frame_interpolation_enabled(GLOBAL_GET("rendering/scaling_3d/metal_fx_frame_interpolation_enabled"));
+			}
+#endif
 
 			if (get_parent()) {
 				parent = get_parent()->get_viewport();
@@ -5112,6 +5117,20 @@ Viewport::Scaling3DMode Viewport::get_scaling_3d_mode() const {
 	return scaling_3d_mode;
 }
 
+void Viewport::set_metal_fx_frame_interpolation_enabled(bool p_enabled) {
+	ERR_MAIN_THREAD_GUARD;
+	if (metal_fx_frame_interpolation_enabled == p_enabled) {
+		return;
+	}
+	metal_fx_frame_interpolation_enabled = p_enabled;
+	RS::get_singleton()->viewport_set_metal_fx_frame_interpolation_enabled(viewport, p_enabled);
+}
+
+bool Viewport::is_metal_fx_frame_interpolation_enabled() const {
+	ERR_READ_THREAD_GUARD_V(false);
+	return metal_fx_frame_interpolation_enabled;
+}
+
 void Viewport::set_scaling_3d_scale(float p_scaling_3d_scale) {
 	ERR_MAIN_THREAD_GUARD;
 	// Clamp to reasonable values that are actually useful.
@@ -5380,6 +5399,9 @@ void Viewport::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_scaling_3d_mode", "scaling_3d_mode"), &Viewport::set_scaling_3d_mode);
 	ClassDB::bind_method(D_METHOD("get_scaling_3d_mode"), &Viewport::get_scaling_3d_mode);
 
+	ClassDB::bind_method(D_METHOD("set_metal_fx_frame_interpolation_enabled", "enabled"), &Viewport::set_metal_fx_frame_interpolation_enabled);
+	ClassDB::bind_method(D_METHOD("is_metal_fx_frame_interpolation_enabled"), &Viewport::is_metal_fx_frame_interpolation_enabled);
+
 	ClassDB::bind_method(D_METHOD("set_scaling_3d_scale", "scale"), &Viewport::set_scaling_3d_scale);
 	ClassDB::bind_method(D_METHOD("get_scaling_3d_scale"), &Viewport::get_scaling_3d_scale);
 
@@ -5428,6 +5450,7 @@ void Viewport::_bind_methods() {
 #ifndef _3D_DISABLED
 	ADD_GROUP("Scaling 3D", "");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "scaling_3d_mode", PROPERTY_HINT_ENUM, "Nearest (Fastest):5,Bilinear (Fastest):0,FSR 1.0 (Fast):1,FSR 2.2 (Slow):2,FSR 3.1 (Slow):6,MetalFX (Spatial - Fast):3,MetalFX (Temporal - Slow):4"), "set_scaling_3d_mode", "get_scaling_3d_mode");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "metal_fx_frame_interpolation_enabled"), "set_metal_fx_frame_interpolation_enabled", "is_metal_fx_frame_interpolation_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "scaling_3d_scale", PROPERTY_HINT_RANGE, "0.1,2.0,0.0001"), "set_scaling_3d_scale", "get_scaling_3d_scale");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "texture_mipmap_bias", PROPERTY_HINT_RANGE, "-2,2,0.001"), "set_texture_mipmap_bias", "get_texture_mipmap_bias");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "anisotropic_filtering_level", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Faster),4× (Fast),8× (Average),16x (Slow)")), "set_anisotropic_filtering_level", "get_anisotropic_filtering_level");

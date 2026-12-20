@@ -35,7 +35,9 @@
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
+#include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
+#include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -136,6 +138,7 @@ void RenderSceneBuffersRD::update_samplers() {
 }
 
 void RenderSceneBuffersRD::cleanup() {
+	set_interpolated_color(RID(), 0.0);
 	// Free our data buffers (but don't destroy them)
 	for (KeyValue<StringName, Ref<RenderBufferCustomDataRD>> &E : data_buffers) {
 		E.value->free_data();
@@ -212,7 +215,7 @@ void RenderSceneBuffersRD::configure(const RenderSceneBuffersConfiguration *p_co
 	// Create our color buffer.
 	const bool resolve_target = msaa_3d != RSE::VIEWPORT_MSAA_DISABLED;
 	uint32_t color_usage = get_color_usage_bits(resolve_target, false, can_be_storage);
-	if (temporal_upscaler) {
+	if (temporal_upscaler || (scaling_3d_mode == RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL && RD::get_singleton()->has_feature(RD::SUPPORTS_METALFX_TEMPORAL_REACTIVE))) {
 		color_usage |= RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 	}
 	create_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR, get_base_data_format(), color_usage);
@@ -748,6 +751,26 @@ RID RenderSceneBuffersRD::get_depth_msaa_subsampled() {
 	tf.is_subsampled = true;
 
 	return create_texture_from_format(RB_SCOPE_BUFFERS, RB_TEX_DEPTH_MSAA_SUBSAMPLED, tf);
+}
+
+// Seed only once, before the first foreground canvas. Subsequent batches load
+// these samples and resolve back into the interpolated (never history) texture.
+RID RenderSceneBuffersRD::prepare_interpolated_canvas_framebuffer() {
+	const RID color = get_interpolated_color();
+	ERR_FAIL_COND_V(color.is_null(), RID());
+	FramebufferCacheRD *cache = FramebufferCacheRD::get_singleton();
+	RendererRD::TextureStorage *storage = RendererRD::TextureStorage::get_singleton();
+	if (storage->render_target_get_msaa(render_target) == RSE::VIEWPORT_MSAA_DISABLED) {
+		return cache->get_cache(color);
+	}
+	const RD::TextureFormat tf = RD::get_singleton()->texture_get_format(storage->render_target_get_rd_texture_msaa(render_target));
+	RID samples = create_texture(RB_SCOPE_BUFFERS, SNAME("interpolated_canvas_msaa"), tf.format, RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT, tf.samples, target_size);
+	ERR_FAIL_COND_V(samples.is_null(), RID());
+	RendererRD::CopyEffects::get_singleton()->copy_to_fb_rect(color, cache->get_cache(samples), Rect2i(Point2i(), target_size));
+	RD::FramebufferPass pass;
+	pass.color_attachments.push_back(0);
+	pass.resolve_attachments.push_back(1);
+	return cache->get_cache_multipass(Vector<RID>{ samples, color }, Vector<RD::FramebufferPass>{ pass });
 }
 
 // Upscaled texture.

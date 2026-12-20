@@ -332,6 +332,7 @@ private:
 	bool use_taa = false;
 
 	Scaling3DMode scaling_3d_mode = SCALING_3D_MODE_BILINEAR;
+	bool metal_fx_frame_interpolation_enabled = false;
 	float scaling_3d_scale = 1.0;
 	float fsr_sharpness = 0.2f;
 	float texture_mipmap_bias = 0.0f;
@@ -614,6 +615,9 @@ public:
 
 	void set_scaling_3d_mode(Scaling3DMode p_scaling_3d_mode);
 	Scaling3DMode get_scaling_3d_mode() const;
+
+	void set_metal_fx_frame_interpolation_enabled(bool p_enabled);
+	bool is_metal_fx_frame_interpolation_enabled() const;
 
 	void set_scaling_3d_scale(float p_scaling_3d_scale);
 	float get_scaling_3d_scale() const;

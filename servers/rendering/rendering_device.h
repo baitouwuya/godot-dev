@@ -1354,6 +1354,9 @@ private:
 public:
 	Error screen_create(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
 	Error screen_prepare_for_drawing(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID);
+	bool screen_supports_interpolated_present(DisplayServerEnums::WindowID p_screen) const;
+	DataFormat screen_get_color_format(DisplayServerEnums::WindowID p_screen) const;
+	Error screen_present_set_interpolated_pair(DisplayServerEnums::WindowID p_screen, RID p_interpolated_color, RID p_real_color, double p_frame_interval_sec);
 	int screen_get_width(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	int screen_get_height(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;
 	int screen_get_pre_rotation_degrees(DisplayServerEnums::WindowID p_screen = DisplayServerEnums::MAIN_WINDOW_ID) const;

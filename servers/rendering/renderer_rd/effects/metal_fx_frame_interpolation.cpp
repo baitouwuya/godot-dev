@@ -71,7 +71,8 @@ RID create_color_texture(RD::DataFormat p_format, Size2i p_size, MTL::TextureUsa
 	if (p_history) {
 		format.usage_bits |= RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	}
-	if (p_usage & MTL::TextureUsageRenderTarget) {
+	// The generated image also receives the foreground canvas. History stays HUD-less.
+	if (!p_history || (p_usage & MTL::TextureUsageRenderTarget)) {
 		format.usage_bits |= RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
 	if (p_usage & MTL::TextureUsageShaderWrite) {

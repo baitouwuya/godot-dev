@@ -760,6 +760,9 @@ void RendererCanvasRenderRD::canvas_render_items(RID p_to_render_target, Item *p
 	to_render_target.use_linear_colors = use_linear_colors;
 
 	while (ci) {
+		if (interpolated_framebuffer.is_valid() && (ci->copy_back_buffer || ci->canvas_group_owner || ci->canvas_group)) {
+			interpolated_framebuffer = RID();
+		}
 		if (ci->copy_back_buffer && canvas_group_owner == nullptr) {
 			backbuffer_copy = true;
 
@@ -775,6 +778,10 @@ void RendererCanvasRenderRD::canvas_render_items(RID p_to_render_target, Item *p
 		if (material.is_valid()) {
 			CanvasMaterialData *md = static_cast<CanvasMaterialData *>(material_storage->material_get_data(material, RendererRD::MaterialStorage::SHADER_TYPE_2D));
 			if (md && md->shader_data->is_valid()) {
+				if (interpolated_framebuffer.is_valid() && (md->shader_data->uses_screen_texture ||
+						(md->shader_data->blend_mode != RendererRD::MaterialStorage::ShaderData::BLEND_MODE_MIX && md->shader_data->blend_mode != RendererRD::MaterialStorage::ShaderData::BLEND_MODE_PREMULTIPLIED_ALPHA))) {
+					interpolated_framebuffer = RID();
+				}
 				if (md->shader_data->uses_screen_texture && canvas_group_owner == nullptr) {
 					if (!material_screen_texture_cached) {
 						backbuffer_copy = true;
@@ -2291,11 +2298,22 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
 		fb_uniform_set = _create_base_uniform_set(p_to_render_target.render_target, p_to_backbuffer);
 	}
 
-	RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+	_draw_recorded_batches(framebuffer, fb_uniform_set, clear, clear_color, p_to_render_target, p_lights, r_render_info);
+	if (interpolated_framebuffer.is_valid() && !p_to_backbuffer) {
+		// Replay only GPU draws. Culling, animation, particle updates and item recording happen once.
+		_draw_recorded_batches(interpolated_framebuffer, fb_uniform_set, false, Color(), p_to_render_target, p_lights, nullptr);
+	}
 
-	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, clear ? RD::DRAW_CLEAR_COLOR_0 : RD::DRAW_DEFAULT_ALL, clear_color, 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::UI_PASS);
+	state.current_batch_index = 0;
+	state.canvas_instance_batches.clear();
+}
 
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, fb_uniform_set, BASE_UNIFORM_SET);
+void RendererCanvasRenderRD::_draw_recorded_batches(RID p_framebuffer, RID p_uniform_set, bool p_clear, const Color &p_clear_color, const RenderTarget &p_target, Light *p_lights, RenderingServerTypes::RenderInfo *r_render_info) {
+	RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(p_framebuffer);
+
+	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_framebuffer, p_clear ? RD::DRAW_CLEAR_COLOR_0 : RD::DRAW_DEFAULT_ALL, p_clear_color, 1.0f, 0, Rect2(), RDD::BreadcrumbMarker::UI_PASS);
+
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, p_uniform_set, BASE_UNIFORM_SET);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, state.default_transforms_uniform_set, TRANSFORMS_UNIFORM_SET);
 
 	Item *current_clip = nullptr;
@@ -2324,7 +2342,7 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
 			if (material_data->shader_data->version.is_valid() && material_data->shader_data->is_valid()) {
 				shader_data = material_data->shader_data;
 				// Update uniform set.
-				RID uniform_set = texture_storage->render_target_is_using_hdr(p_to_render_target.render_target) ? material_data->uniform_set : material_data->uniform_set_srgb;
+				RID uniform_set = p_target.use_linear_colors ? material_data->uniform_set : material_data->uniform_set_srgb;
 				if (uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(uniform_set)) { // Material may not have a uniform set.
 					RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, MATERIAL_UNIFORM_SET);
 					material_data->set_as_used();
@@ -2336,9 +2354,6 @@ void RendererCanvasRenderRD::_render_batch_items(RenderTarget p_to_render_target
 	}
 
 	RD::get_singleton()->draw_list_end();
-
-	state.current_batch_index = 0;
-	state.canvas_instance_batches.clear();
 }
 
 void RendererCanvasRenderRD::_record_item_commands(const Item *p_item, RenderTarget p_render_target, const Transform2D &p_base_transform, Item *&r_current_clip, Light *p_lights, bool &r_batch_broken, bool &r_sdf_used, Batch *&r_current_batch) {
