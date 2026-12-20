@@ -22,6 +22,14 @@ layout(push_constant, std430) uniform Params {
 	int step_size;
 } params;
 
+#ifndef MODE_SPECULAR
+// Share the full-precision geometry for strides 1, 2 and 4. The two
+// wider cross stencils have little or no reuse within an 8x8 group.
+const int TILE_RADIUS = 4;
+const int TILE_EDGE = 8 + 2 * TILE_RADIUS;
+shared uvec4 surfaces[TILE_EDGE * TILE_EDGE];
+#endif
+
 void main() {
 #ifdef MODE_SPECULAR
 	ivec2 sig_pixel = gi_reflection_pixel();
@@ -29,13 +37,35 @@ void main() {
 	ivec2 sig_pixel = ivec2(gl_GlobalInvocationID.xy);
 #endif
 	ivec2 size = imageSize(signal_out);
+	int scale = max(1, int(round(gi.settings.w)));
+	ivec2 full_size = textureSize(geometry, 0);
+#ifndef MODE_SPECULAR
+	int radius = params.step_size;
+	bool tiled = radius <= TILE_RADIUS;
+	int pitch = 8 + 2 * radius;
+	ivec2 local = ivec2(gl_LocalInvocationID.xy) + radius;
+	int center_index = local.y * pitch + local.x;
+	// The step is uniform; clipped lanes must also participate before returning.
+	if (tiled) {
+		ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - radius;
+		for (int i = int(gl_LocalInvocationIndex); i < pitch * pitch; i += 64) {
+			ivec2 coord = origin + ivec2(i % pitch, i / pitch);
+			if (all(lessThan(uvec2(coord), uvec2(size)))) {
+				surfaces[i] = texelFetch(geometry, coord * scale, 0);
+			}
+		}
+		barrier();
+	}
+#endif
 	if (any(greaterThanEqual(sig_pixel, size))) {
 		return;
 	}
-	int scale = max(1, int(round(gi.settings.w)));
-	ivec2 full_size = textureSize(geometry, 0);
 	ivec2 pixel = min(sig_pixel * scale, full_size - 1);
+#ifdef MODE_SPECULAR
 	uvec4 surface = texelFetch(geometry, pixel, 0);
+#else
+	uvec4 surface = tiled ? surfaces[center_index] : texelFetch(geometry, pixel, 0);
+#endif
 	float roughness = gi_roughness(surface);
 #ifdef MODE_SPECULAR
 	if (!gi_valid(surface) || gi_broad_weight(roughness) >= 1.0) {
@@ -108,7 +138,12 @@ void main() {
 			if (!gi_inside(tap)) {
 				continue;
 			}
+#ifdef MODE_SPECULAR
 			uvec4 neighbor = texelFetch(geometry, tap, 0);
+#else
+			int tap_index = center_index + (x + pitch * y) * radius;
+			uvec4 neighbor = tiled ? surfaces[tap_index] : texelFetch(geometry, tap, 0);
+#endif
 			if (!gi_valid(neighbor)) {
 				continue; // Zero ID also identifies forward receivers; depth distinguishes empty taps.
 			}

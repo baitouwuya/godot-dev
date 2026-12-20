@@ -26,17 +26,29 @@ layout(r32f, set = 0, binding = 4) uniform restrict writeonly image2D target_4;
 // reductions at the top-left child so in-place updates never race.
 shared float tile[15][15];
 
+float read_depth(ivec2 pixel, int stride) {
+	if (stride == 0) {
+		return texelFetch(source_depth, pixel, 0).r;
+	}
+	return tile[pixel.y * stride][pixel.x * stride];
+}
+
 float reduce_depth(ivec2 pixel, ivec2 source_size, int stride) {
 	ivec2 first = pixel * 2;
 	ivec2 end = mix(first + 2, source_size, equal(pixel + 1, max(source_size >> 1, ivec2(1))));
+	// Issue four independent reads for the common footprint. Only the
+	// final row or column can have a one- or three-texel extent.
+	if (end == first + 2) {
+		float a = read_depth(first, stride);
+		float b = read_depth(first + ivec2(1, 0), stride);
+		float c = read_depth(first + ivec2(0, 1), stride);
+		float d = read_depth(first + ivec2(1, 1), stride);
+		return max(max(a, b), max(c, d));
+	}
 	float nearest = 0.0;
 	for (int y = first.y; y < end.y; ++y) {
 		for (int x = first.x; x < end.x; ++x) {
-			if (stride == 0) {
-				nearest = max(nearest, texelFetch(source_depth, ivec2(x, y), 0).r);
-			} else {
-				nearest = max(nearest, tile[y * stride][x * stride]);
-			}
+			nearest = max(nearest, read_depth(ivec2(x, y), stride));
 		}
 	}
 	return nearest;
