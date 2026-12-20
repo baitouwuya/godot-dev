@@ -9,7 +9,7 @@
 #include "../oct_inc.glsl"
 #include "radiance_gi_inc.glsl"
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 2) in;
 layout(set = 0, binding = 1) uniform utexture2D geometry;
 layout(set = 0, binding = 2) uniform utexture2DArray placement;
 layout(set = 0, binding = 3) uniform texture2DArray probe_sh_in;
@@ -18,29 +18,40 @@ layout(set = 0, binding = 5) uniform texture2D hiz;
 
 #include "probe_sampling_inc.glsl"
 
+// One site of halo around eight by four sites, both layers.
+const int TILE_WIDTH = int(gl_WorkGroupSize.x) + 2;
+const int ANCHORS = TILE_WIDTH * (int(gl_WorkGroupSize.y) + 2) * 2;
+#include "probe_tile_inc.glsl"
+
 void main() {
 	ivec3 tile = ivec3(gl_GlobalInvocationID);
 	ivec2 grid_size = textureSize(placement, 0).xy;
-	if (any(greaterThanEqual(tile.xy, grid_size)) || tile.z >= 2) {
+	ivec2 first = tile.xy - ivec2(gl_LocalInvocationID.xy) - 1;
+	for (int i = int(gl_LocalInvocationIndex); i < ANCHORS; i += 64) {
+		ivec2 site = first + ivec2((i / 2) % TILE_WIDTH, (i / 2) / TILE_WIDTH);
+		if (any(greaterThanEqual(uvec2(site), uvec2(grid_size)))) {
+			anchor_geometry[i] = uvec4(0u);
+		} else {
+			load_anchor(probe_sh_in, i, site, grid_size, textureSize(geometry, 0).x);
+		}
+	}
+	barrier();
+	ivec2 local = ivec2(gl_LocalInvocationID.xy) + 1;
+	int base = (local.y * TILE_WIDTH + local.x) * 2;
+	int index = base + tile.z;
+	uvec4 center_surface = anchor_geometry[index];
+	if (!gi_valid(center_surface)) {
 		return;
 	}
-	int base_layer = tile.z * 4;
-	uint origin = texelFetch(placement, tile, 0).r;
-	if (origin == 0u) {
-		// No consumer samples unplaced sites.
-		return;
-	}
-	ivec2 full_size = textureSize(geometry, 0);
-	ivec2 center_pixel = ivec2(int(origin - 1u) % full_size.x, int(origin - 1u) / full_size.x);
-	uvec4 center_surface = texelFetch(geometry, center_pixel, 0);
-	vec3 p = gi_position(center_pixel, gi_depth(center_surface));
-	vec3 n = gi_normal(center_surface);
+	ivec2 center_pixel = anchor_pixel[index];
+	vec3 p = anchor_position[index];
+	vec3 n = anchor_normal[index];
 	float tolerance = max(0.01, gi_pixel_size(p.z));
 
+	int base_layer = tile.z * 4;
 	vec4 sh[8];
 	for (int i = 0; i < 8; ++i) {
-		ivec2 at = tile.xy + ivec2(0, (i / 4) * grid_size.y);
-		sh[i] = texelFetch(probe_sh_in, ivec3(at, base_layer + (i % 4)), 0);
+		sh[i] = read_band(i, index);
 	}
 	sh[1].a = sh[2].a = sh[3].a = 0.0; // Discard batch count and phase.
 	float total_w = 1.0;
@@ -50,38 +61,32 @@ void main() {
 			if (dx == 0 && dy == 0) {
 				continue;
 			}
-			ivec2 ntile = tile.xy + ivec2(dx, dy);
-			if (any(lessThan(ntile, ivec2(0))) || any(greaterThanEqual(ntile, grid_size))) {
-				continue;
-			}
 			float spatial = (dx == 0 || dy == 0) ? 0.5 : 0.25;
 			for (int layer = 0; layer < 2; ++layer) {
-				uint n_origin = texelFetch(placement, ivec3(ntile, layer), 0).r;
-				if (n_origin == 0u) {
+				int tap = base + (dy * TILE_WIDTH + dx) * 2 + layer;
+				uvec4 n_surface = anchor_geometry[tap];
+				if (!gi_valid(n_surface)) {
 					continue;
 				}
-				ivec2 n_pixel = ivec2(int(n_origin - 1u) % full_size.x, int(n_origin - 1u) / full_size.x);
-				uvec4 n_surface = texelFetch(geometry, n_pixel, 0);
-				vec3 nn = gi_normal(n_surface);
+				ivec2 n_pixel = anchor_pixel[tap];
+				vec3 nn = anchor_normal[tap];
 				float align = dot(n, nn);
 				bool same_group = gi_spatial_match(center_surface.xy, gi_dynamic(center_surface), n_surface);
 				if (align < 0.8 || (!same_group && (gi_dynamic(center_surface) || gi_dynamic(n_surface)))) {
 					continue;
 				}
-				vec3 q = gi_position(n_pixel, gi_depth(n_surface));
+				vec3 q = anchor_position[tap];
 				float err = gi_plane_error(p, n, q, nn);
 				if (err >= tolerance ||
 						!probe_visible(center_pixel, p, n, n_pixel, q, nn, vec2(gi_depth(center_surface), gi_depth(n_surface)), tolerance, same_group ? center_surface.xy : uvec2(0))) {
 					continue;
 				}
 				float w = spatial * (1.0 - smoothstep(0.0, tolerance, err)) * smoothstep(0.8, 1.0, align);
-				int nbase = layer * 4;
 				for (int field = 0; field < 2; ++field) {
-					ivec2 at = ntile + ivec2(0, field * grid_size.y);
-					vec4 l0 = texelFetch(probe_sh_in, ivec3(at, nbase), 0);
-					vec4 l1x = texelFetch(probe_sh_in, ivec3(at, nbase + 1), 0);
-					vec4 l1y = texelFetch(probe_sh_in, ivec3(at, nbase + 2), 0);
-					vec4 l1z = texelFetch(probe_sh_in, ivec3(at, nbase + 3), 0);
+					vec4 l0 = read_band(field * 4, tap);
+					vec4 l1x = read_band(field * 4 + 1, tap);
+					vec4 l1y = read_band(field * 4 + 2, tap);
+					vec4 l1z = read_band(field * 4 + 3, tap);
 					if (field == 0) {
 						l1x.a = l1y.a = l1z.a = 0.0;
 					}

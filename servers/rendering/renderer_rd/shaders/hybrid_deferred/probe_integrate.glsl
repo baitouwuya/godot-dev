@@ -72,16 +72,11 @@ vec3 probe_weights(float offset) {
 }
 
 // An 8x8 signal workgroup covers one quadrant of a probe tile.
-// All lanes therefore use the same 3x3
-// sites and two layers. Decode each anchor once, not once per receiver.
+// Decode each shared site once, including both layers.
 const int ANCHORS = 3 * 3 * 2;
-shared uvec4 anchor_geometry[ANCHORS];
-shared ivec2 anchor_pixel[ANCHORS];
-shared vec3 anchor_position[ANCHORS];
-shared vec3 anchor_normal[ANCHORS];
-shared vec4 anchor_sh[8][ANCHORS];
+#include "probe_tile_inc.glsl"
 
-void load_anchor(int index, ivec2 tile, ivec2 size) {
+void load_site(int index, ivec2 tile, ivec2 size) {
 	ivec2 grid_size = textureSize(placement, 0).xy;
 	ivec2 offset = ivec2((index / 2) % 3, index / 6) - 1;
 #ifdef LINEAR_GATHER
@@ -92,22 +87,10 @@ void load_anchor(int index, ivec2 tile, ivec2 size) {
 	}
 #endif
 	ivec2 site = clamp(tile + offset, ivec2(0), grid_size - 1);
-	int layer = index & 1;
-	uint origin = texelFetch(placement, ivec3(site, layer), 0).r;
-	if (origin == 0u) {
+	load_anchor(probe_irradiance, index, site, grid_size, size.x);
+	// Filtered sky alpha marks unresolved hemispheres, not black light.
+	if (gi_valid(anchor_geometry[index]) && read_band(0, index).a == 0.0) {
 		anchor_geometry[index] = uvec4(0u);
-		return;
-	}
-	ivec2 pixel = ivec2(int(origin - 1u) % size.x, int(origin - 1u) / size.x);
-	uvec4 probe = texelFetch(geometry, pixel, 0);
-	anchor_geometry[index] = probe;
-	anchor_pixel[index] = pixel;
-	anchor_position[index] = gi_position(pixel, gi_depth(probe));
-	anchor_normal[index] = gi_normal(probe);
-	for (int band = 0; band < 4; ++band) {
-		ivec3 at = ivec3(site, layer * 4 + band);
-		anchor_sh[band][index] = texelFetch(probe_irradiance, at, 0);
-		anchor_sh[band + 4][index] = texelFetch(probe_irradiance, at + ivec3(0, grid_size.y, 0), 0);
 	}
 }
 
@@ -117,7 +100,7 @@ void main() {
 	int scale = gi_signal_stride();
 	ivec2 size = textureSize(geometry, 0);
 	if (gl_LocalInvocationIndex < uint(ANCHORS)) {
-		load_anchor(int(gl_LocalInvocationIndex), ivec2(gl_WorkGroupID.xy) / (GI_PROBE_TILE / 8), size);
+		load_site(int(gl_LocalInvocationIndex), ivec2(gl_WorkGroupID.xy) / (GI_PROBE_TILE / 8), size);
 	}
 	barrier(); // Edge lanes also participate before returning.
 	if (any(greaterThanEqual(sig_pixel, sig_size))) {
@@ -178,10 +161,6 @@ void main() {
 					if (alignment < 0.0 || (!same_group && (gi_dynamic(surface) || gi_dynamic(probe)))) {
 						continue;
 					}
-					vec4 sky = anchor_sh[0][index];
-					if (sky.a == 0.0) {
-						continue; // Entire hemisphere unresolved, not black.
-					}
 					vec3 q = anchor_position[index];
 					vec3 delta = inv_view_rot * (q - p);
 					vec2 planes = vec2(dot(n, delta), dot(probe_n, delta));
@@ -197,7 +176,8 @@ void main() {
 							!probe_visible(pixel, p, n, anchor, q, probe_n, vec2(gi_depth(surface), gi_depth(probe)), tolerance, same_group ? surface.xy : uvec2(0))) {
 						continue;
 					}
-					vec4 local = anchor_sh[4][index];
+					vec4 sky = read_band(0, index);
+					vec4 local = read_band(4, index);
 					// Do not extrapolate L1 across a crease.
 					seam_sum += vec4(sky.rgb + local.rgb, local.a) * (spatial_weight * seam);
 					seam_local += local.rgb * (spatial_weight * seam);
@@ -211,8 +191,8 @@ void main() {
 					vec4 incident = local;
 					if (n != probe_n) {
 						vec3 dn = n - probe_n;
-						incident = probe_evaluate(local, anchor_sh[5][index], anchor_sh[6][index], anchor_sh[7][index], dn);
-						sky = probe_evaluate(sky, anchor_sh[1][index], anchor_sh[2][index], anchor_sh[3][index], dn);
+						incident = probe_evaluate(local, read_band(5, index), read_band(6, index), read_band(7, index), dn);
+						sky = probe_evaluate(sky, read_band(1, index), read_band(2, index), read_band(3, index), dn);
 					}
 					site_local += incident.rgb * weight;
 					site_sum += vec4(incident.rgb + sky.rgb, incident.a) * weight;

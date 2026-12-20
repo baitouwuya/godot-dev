@@ -14,15 +14,25 @@ bool probe_visible(ivec2 pixel, vec3 p, vec3 n, ivec2 anchor, vec3 q, vec3 other
 	// affine in screen t. Compare to projected (ray_z + tolerance) without
 	// unprojecting each witness. Leave the oblique case to the view-Z test.
 	bool oblique = gi.projection[0][2] != 0.0 || gi.projection[1][2] != 0.0;
-	for (int i = 1; i <= 3; ++i) {
-		float t = float(i) * 0.25;
-		ivec2 point = ivec2(round(mix(vec2(pixel), vec2(anchor), t)));
-		float depth = texelFetch(hiz, point, 0).r;
-		float chord = mix(depths.x, depths.y, t);
-		float dz_over_w = tolerance * mix(inv_pw, inv_qw, t);
-		float w_ratio = 1.0 + clip_w_slope * dz_over_w;
-		bool nearer = w_ratio > 0.0 && (depth - chord) * w_ratio > (clip_z_slope - clip_w_slope * chord) * dz_over_w;
-		if (depth > 0.0 && (oblique || nearer)) {
+	// Issue the three independent reads together. Most segments need no
+	// reconstruction; only walk witnesses which might occlude the chord.
+	const vec3 steps = vec3(0.25, 0.5, 0.75);
+	ivec2 a = ivec2(round(mix(vec2(pixel), vec2(anchor), steps.x)));
+	ivec2 b = ivec2(round(mix(vec2(pixel), vec2(anchor), steps.y)));
+	ivec2 c = ivec2(round(mix(vec2(pixel), vec2(anchor), steps.z)));
+	vec3 samples = vec3(texelFetch(hiz, a, 0).r, texelFetch(hiz, b, 0).r, texelFetch(hiz, c, 0).r);
+	vec3 chord = mix(vec3(depths.x), vec3(depths.y), steps);
+	vec3 dz_over_w = tolerance * mix(vec3(inv_pw), vec3(inv_qw), steps);
+	vec3 w_ratio = 1.0 + clip_w_slope * dz_over_w;
+	bvec3 nearer = greaterThan((samples - chord) * w_ratio, (clip_z_slope - clip_w_slope * chord) * dz_over_w);
+	if (!oblique && !any(nearer)) {
+		return true;
+	}
+	for (int i = 0; i < 3; ++i) {
+		float depth = samples[i];
+		if (depth > 0.0 && (oblique || (w_ratio[i] > 0.0 && nearer[i]))) {
+			float t = steps[i];
+			ivec2 point = i == 0 ? a : (i == 1 ? b : c);
 			vec3 sample_position = gi_position(point, depth);
 			// Rounding the segment to a texel shifts its depth, especially on
 			// grazing floors. A nearer point on both planes is not a blocker.

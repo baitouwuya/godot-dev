@@ -97,7 +97,7 @@ struct RadianceGI::Kernels {
 	RID pipelines[PASS_COUNT];
 
 	bool dispatch(uint32_t p_pass, Size2i p_groups, const LocalVector<RD::Uniform> &p_uniforms,
-			const void *p_push = nullptr, uint32_t p_push_size = 0, RID p_cache_set = RID(), uint32_t p_slices = 1) const {
+			const void *p_push = nullptr, uint32_t p_push_size = 0, RID p_cache_set = RID()) const {
 		RD *rd = RD::get_singleton();
 		if (pipelines[p_pass].is_null()) {
 			return false;
@@ -117,7 +117,7 @@ struct RadianceGI::Kernels {
 		if (p_push_size > 0) {
 			rd->compute_list_set_push_constant(list, p_push, p_push_size);
 		}
-		rd->compute_list_dispatch(list, p_groups.x, p_groups.y, p_slices);
+		rd->compute_list_dispatch(list, p_groups.x, p_groups.y, 1);
 		rd->compute_list_end();
 		return true;
 	}
@@ -339,7 +339,8 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 			RD::get_singleton()->buffer_update(eye.reflection_indirect, 0, sizeof(zero_indirect), zero_indirect) != OK) {
 		return false;
 	}
-	const Size2i probe_groups = (eye.probe_tiles + Size2i(7, 7)) / 8;
+	// The filter stages both layers of an 8x4 block and its one-site halo.
+	const Size2i probe_groups((eye.probe_tiles.x + 7) / 8, (eye.probe_tiles.y + 3) / 4);
 	const uint32_t level = quality();
 	const uint32_t trace_pass = Kernels::TRACE_LOW + level;
 	const RID trace_set = cache_set(trace_pass);
@@ -355,7 +356,7 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Filter+Integrate");
 	const uint32_t integrate_pass = level == 0 ? Kernels::INTEGRATE_LINEAR : Kernels::INTEGRATE_SPLINE;
 	const RID receivers = cache_set(Kernels::RECOVER);
-	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, current.probe_batches), image(4, eye.filtered_probes), texture(5, eye.hiz) }, nullptr, 0, RID(), 2) ||
+	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, current.probe_batches), image(4, eye.filtered_probes), texture(5, eye.hiz) }) ||
 			!k.dispatch(integrate_pass, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.filtered_probes), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.raw[1]) }) ||
 			!k.dispatch(Kernels::RECOVER, signal_groups, { ubo, texture(1, current.geometry), image(5, eye.raw[0]), image(6, eye.raw[1]) }, nullptr, 0, receivers)) {
 		return false;
