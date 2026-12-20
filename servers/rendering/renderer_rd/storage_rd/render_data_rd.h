@@ -75,6 +75,8 @@ public:
 
 	uint32_t directional_light_count = 0;
 	bool directional_light_soft_shadows = false;
+	bool has_positional_light_projectors = false;
+	bool has_finite_positional_lights = false;
 
 	bool lightmap_bicubic_filter = false;
 

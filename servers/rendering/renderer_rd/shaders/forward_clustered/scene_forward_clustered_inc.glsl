@@ -33,6 +33,13 @@
 
 #ifdef DEFERRED_DIRECT
 #include "../hybrid_deferred/lighting_push_inc.glsl"
+// Fullscreen passes never emulate points. Specialize the expensive light
+// families independently of the push-constant shadow quality settings.
+layout(constant_id = 0) const bool deferred_directional = false;
+layout(constant_id = 1) const bool deferred_projector = false;
+layout(constant_id = 2) const bool deferred_finite_light = false;
+layout(constant_id = 3) const bool deferred_area = false;
+
 uint sc_packed_0() {
 	return params.sc_packed_0;
 }
@@ -99,11 +106,19 @@ bool sc_use_forward_gi() {
 }
 
 bool sc_use_light_projector() {
+#ifdef DEFERRED_DIRECT
+	return deferred_projector;
+#else
 	return ((sc_packed_0() >> 1) & 1U) != 0;
+#endif
 }
 
 bool sc_use_light_soft_shadows() {
+#ifdef DEFERRED_DIRECT
+	return deferred_finite_light;
+#else
 	return ((sc_packed_0() >> 2) & 1U) != 0;
+#endif
 }
 
 bool sc_use_directional_soft_shadows() {
@@ -163,7 +178,11 @@ bool sc_fog_use_legacy_blending() {
 }
 
 bool sc_cluster_has_area_light() {
+#ifdef DEFERRED_DIRECT
+	return deferred_area;
+#else
 	return ((sc_packed_1() >> 5) & 1U) != 0;
+#endif
 }
 
 bool sc_use_lightmap_specular() {
@@ -183,7 +202,9 @@ float sc_luminance_multiplier() {
 	return 1.0;
 }
 
+#ifndef DEFERRED_DIRECT
 layout(constant_id = 2) const bool sc_emulate_point_size = false;
+#endif
 
 #ifdef POINT_SIZE_USED
 

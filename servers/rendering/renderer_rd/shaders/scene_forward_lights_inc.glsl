@@ -516,14 +516,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	// Omni light attenuation.
 	vec3 light_rel_vec = omni_lights.data[idx].position - vertex;
 	float light_length = length(light_rel_vec);
-	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
 
-#ifdef DEFERRED_DIRECT
-	if (omni_attenuation <= HALF_FLT_MIN) {
-		return;
-	}
-	vec3 light_rel_vec_norm = light_rel_vec / light_length;
-#endif
 	// Compute size.
 	half size = half(0.0);
 	if (sc_use_light_soft_shadows() && omni_lights.data[idx].size > 0.0) {
@@ -533,7 +526,15 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	}
 
 #ifdef DEFERRED_DIRECT
+	// Reject before evaluating the distance power, not just before PCF.
+	vec3 light_rel_vec_norm = light_rel_vec / light_length;
 	if (deferred_light_below_horizon(normal, hvec3(light_rel_vec_norm), size)) {
+		return;
+	}
+#endif
+	half omni_attenuation = get_omni_attenuation(light_length, omni_lights.data[idx].inv_radius, omni_lights.data[idx].attenuation);
+#ifdef DEFERRED_DIRECT
+	if (omni_attenuation <= HALF_FLT_MIN) {
 		return;
 	}
 #endif
@@ -666,6 +667,11 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			depth = 1.0 - depth;
 			shadow = mix(half(1.0), sample_omni_pcf_shadow(shadow_atlas, omni_lights.data[idx].soft_shadow_scale / shadow_sample.z, pos, uv_rect, flip_offset, depth, taa_frame_count), half(omni_lights.data[idx].shadow_opacity));
 		}
+#ifdef DEFERRED_DIRECT
+		if (shadow == half(0.0)) {
+			return;
+		}
+#endif
 	}
 #endif
 
@@ -832,14 +838,12 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 light_rel_vec = spot_lights.data[idx].position - vertex;
 	float light_length = length(light_rel_vec);
 	hvec3 light_rel_vec_norm = hvec3(light_rel_vec / light_length);
-	half spot_attenuation = get_omni_attenuation(light_length, spot_lights.data[idx].inv_radius, spot_lights.data[idx].attenuation);
 	vec3 spot_dir = spot_lights.data[idx].direction;
 	float cone_angle = spot_lights.data[idx].cone_angle;
 	float scos = max(dot(-vec3(light_rel_vec_norm), spot_dir), cone_angle);
 
 	// This conversion to a highp float is crucial to prevent light leaking due to precision errors.
 	float spot_rim = max(1e-4, (1.0 - scos) / (1.0 - cone_angle));
-	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
 
 	// Compute size.
 	half size = half(0.0);
@@ -850,7 +854,15 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	}
 
 #ifdef DEFERRED_DIRECT
-	if (spot_attenuation <= HALF_FLT_MIN || deferred_light_below_horizon(normal, light_rel_vec_norm, size)) {
+	// Outside the cone scos equals cone_angle and the rim factor is one.
+	if (spot_rim == 1.0 || deferred_light_below_horizon(normal, light_rel_vec_norm, size)) {
+		return;
+	}
+#endif
+	half spot_attenuation = get_omni_attenuation(light_length, spot_lights.data[idx].inv_radius, spot_lights.data[idx].attenuation);
+	spot_attenuation *= half(1.0 - pow(spot_rim, spot_lights.data[idx].cone_attenuation));
+#ifdef DEFERRED_DIRECT
+	if (spot_attenuation <= HALF_FLT_MIN) {
 		return;
 	}
 #endif
@@ -927,6 +939,11 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 			vec3 shadow_uv = vec3(splane.xy * spot_lights.data[idx].atlas_rect.zw + spot_lights.data[idx].atlas_rect.xy, splane.z);
 			shadow = mix(half(1.0), sample_pcf_shadow(shadow_atlas, spot_lights.data[idx].soft_shadow_scale * scene_data_block.data.shadow_atlas_pixel_size, shadow_uv, taa_frame_count), half(spot_lights.data[idx].shadow_opacity));
 		}
+#ifdef DEFERRED_DIRECT
+		if (shadow == half(0.0)) {
+			return;
+		}
+#endif
 	}
 #endif // SHADOWS_DISABLED
 

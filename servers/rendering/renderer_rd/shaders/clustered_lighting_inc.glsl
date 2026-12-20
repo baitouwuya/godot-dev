@@ -1,11 +1,14 @@
 // Shared material-space accumulators, environment, cascades and clustered lights.
 #ifdef DEFERRED_DIRECT
 #define CLUSTERED_INSTANCE selected
+// Lightmapped surfaces are routed to forward before the G-buffer pass.
+#define CLUSTERED_SKIP_BAKED(light) false
 // The reduction is already uniform among active lanes. After quad-uniform
 // MSAA exits Metal can broadcast from an inactive lane and lose lights.
 #define CLUSTER_BROADCAST(value) (value)
 #else
 #define CLUSTERED_INSTANCE instances.data[instance_index]
+#define CLUSTERED_SKIP_BAKED(light) ((light).bake_mode == LIGHT_BAKE_STATIC && bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP))
 #define CLUSTER_BROADCAST(value) subgroupBroadcastFirst(value)
 #endif
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
@@ -768,6 +771,9 @@
 	direct_specular_light += specular_light_interp.rgb * f0;
 #endif
 
+#ifdef DEFERRED_DIRECT
+	if (deferred_directional)
+#endif
 	{ // Directional light.
 
 		// Do shadow and lighting in two passes to reduce register pressure.
@@ -814,7 +820,7 @@
 					continue; //not masked
 				}
 
-				if (directional_lights.data[i].bake_mode == LIGHT_BAKE_STATIC && bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+				if (CLUSTERED_SKIP_BAKED(directional_lights.data[i])) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
@@ -1068,7 +1074,7 @@
 				continue; //not masked
 			}
 
-			if (directional_lights.data[i].bake_mode == LIGHT_BAKE_STATIC && bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+			if (CLUSTERED_SKIP_BAKED(directional_lights.data[i])) {
 				continue; // Statically baked light and object uses lightmap, skip
 			}
 
@@ -1222,7 +1228,7 @@
 					continue; //not masked
 				}
 
-				if (omni_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+				if (CLUSTERED_SKIP_BAKED(omni_lights.data[light_index])) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
@@ -1286,7 +1292,7 @@
 					continue; //not masked
 				}
 
-				if (spot_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+				if (CLUSTERED_SKIP_BAKED(spot_lights.data[light_index])) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
@@ -1347,7 +1353,7 @@
 					continue; //not masked
 				}
 
-				if (area_lights.data[light_index].bake_mode == LIGHT_BAKE_STATIC && bool(CLUSTERED_INSTANCE.flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+				if (CLUSTERED_SKIP_BAKED(area_lights.data[light_index])) {
 					continue; // Statically baked light and object uses lightmap, skip
 				}
 
@@ -1378,4 +1384,5 @@
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #undef CLUSTERED_INSTANCE
+#undef CLUSTERED_SKIP_BAKED
 #undef CLUSTER_BROADCAST

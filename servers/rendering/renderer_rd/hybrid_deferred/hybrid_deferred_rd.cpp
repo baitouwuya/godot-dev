@@ -267,6 +267,11 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	ERR_FAIL_COND_V(count > 8, false);
 	const bool split = p_frame.views[0].specular_target.is_valid();
 	const uint32_t group = (views > 1 ? 2 : 0) + split;
+	// PipelineCacheRD maps each bit to a bool constant ID. Keep projector
+	// and finite-emitter bits in their clustered packed_0 positions; move
+	// packed_1's area bit (5) to ID 3. Sample counts stay dynamic.
+	const uint32_t lighting_features = uint32_t(p_frame.render_data.directional_light_count != 0) |
+			(p_frame.sc_packed_0 & 0x6u) | ((p_frame.sc_packed_1 & (1u << 5)) >> 2);
 	auto *sets = UniformSetCacheRD::get_singleton();
 	auto *fbs = FramebufferCacheRD::get_singleton();
 	const RID depth = msaa ? rb.get_depth_msaa() : rb.get_depth_texture();
@@ -334,7 +339,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		const auto format = rd->framebuffer_get_format(target);
 		ERR_FAIL_COND_V(rd->framebuffer_format_get_texture_samples(format) != rb.get_texture_samples(), false);
 		eye.lighting_fb = target;
-		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format);
+		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format, false, 0, lighting_features);
 		ERR_FAIL_COND_V(eye.lighting_pipeline.is_null(), false);
 	}
 	HybridGPU::LightingPushConstant pc = {};

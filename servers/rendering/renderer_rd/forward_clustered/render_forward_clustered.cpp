@@ -2640,8 +2640,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					const bool has_local_lights = !(no_omni && no_spot);
 					auto lighting = base_specialization;
 					lighting.use_forward_gi = false;
-					lighting.use_light_projector = has_local_lights;
-					lighting.use_light_soft_shadows = has_local_lights;
+					lighting.use_light_projector = has_local_lights && p_render_data->has_positional_light_projectors;
+					lighting.use_light_soft_shadows = has_local_lights && p_render_data->has_finite_positional_lights;
 					lighting.use_directional_soft_shadows = p_render_data->directional_light_soft_shadows;
 					RendererRD::HybridDeferredRD::FrameInput frame{ *p_render_data, render_base_uniform_set, rp_uniform_set, lighting.packed_0, lighting.packed_1,
 						use_msaa ? rb_data->get_normal_roughness_msaa() : rb_data->get_normal_roughness() };

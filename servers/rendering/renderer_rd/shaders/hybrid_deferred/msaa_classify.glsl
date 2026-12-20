@@ -64,12 +64,16 @@ void main() {
 			}
 			// The index includes the BRDF flag and identifies the metadata
 			// row. Keep all quantized material channels and velocity exact.
-			if (texelFetch(rt_index, FETCH_COORD, i).r == owner &&
-					texelFetch(rt_normals, FETCH_COORD, i) == normals &&
-					texelFetch(rt_albedo, FETCH_COORD, i) == albedo &&
-					texelFetch(rt_surface, FETCH_COORD, i) == surface &&
-					texelFetch(rt_emission, FETCH_COORD, i).rgb == emission &&
-					texelFetch(rt_motion, FETCH_COORD, i).xy == motion) {
+			if (texelFetch(rt_index, FETCH_COORD, i).r != owner) {
+				continue;
+			}
+			// Issue the independent material reads together on interiors.
+			bvec3 material = bvec3(texelFetch(rt_normals, FETCH_COORD, i) == normals,
+					texelFetch(rt_albedo, FETCH_COORD, i) == albedo,
+					texelFetch(rt_surface, FETCH_COORD, i) == surface);
+			bvec2 auxiliary = bvec2(texelFetch(rt_emission, FETCH_COORD, i).rgb == emission,
+					texelFetch(rt_motion, FETCH_COORD, i).xy == motion);
+			if (all(material) && all(auxiliary)) {
 				matching |= 1u << i;
 				if (sample_z == depth) {
 					mask |= 1u << i;

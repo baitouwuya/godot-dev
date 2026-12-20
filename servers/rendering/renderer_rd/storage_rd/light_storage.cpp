@@ -741,6 +741,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	uint32_t directional_contact_shadows_count = 0;
 
 	r_directional_light_soft_shadows = false;
+	p_render_data->has_positional_light_projectors = false;
+	p_render_data->has_finite_positional_lights = false;
 
 	for (int i = 0; i < (int)p_lights.size(); i++) {
 		LightInstance *light_instance = light_instance_owner.get_or_null(p_lights[i]);
@@ -1093,6 +1095,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		float size = light->param[RSE::LIGHT_PARAM_SIZE];
 
 		light_data.size = size;
+		// Finite emitters affect the horizon and BRDF even without a shadow map.
+		p_render_data->has_finite_positional_lights |= size > 0.0f;
 
 		light_data.inv_spot_attenuation = 1.0f / light->param[RSE::LIGHT_PARAM_SPOT_ATTENUATION];
 		float spot_angle = light->param[RSE::LIGHT_PARAM_SPOT_ANGLE];
@@ -1128,6 +1132,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		RID projector = light->projector;
 
 		if (projector.is_valid() && type != RSE::LIGHT_AREA) {
+			p_render_data->has_positional_light_projectors = true;
 			Rect2 rect = texture_storage->decal_atlas_get_texture_rect(projector);
 
 			if (type == RSE::LIGHT_SPOT) {
