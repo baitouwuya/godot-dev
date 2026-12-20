@@ -111,14 +111,21 @@ void main() {
 #ifdef MULTISAMPLED
 	// Output coverage translates to [[sample_mask]] in MSL. No reliance on
 	// a fixed pipeline sample mask (unavailable on Metal) or sample shading.
-	uint mask = imageLoad(reuse_mask, pixel).r;
+	uint reuse = imageLoad(reuse_mask, pixel).r;
+	bool planar = (reuse & MSAA_PLANE_BIT) != 0u;
+	uint mask = planar ? 15u : reuse;
 	uint bit = 1u << params.sample_index;
 	if (params.sample_index != 0u && (mask & bit) != 0u) {
-		discard;
+		// discard_fragment() alone can keep executing as a helper on
+		// Metal. The classifier guarantees a quad-uniform early return.
+		gl_SampleMask[0] = 0;
+		return;
 	}
 	gl_SampleMask[0] = int(params.sample_index == 0u ? mask : bit);
-#endif
+	float depth = planar ? uintBitsToFloat(reuse & ~MSAA_PLANE_BIT) : FETCH(rt_depth).r;
+#else
 	float depth = FETCH(rt_depth).r;
+#endif
 	vec4 h = inv_proj * vec4(viewport_uv * 2.0 - 1.0, depth, 1.0);
 	// A sky sample on an infinite far plane can have h.w == 0. Keep helper
 	// lanes finite for gradients even though these pixels are never shaded.
@@ -170,34 +177,30 @@ void main() {
 		uvec2 expected_id = uvec2(selected.instance_id_low, selected.instance_id_high);
 		bool full_rate = all(equal(sig_size, full_size));
 		vec2 support = vec2(1.0);
-#ifndef MULTISAMPLED
-		// The same single-sample G-buffer generated this exact signal texel.
-		// Only interpolated pixels need to fetch and validate neighboring IDs.
 		if (full_rate || all(equal(pixel & 1, ivec2(0)))) {
 			ivec2 exact = full_rate ? pixel : pixel / 2;
-			if (depth > 0.0 && any(notEqual(expected_id, uvec2(0)))) {
-				gi_diffuse = texelFetch(radiance_diffuse, exact, 0);
-				gi_specular = texelFetch(radiance_specular, exact, 0);
+			// A single sample or a verified plane has just one receiver,
+			// independent of which reverse-Z sample supplied the history.
+			bool matches = depth > 0.0 && any(notEqual(expected_id, uvec2(0)));
+			bool same_lobe = true;
+#ifdef MULTISAMPLED
+			if (!planar) {
+				// Another face of the same mesh can also cover this pixel.
+				uvec4 chosen = texelFetch(radiance_geometry, pixel, 0);
+				vec4 selected_h = inv_proj * vec4(viewport_uv * 2.0 - 1.0, gi_depth(chosen), 1.0);
+				vec3 world_normal = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
+				float tolerance = max(0.005, 2.0 * abs(inv_proj[1][1]) * viewport_pixel.y / h.w);
+				matches = gi_valid(chosen) && all(equal(chosen.xy, expected_id)) && dot(world_normal, gi_normal(chosen)) > 0.85 &&
+						abs(selected_h.z / max(selected_h.w, 1e-8) - vertex.z) <= tolerance;
+				same_lobe = gi_same_lobe(roughness, gi_roughness(chosen));
 			}
-#else
-		if (full_rate || all(equal(pixel & 1, ivec2(0)))) {
-			ivec2 exact = full_rate ? pixel : pixel / 2;
-			uvec4 chosen = texelFetch(radiance_geometry, pixel, 0);
-			bool matches = gi_valid(chosen) && all(equal(chosen.xy, expected_id));
-			// The history represents the closest covered sample. A different
-			// face of that mesh may also cover the pixel at a different depth.
-			vec4 selected_h = inv_proj * vec4(viewport_uv * 2.0 - 1.0, gi_depth(chosen), 1.0);
-			vec3 world_normal = normalize(vec4(geo_normal, 0.0) * scene_data.inv_view_matrix);
-			float tolerance = max(0.005, 2.0 * abs(inv_proj[1][1]) * viewport_pixel.y / h.w);
-			matches = matches && dot(world_normal, gi_normal(chosen)) > 0.85 &&
-					abs(selected_h.z / max(selected_h.w, 1e-8) - vertex.z) <= tolerance;
+#endif
 			if (matches) {
 				gi_diffuse = texelFetch(radiance_diffuse, exact, 0);
-				if (gi_same_lobe(roughness, gi_roughness(chosen))) {
+				if (same_lobe) {
 					gi_specular = texelFetch(radiance_specular, exact, 0);
 				}
 			}
-#endif
 		} else {
 			support = gi_gather_half(radiance_diffuse, radiance_specular, radiance_geometry, pixel, sig_size, expected_id,
 					(selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u, geo_normal, vertex, viewport_pixel,

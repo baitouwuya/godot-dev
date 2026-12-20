@@ -1,9 +1,12 @@
 // Shared material-space accumulators, environment, cascades and clustered lights.
-// Only the source of the instance mask/flags differs between the two passes.
 #ifdef DEFERRED_DIRECT
 #define CLUSTERED_INSTANCE selected
+// The reduction is already uniform among active lanes. After quad-uniform
+// MSAA exits Metal can broadcast from an inactive lane and lose lights.
+#define CLUSTER_BROADCAST(value) (value)
 #else
 #define CLUSTERED_INSTANCE instances.data[instance_index]
+#define CLUSTER_BROADCAST(value) subgroupBroadcastFirst(value)
 #endif
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
@@ -478,8 +481,8 @@
 
 		cluster_get_item_range(cluster_reflection_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
 
-		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
-		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		item_from = CLUSTER_BROADCAST(subgroupMin(item_from));
+		item_to = CLUSTER_BROADCAST(subgroupMax(item_to));
 
 #ifdef LIGHT_ANISOTROPY_USED
 		// https://google.github.io/filament/Filament.html#lighting/imagebasedlights/anisotropy
@@ -498,7 +501,7 @@
 			uint mask = cluster_buffer.data[cluster_reflection_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
 
-			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
+			uint merged_mask = CLUSTER_BROADCAST(subgroupOr(mask));
 			while (merged_mask != 0) {
 				uint bit = findMSB(merged_mask);
 				merged_mask &= ~(1u << bit);
@@ -1197,14 +1200,14 @@
 
 		cluster_get_item_range(cluster_omni_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
 
-		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
-		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		item_from = CLUSTER_BROADCAST(subgroupMin(item_from));
+		item_to = CLUSTER_BROADCAST(subgroupMax(item_to));
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_omni_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
 
-			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
+			uint merged_mask = CLUSTER_BROADCAST(subgroupOr(mask));
 			while (merged_mask != 0) {
 				uint bit = findMSB(merged_mask);
 				merged_mask &= ~(1u << bit);
@@ -1261,14 +1264,14 @@
 
 		cluster_get_item_range(cluster_spot_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
 
-		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
-		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		item_from = CLUSTER_BROADCAST(subgroupMin(item_from));
+		item_to = CLUSTER_BROADCAST(subgroupMax(item_to));
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_spot_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
 
-			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
+			uint merged_mask = CLUSTER_BROADCAST(subgroupOr(mask));
 			while (merged_mask != 0) {
 				uint bit = findMSB(merged_mask);
 				merged_mask &= ~(1u << bit);
@@ -1322,14 +1325,14 @@
 
 		cluster_get_item_range(cluster_area_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
 
-		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
-		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
+		item_from = CLUSTER_BROADCAST(subgroupMin(item_from));
+		item_to = CLUSTER_BROADCAST(subgroupMax(item_to));
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_area_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
 
-			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
+			uint merged_mask = CLUSTER_BROADCAST(subgroupOr(mask));
 			while (merged_mask != 0) {
 				uint bit = findMSB(merged_mask);
 				merged_mask &= ~(1u << bit);
@@ -1375,3 +1378,4 @@
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
 #undef CLUSTERED_INSTANCE
+#undef CLUSTER_BROADCAST
