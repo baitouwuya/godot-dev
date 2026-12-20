@@ -50,6 +50,21 @@ class MFXFrameInterpolatorContext {
 	State *state = nullptr;
 
 public:
+	// On M5 the reset encode and its successor both copy the current frame.
+	class Warmup {
+		uint32_t prior_encodes = 0;
+
+	public:
+		bool needs_reset() const { return prior_encodes == 0; }
+		bool advance() {
+			if (prior_encodes < 2) {
+				prior_encodes++;
+				return false;
+			}
+			return true;
+		}
+	};
+
 	MFXFrameInterpolatorContext() = default;
 	MFXFrameInterpolatorContext(const MFXFrameInterpolatorContext &) = delete;
 	MFXFrameInterpolatorContext &operator=(const MFXFrameInterpolatorContext &) = delete;

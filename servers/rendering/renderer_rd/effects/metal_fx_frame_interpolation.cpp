@@ -99,7 +99,7 @@ struct MFXFrameInterpolatorContext::State {
 	RID prev_color;
 	RID cur_color;
 	RID output;
-	uint32_t prior_encodes = 0;
+	Warmup warmup;
 
 	explicit State(const InterpolatorSignature &p_signature) :
 			signature(p_signature), attached(NS::RetainPtr(p_signature.scaler)) {}
@@ -165,7 +165,7 @@ Error MFXFrameInterpolatorEffect::process(MFXFrameInterpolatorContext &p_ctx, co
 	if (!matches_size(color, p_params.output_size) || !matches_size(depth, p_params.input_size) || !matches_size(motion, p_params.input_size) ||
 			(p_params.ui_texture.is_valid() && !matches_size(ui, p_params.output_size))) {
 		if (p_ctx.state) {
-			p_ctx.state->prior_encodes = 0;
+			p_ctx.state->warmup = {};
 		}
 		ERR_FAIL_V_MSG(ERR_INVALID_PARAMETER, "MetalFX requires single-sample 2D textures matching the declared input and output sizes.");
 	}
@@ -186,13 +186,13 @@ Error MFXFrameInterpolatorEffect::process(MFXFrameInterpolatorContext &p_ctx, co
 
 	State &state = *p_ctx.state;
 	MTLFX::FrameInterpolator *fi = state.interpolator.get();
-	const uint32_t prior = p_params.reset_history ? 0 : state.prior_encodes;
+	auto warmup = p_params.reset_history ? MFXFrameInterpolatorContext::Warmup() : state.warmup;
 	// Never advance history across a failed copy or callback registration.
-	state.prior_encodes = 0;
+	state.warmup = {};
 	ERR_FAIL_COND_V(!has_usage(depth, fi->depthTextureUsage()) || !has_usage(motion, fi->motionTextureUsage()) ||
 					(ui && !has_usage(ui, fi->uiTextureUsage())),
 			ERR_INVALID_PARAMETER);
-	const bool reset = prior == 0;
+	const bool reset = warmup.needs_reset();
 	const Vector3 extent(p_params.output_size.x, p_params.output_size.y, 1);
 	Error error = rd->texture_copy(p_params.cur_color, state.cur_color, Vector3(), Vector3(), extent, 0, 0, 0, 0);
 	if (error != OK) {
@@ -247,10 +247,9 @@ Error MFXFrameInterpolatorEffect::process(MFXFrameInterpolatorContext &p_ctx, co
 		return error;
 	}
 	SWAP(state.prev_color, state.cur_color);
-	// On M5 the reset encode and its successor both copy the current frame.
-	state.prior_encodes = MIN(prior + 1, 2u);
 	r_result.output = state.output;
-	r_result.generated_valid_frame = prior >= 2;
+	r_result.generated_valid_frame = warmup.advance();
+	state.warmup = warmup;
 	return OK;
 }
 

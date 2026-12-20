@@ -31,6 +31,7 @@
 #pragma once
 
 #include "drivers/metal/metal3_objects.h"
+#include "drivers/metal/metal_frame_presenter.h"
 #include "drivers/metal/rendering_device_driver_metal.h"
 
 #include <Metal/Metal.hpp>
@@ -43,7 +44,17 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 
 	NS::SharedPtr<MTL::CommandQueue> device_queue;
 
+	MetalFramePresenter presenter;
+	NS::SharedPtr<MTL::SharedEvent> present_event;
+	uint64_t present_value = 0;
+
+	struct PresentCompletion {
+		MTL::SharedEvent *event = nullptr;
+		uint64_t value = 0;
+	};
+
 	struct Fence {
+		PresentCompletion present;
 		NS::SharedPtr<MTL::SharedEvent> event;
 		uint64_t value = 0;
 		Fence(NS::SharedPtr<MTL::SharedEvent> p_event) :
@@ -53,6 +64,7 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 	};
 
 	struct Semaphore {
+		PresentCompletion present;
 		NS::SharedPtr<MTL::Event> event;
 		uint64_t value = 0;
 		Semaphore(NS::SharedPtr<MTL::Event> p_event) :
@@ -67,8 +79,7 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 	// Orders each timestamp encoder after the previous one, across command buffers.
 	NS::SharedPtr<MTL::Fence> timestamp_fence;
 
-	Error _execute_and_present_barriers(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains);
-	Error _execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains);
+	void _execute_and_present(VectorView<SemaphoreID> p_wait_sem, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_sem, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains);
 
 protected:
 	Error _create_device() override;

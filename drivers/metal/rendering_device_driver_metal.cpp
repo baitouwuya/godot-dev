@@ -1065,6 +1065,26 @@ void RenderingDeviceDriverMetal::swap_chain_set_max_fps(SwapChainID p_swap_chain
 	metal_surface->set_max_fps(p_max_fps);
 }
 
+bool RenderingDeviceDriverMetal::swap_chain_supports_interpolated_present(SwapChainID p_swap_chain) const {
+	const SwapChain *swap_chain = reinterpret_cast<const SwapChain *>(p_swap_chain.id);
+	if (!swap_chain || !device_properties || !device_properties->features.metal_fx_frame_interpolation) {
+		return false;
+	}
+	const auto *surface = reinterpret_cast<const RenderingContextDriverMetal::Surface *>(swap_chain->surface);
+	return surface && surface->get_window_layer() && !surface->needs_resize.is_set() && surface->width && surface->height;
+}
+
+void RenderingDeviceDriverMetal::swap_chain_set_interpolated_present_pair(CommandBufferID p_cmd_buffer, SwapChainID p_swap_chain, TextureID p_interpolated_color, TextureID p_real_color, double p_frame_interval_sec) {
+	const SwapChain *swap_chain = reinterpret_cast<const SwapChain *>(p_swap_chain.id);
+	auto *surface = reinterpret_cast<RenderingContextDriverMetal::Surface *>(swap_chain->surface);
+	if (MetalFramePresenter::Pair *pair = surface->get_acquired_pair()) {
+		// RD passes driver IDs, not DRIVER_RESOURCE_TEXTURE native handles.
+		pair->interpolated = reinterpret_cast<TextureInfo *>(p_interpolated_color.id)->texture;
+		pair->real = reinterpret_cast<TextureInfo *>(p_real_color.id)->texture;
+		pair->frame_interval_sec = p_frame_interval_sec;
+	}
+}
+
 void RenderingDeviceDriverMetal::swap_chain_free(SwapChainID p_swap_chain) {
 	SwapChain *swap_chain = (SwapChain *)(p_swap_chain.id);
 	if (sync_mode != HazardTracking) {

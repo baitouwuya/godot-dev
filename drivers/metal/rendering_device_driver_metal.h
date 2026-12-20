@@ -350,6 +350,8 @@ public:
 	virtual ColorSpace swap_chain_get_color_space(SwapChainID p_swap_chain) override final;
 	virtual bool swap_chain_get_hdr_output_supported(SwapChainID p_swap_chain) override final;
 	virtual void swap_chain_set_max_fps(SwapChainID p_swap_chain, int p_max_fps) override final;
+	bool swap_chain_supports_interpolated_present(SwapChainID p_swap_chain) const override final;
+	void swap_chain_set_interpolated_present_pair(CommandBufferID p_cmd_buffer, SwapChainID p_swap_chain, TextureID p_interpolated_color, TextureID p_real_color, double p_frame_interval_sec) override final;
 	virtual void swap_chain_free(SwapChainID p_swap_chain) override final;
 
 #pragma mark - Frame Buffer

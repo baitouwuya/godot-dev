@@ -32,6 +32,8 @@
 
 #ifdef METAL_ENABLED
 
+#include "core/templates/safe_refcount.h"
+#include "drivers/metal/metal_frame_presenter.h"
 #include "servers/rendering/rendering_context_driver.h"
 #include "servers/rendering/rendering_device_driver.h"
 
@@ -100,7 +102,7 @@ public:
 		float hdr_max_luminance = 1000.0f;
 		// linear_luminance_scale must always equal hdr_reference_luminance on Apple platforms.
 		float hdr_linear_luminance_scale = 200.0f;
-		bool needs_resize = false;
+		SafeFlag needs_resize;
 		bool hdr_output = false;
 
 		Surface(MTL::Device *p_device) :
@@ -108,10 +110,12 @@ public:
 		virtual ~Surface() = default;
 
 		virtual MTL::PixelFormat get_pixel_format() const { return pixel_format; }
+		virtual CA::MetalLayer *get_window_layer() const { return nullptr; }
+		virtual MetalFramePresenter::Pair *get_acquired_pair() { return nullptr; }
 		void set_hdr_output_enabled(bool p_enabled) {
 			if (hdr_output != p_enabled) {
 				hdr_output = p_enabled;
-				needs_resize = true;
+				needs_resize.set();
 			}
 		}
 
@@ -120,7 +124,7 @@ public:
 		}
 		virtual Error resize(uint32_t p_desired_framebuffer_count, RDD::DataFormat &r_format, RDD::ColorSpace &r_color_space) = 0;
 		virtual RDD::FramebufferID acquire_next_frame_buffer() = 0;
-		virtual void present(MTL3::MDCommandBuffer *p_cmd_buffer) = 0;
+		virtual void present(MTL3::MDCommandBuffer *p_cmd_buffer, LocalVector<MetalFramePresenter::Pair> &r_pairs) = 0;
 		virtual MTL::Drawable *next_drawable() = 0;
 		API_AVAILABLE(macos(26.0), ios(26.0))
 		virtual MTL::ResidencySet *get_residency_set() const = 0;

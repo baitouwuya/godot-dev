@@ -120,6 +120,8 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) MDFrameBufferLayer final
 	mutable CA::MetalDrawable *drawable = nullptr;
 
 public:
+	MetalFramePresenter::Pair pair;
+
 	MDFrameBufferLayer() {}
 	MDFrameBufferLayer(CA::MetalLayer *p_layer) :
 			layer(p_layer) {}
@@ -143,6 +145,7 @@ public:
 
 	void reset() {
 		drawable = nullptr;
+		pair = {};
 	}
 };
 
@@ -152,6 +155,12 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) SurfaceLayer final : pub
 	uint32_t rear = -1;
 	uint32_t front = 0;
 	uint32_t count = 0;
+
+	void _pop_frame_buffer() {
+		frame_buffers[front].reset();
+		count--;
+		front = (front + 1) % frame_buffers.size();
+	}
 
 public:
 	SurfaceLayer(CA::MetalLayer *p_layer, MTL::Device *p_device) :
@@ -169,6 +178,13 @@ public:
 	}
 
 	Error resize(uint32_t p_desired_framebuffer_count, RDD::DataFormat &r_format, RDD::ColorSpace &r_color_space) override final {
+		// RD has drained the old swap chain. Drop any remaining lazy slots,
+		// including retained pairs, even when minimizing the window.
+		while (count) {
+			_pop_frame_buffer();
+		}
+		front = 0;
+		rear = -1;
 		if (width == 0 || height == 0) {
 			// Very likely the window is minimized, don't create a swap chain.
 			return ERR_SKIP;
@@ -242,19 +258,31 @@ public:
 		return RDD::FramebufferID(&frame_buffer);
 	}
 
-	void present(MTL3::MDCommandBuffer *p_cmd_buffer) override {
-		if (count == 0) {
+	CA::MetalLayer *get_window_layer() const override {
+		return layer;
+	}
+
+	MetalFramePresenter::Pair *get_acquired_pair() override {
+		return count && !frame_buffers[rear].has_texture(0) ? &frame_buffers[rear].pair : nullptr;
+	}
+
+	void present(MTL3::MDCommandBuffer *p_cmd_buffer, LocalVector<MetalFramePresenter::Pair> &r_pairs) override {
+		if (count && frame_buffers[front].pair.interpolated) {
+			// The compositor wrote only private targets. Retire the lazy RD slot
+			// without acquiring a drawable on the primary command buffer.
+			// Size, HDR and VSync changes invalidate the pair. Only the render
+			// thread releases its textures, never the window notification thread.
+			if (!needs_resize.is_set()) {
+				MetalFramePresenter::Pair &pair = frame_buffers[front].pair;
+				pair.layer = layer;
+				pair.minimum_duration = MetalFramePresenter::minimum_duration(pair.frame_interval_sec, vsync_mode != DisplayServerEnums::VSYNC_DISABLED, present_minimum_duration);
+				r_pairs.push_back(std::move(pair));
+			}
+			_pop_frame_buffer();
 			return;
 		}
 
-		MDFrameBufferLayer &frame_buffer = frame_buffers[front];
-		CA::MetalDrawable *drawable = frame_buffer.get_drawable();
-		frame_buffer.reset();
-
-		count--;
-		front = (front + 1) % frame_buffers.size();
-
-		if (drawable != nullptr) {
+		if (MTL::Drawable *drawable = next_drawable()) {
 			if (vsync_mode != DisplayServerEnums::VSYNC_DISABLED) {
 				p_cmd_buffer->get_command_buffer()->presentDrawableAfterMinimumDuration(drawable, present_minimum_duration);
 			} else {
@@ -267,14 +295,8 @@ public:
 		if (count == 0) {
 			return nullptr;
 		}
-
-		MDFrameBufferLayer &frame_buffer = frame_buffers[front];
-		CA::MetalDrawable *drawable = frame_buffer.get_drawable();
-		frame_buffer.reset();
-
-		count--;
-		front = (front + 1) % frame_buffers.size();
-
+		CA::MetalDrawable *drawable = frame_buffers[front].get_drawable();
+		_pop_frame_buffer();
 		return drawable;
 	}
 
@@ -400,7 +422,7 @@ public:
 		return RDD::FramebufferID(&frame_buffers[rear]);
 	}
 
-	void present(MTL3::MDCommandBuffer *p_cmd_buffer) override {
+	void present(MTL3::MDCommandBuffer *p_cmd_buffer, LocalVector<MetalFramePresenter::Pair> &r_pairs) override {
 		MDFrameBufferTexture *frame_buffer = &frame_buffers[rear];
 
 		if (drawables[rear] != nullptr) {
@@ -446,7 +468,7 @@ public:
 			Surface(p_device) {
 		dummy_framebuffer.set_texture_count(1);
 		// Force the first screen_prepare_for_drawing to call resize() so the swap-chain format gets reported.
-		needs_resize = true;
+		needs_resize.set();
 	}
 
 	~SurfaceCompositorServices() override {
@@ -468,7 +490,7 @@ public:
 		return RDD::FramebufferID(&dummy_framebuffer);
 	}
 
-	void present(MTL3::MDCommandBuffer *p_cmd_buffer) override final {
+	void present(MTL3::MDCommandBuffer *p_cmd_buffer, LocalVector<MetalFramePresenter::Pair> &r_pairs) override final {
 		Ref<VisionOSXRInterface> visionos_xr_interface = VisionOSXRInterface::find_interface();
 		ERR_FAIL_COND_MSG(!visionos_xr_interface.is_valid(), "visionOS VR interface not found or invalid");
 		visionos_xr_interface->encode_present(p_cmd_buffer);
@@ -519,7 +541,7 @@ void RenderingContextDriverMetal::surface_set_size(SurfaceID p_surface, uint32_t
 	}
 	surface->width = p_width;
 	surface->height = p_height;
-	surface->needs_resize = true;
+	surface->needs_resize.set();
 }
 
 void RenderingContextDriverMetal::surface_set_vsync_mode(SurfaceID p_surface, DisplayServerEnums::VSyncMode p_vsync_mode) {
@@ -528,7 +550,7 @@ void RenderingContextDriverMetal::surface_set_vsync_mode(SurfaceID p_surface, Di
 		return;
 	}
 	surface->vsync_mode = p_vsync_mode;
-	surface->needs_resize = true;
+	surface->needs_resize.set();
 }
 
 DisplayServerEnums::VSyncMode RenderingContextDriverMetal::surface_get_vsync_mode(SurfaceID p_surface) const {
@@ -593,12 +615,12 @@ uint32_t RenderingContextDriverMetal::surface_get_height(SurfaceID p_surface) co
 
 void RenderingContextDriverMetal::surface_set_needs_resize(SurfaceID p_surface, bool p_needs_resize) {
 	Surface *surface = (Surface *)(p_surface);
-	surface->needs_resize = p_needs_resize;
+	surface->needs_resize.set_to(p_needs_resize);
 }
 
 bool RenderingContextDriverMetal::surface_get_needs_resize(SurfaceID p_surface) const {
 	Surface *surface = (Surface *)(p_surface);
-	return surface->needs_resize;
+	return surface->needs_resize.is_set();
 }
 
 void RenderingContextDriverMetal::surface_destroy(SurfaceID p_surface) {
