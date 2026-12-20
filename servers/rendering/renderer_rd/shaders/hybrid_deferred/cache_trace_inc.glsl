@@ -202,6 +202,10 @@ bool cache_child_occupied(uint mask, ivec3 cell) {
 	return (mask & (1u << bit)) != 0u;
 }
 
+uint cache_brick_mask(ivec3 cell, int cascade) {
+	return texelFetch(cache_occupancy, cache_address(cell, cascade) >> 3, 3).x;
+}
+
 // Walk aligned empty mip cells. The first cascade is
 // a lower bound for rays launched by coarse voxels; screen rays start at 0.
 CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance, int first, float clear_until) {
@@ -236,7 +240,18 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 	for (int step_index = 0; step_index < 96 && t < max_distance; ++step_index) {
 		vec3 p = start + t * ray;
 		ivec3 cell = ivec3(floor(p / cache_pitch(c)));
-		if (t >= next_entry || (cell >> 3) != resident_brick) {
+		// On the finest eligible cascade, a resident adjacent brick needs
+		// no search. Recheck all finer entries for coarse or pending bricks.
+		bool search = t >= next_entry;
+		if (!search && (cell >> 3) != resident_brick) {
+			search = c != first || any(greaterThanEqual(uvec3(cell - cache_frame.origin[c].xyz), uvec3(64)));
+			if (!search) {
+				resident_brick = cell >> 3;
+				brick_occupancy = cache_brick_mask(cell, c);
+				search = brick_occupancy > 255u;
+			}
+		}
+		if (search) {
 			next_entry = max_distance;
 			for (c = first; c < 4; ++c) {
 				float pitch = cache_pitch(c);
@@ -249,7 +264,7 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 					}
 					continue;
 				}
-				brick_occupancy = texelFetch(cache_occupancy, cache_address(cell, c) >> 3, 3).x;
+				brick_occupancy = cache_brick_mask(cell, c);
 				if (brick_occupancy <= 255u) {
 					break;
 				}

@@ -200,10 +200,11 @@ void main() {
 	sh[2][sample_index].a = luma * luma;
 	barrier();
 	for (uint stride = uint(PROBE_RAY_COUNT) >> 1u; stride >= 8u; stride >>= 1u) {
-		if (lane < stride) {
-			for (int i = 0; i < 8; ++i) {
-				sh[i][lane] += sh[i][lane + stride];
-			}
+		// Partition the coefficients as well as the ray bins, so that all
+		// lanes participate even in the last eight-column reduction.
+		uint column = lane & (stride - 1u);
+		for (uint i = lane / stride; i < 8u; i += uint(PROBE_RAY_COUNT) / stride) {
+			sh[i][column] += sh[i][column + stride];
 		}
 		barrier();
 	}

@@ -93,22 +93,14 @@ ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 wor
 			break;
 		}
 		float ray_depth = clip.z / clip.w;
-		ivec2 mip_size;
-		ivec2 cell;
-		float scene_depth;
-		// Descending does not change t, the projected pixel or the clip
-		// tests. Charge every fetch against the original traversal budget.
-		for (;;) {
-			mip_size = max(base_size >> level, ivec2(1));
-			cell = min(pixel >> level, mip_size - 1);
-			scene_depth = texelFetch(hiz, cell, level).r;
-			if (level == 0 || scene_depth <= 0.0 || ray_depth > scene_depth) {
-				break;
-			}
-			if (++step_index >= max_steps) {
-				return ScreenHit(vec3(0.0), gi.settings.x, 0.0);
-			}
+		// Charge exactly one Hi-Z fetch per iteration. Descending retries
+		// the same t without a divergent inner loop across neighboring rays.
+		ivec2 mip_size = max(base_size >> level, ivec2(1));
+		ivec2 cell = min(pixel >> level, mip_size - 1);
+		float scene_depth = texelFetch(hiz, cell, level).r;
+		if (level > 0 && scene_depth > 0.0 && ray_depth <= scene_depth) {
 			--level;
+			continue;
 		}
 		ivec2 lower = cell << level;
 		ivec2 upper = mix((cell + 1) << level, base_size, equal(cell + 1, mip_size));
