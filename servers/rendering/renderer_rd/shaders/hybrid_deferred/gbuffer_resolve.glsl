@@ -21,7 +21,7 @@ void main() {
 #define MULTISAMPLED
 #include "gbuffer_read_inc.glsl"
 
-// Lighting has already been composited with one fixed coverage bit per draw.
+// Deferred lighting has already written each sample under its coverage mask.
 // Only velocity needs a single-sample result for TAA/FSR and the compositor.
 layout(set = 0, binding = 0) uniform GBUFFER_TEXTURE depth_ms;
 layout(set = 0, binding = 1) uniform GBUFFER_TEXTURE motion_ms;

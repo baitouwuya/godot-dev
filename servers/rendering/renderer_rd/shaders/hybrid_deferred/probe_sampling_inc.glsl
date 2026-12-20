@@ -1,6 +1,6 @@
 // Both spatial stages must reject the same occluders. Interpolate reciprocal
 // view depth along the screen segment only for perspective projections.
-bool probe_visible(ivec2 pixel, vec3 p, vec3 n, ivec2 anchor, vec3 q, vec3 other_n, float tolerance, uvec2 owner) {
+bool probe_visible(ivec2 pixel, vec3 p, vec3 n, ivec2 anchor, vec3 q, vec3 other_n, vec2 depths, float tolerance, uvec2 owner) {
 	if (abs(pixel.x - anchor.x) <= 2 && abs(pixel.y - anchor.y) <= 2) {
 		return true;
 	}
@@ -8,12 +8,16 @@ bool probe_visible(ivec2 pixel, vec3 p, vec3 n, ivec2 anchor, vec3 q, vec3 other
 	float inv_pz = ortho ? 0.0 : 1.0 / p.z;
 	float inv_qz = ortho ? 0.0 : 1.0 / q.z;
 	mat3 inv_view_rot = mat3(gi.inverse_view);
+	// Device Z is affine in 1/view_z (perspective) or view_z (ortho).
+	// Reject samples behind the chord before reconstructing position.
+	// An oblique near plane also depends on the rounded texel's XY.
+	bool oblique = gi.projection[0][2] != 0.0 || gi.projection[1][2] != 0.0;
 	for (int i = 1; i <= 3; ++i) {
 		float t = float(i) * 0.25;
 		ivec2 point = ivec2(round(mix(vec2(pixel), vec2(anchor), t)));
 		float depth = texelFetch(hiz, point, 0).r;
-		float ray_z = ortho ? mix(p.z, q.z, t) : 1.0 / mix(inv_pz, inv_qz, t);
-		if (depth > 0.0) {
+		if (depth > (oblique ? 0.0 : mix(depths.x, depths.y, t))) {
+			float ray_z = ortho ? mix(p.z, q.z, t) : 1.0 / mix(inv_pz, inv_qz, t);
 			vec3 sample_position = gi_position(point, depth);
 			// Rounding the segment to a texel shifts its depth, especially on
 			// grazing floors. A nearer point on both planes is not a blocker.

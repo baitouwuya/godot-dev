@@ -53,50 +53,46 @@ vec4 hybrid_receiver_irradiance(vec3 world, vec3 n) {
 	return vec4(0.0);
 }
 
-// For receivers missing a compatible probe or a reconstructed specular lobe.
-// A missing measurement is neither opaque black nor a confirmed sky miss.
-// Use a symmetric cosine disk for diffuse and the dominant glossy direction.
-void trace_missing_lobes(vec3 world, vec3 n, vec3 reflected, float max_distance,
-		bool need_diffuse, bool need_glossy, inout vec4 diffuse, inout vec4 glossy) {
+#ifdef RECOVER_RECEIVERS
+// The cache stores E/pi and 1 + coverage, not a local-only reflection. For
+// constant ambient the open part is known exactly. With directional sky only
+// entirely open or entirely blocked faces can be separated without tracing.
+void recover_receiver(vec3 world, vec3 n, float max_distance, out vec4 diffuse, out vec4 broad) {
+	diffuse = hybrid_receiver_irradiance(world, n);
+	broad = vec4(0.0);
+	if (diffuse.a > 0.0) {
+		float coverage = gi_coverage(diffuse);
+		if (coverage == 0.0) {
+			return;
+		}
+		if (coverage == 1.0 || cache_frame.ambient.w <= 0.0) {
+			vec3 sky = cache_frame.ambient.rgb * (1.0 - coverage);
+			broad = vec4(max(diffuse.rgb - sky, vec3(0.0)), coverage);
+			return;
+		}
+	}
 	vec3 tangent = normalize(cross(abs(n.z) < 0.95 ? vec3(0, 0, 1) : vec3(0, 1, 0), n));
 	vec3 bitangent = cross(n, tangent);
 	vec3 environment = vec3(0.0);
 	vec3 local = vec3(0.0);
 	float measured = 0.0;
 	float covered = 0.0;
-	float missing = 0.0;
-	for (int i = need_glossy ? -1 : 0; i < (need_diffuse ? 4 : 0); ++i) {
-		// Use the four quadrant centers of the cosine disk (mean r^2 = 1/2).
-		// Cardinal taps put two rays on the horizon of a vertical wall,
-		// giving a lit ground plane only 1/4 instead of 1/2 of the weight.
+	for (int i = 0; i < 4; ++i) {
+		// Quadrant centers of the cosine disk, with mean squared radius 1/2.
 		vec3 disk = ((i & 1) == 0 ? tangent : -tangent) + (i < 2 ? bitangent : -bitangent);
-		vec3 dir = i < 0 ? reflected : n * sqrt(0.5) + disk * 0.5;
-		if (dot(n, dir) <= 0.0) {
-			glossy = vec4(0.0, 0.0, 0.0, 1.0);
-			continue;
-		}
+		vec3 dir = n * sqrt(0.5) + disk * 0.5;
 		CacheHit hit = cache_trace(world, n, dir, max_distance, 0);
-		if (i < 0) {
-			glossy = vec4(hit.radiance, hit.opacity);
-			missing = max(hit.opacity - hit.measured, 0.0);
-		} else {
-			covered += hit.opacity;
-			measured += hit.measured;
-			local += hit.radiance;
-			if (hit.opacity < 1.0) {
-				environment += cache_sky_miss(dir) * (1.0 - hit.opacity);
-			}
+		covered += hit.opacity;
+		measured += hit.measured;
+		local += hit.radiance;
+		if (hit.opacity < 1.0) {
+			environment += cache_sky_miss(dir) * (1.0 - hit.opacity);
 		}
 	}
-	if (need_diffuse) {
-		vec3 conditional = measured > 0.0 ? local / measured : vec3(0.0);
-		if (measured > 0.0 || covered < 4.0) {
-			diffuse = vec4((environment + conditional * covered) * 0.25, 1.0 + covered * 0.25);
-		}
-		if (!need_glossy) {
-			glossy = vec4(conditional * (covered * 0.25), covered * 0.25);
-		} else {
-			glossy.rgb += conditional * missing;
-		}
+	vec3 conditional = measured > 0.0 ? local / measured : vec3(0.0);
+	if (measured > 0.0 || covered < 4.0) {
+		diffuse = vec4((environment + conditional * covered) * 0.25, 1.0 + covered * 0.25);
 	}
+	broad = vec4(conditional * (covered * 0.25), covered * 0.25);
 }
+#endif

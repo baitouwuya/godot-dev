@@ -36,10 +36,10 @@
 #include "core/config/engine.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
-#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/deferred_composite.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/deferred_direct.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/gbuffer_resolve.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/hybrid_debug.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/msaa_classify.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -81,19 +81,18 @@ static_assert(sizeof(HybridDebugPush) == 32);
 
 struct HybridDeferredRD::Pipelines {
 	DeferredDirectShaderRD direct;
-	DeferredCompositeShaderRD composite;
+	MsaaClassifyShaderRD classify;
 	GbufferResolveShaderRD resolve;
 	HybridDebugShaderRD debug;
 	RID direct_version;
-	RID composite_version;
+	RID classify_version;
+	RID classify_shaders[2];
+	RID classify_pipelines[2];
 	RID resolve_version;
 	RID debug_version;
-	// Six variants per history mode: MSAA mono/stereo, then the four
-	// single-sample layouts (bit 0: separate specular, bit 1: stereo).
-	static constexpr uint32_t LIGHTING_LAYOUTS = 6;
+	// Layout bits: separate specular, array source, MSAA, radiance history.
+	static constexpr uint32_t LIGHTING_LAYOUTS = 8;
 	PipelineCacheRD lighting[2 * LIGHTING_LAYOUTS];
-	// N-2 + sample uniquely indexes the masks for N = 2, 4, 8.
-	PipelineCacheRD combine[4][14]; // bit 0: separate specular, bit 1: array source
 	PipelineCacheRD velocity[2];
 	PipelineCacheRD debug_draw[DEBUG_VARIANT_COUNT * 2];
 	RID debug_shaders[DEBUG_VARIANT_COUNT * 2];
@@ -102,15 +101,15 @@ struct HybridDeferredRD::Pipelines {
 		for (PipelineCacheRD &cache : lighting) {
 			cache.clear();
 		}
-		for (auto &group : combine) {
-			for (PipelineCacheRD &cache : group) {
-				cache.clear();
+		for (RID pipeline : classify_pipelines) {
+			if (pipeline.is_valid()) {
+				RD::get_singleton()->free_rid(pipeline);
 			}
 		}
 		velocity[0].clear();
 		velocity[1].clear();
 		direct.version_free(direct_version);
-		composite.version_free(composite_version);
+		classify.version_free(classify_version);
 		resolve.version_free(resolve_version);
 		for (PipelineCacheRD &cache : debug_draw) {
 			cache.clear();
@@ -122,8 +121,8 @@ struct HybridDeferredRD::Pipelines {
 void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	rd = &p_rd;
 	const bool sky_array = r_scene_defines.contains("USE_RADIANCE_OCTMAP_ARRAY");
-	cache_kernels = RadianceCache::init(sky_array);
 	if (RadianceGI::is_enabled()) {
+		cache_kernels = RadianceCache::init(sky_array);
 		radiance_gi.init(sky_array);
 	}
 	r_scene_defines += "\n#define HYBRID_DEFERRED 1\n";
@@ -141,10 +140,12 @@ void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	const String split = "\n#define MODE_SEPARATE_SPECULAR\n";
 	// Match the dynamic binding of the existing opaque uniform set exactly.
 	const String history = "\n#define WRITE_RADIANCE\n";
-	p.direct.initialize(Vector<String>{ ms, ms + stereo, "", split, stereo, split + stereo,
-								history + ms, history + ms + stereo, history, history + split, history + stereo, history + split + stereo },
-			r_scene_defines, {}, { ShaderRD::DynamicBuffer::encode(1, 2) });
-	p.composite.initialize(Vector<String>{ ms, ms + split, ms + stereo, ms + split + stereo });
+	Vector<String> lighting_variants;
+	for (uint32_t i = 0; i < std::size(p.lighting); i++) {
+		lighting_variants.push_back((i & 1 ? split : "") + (i & 2 ? stereo : "") + (i & 4 ? ms : "") + (i & Pipelines::LIGHTING_LAYOUTS ? history : ""));
+	}
+	p.direct.initialize(lighting_variants, r_scene_defines, {}, { ShaderRD::DynamicBuffer::encode(1, 2) });
+	p.classify.initialize(Vector<String>{ ms, ms + stereo });
 	p.resolve.initialize(Vector<String>{ "", stereo });
 	const String gbuffer_debug = "\n#define DEBUG_GBUFFER\n";
 	const String route_debug = "\n#define DEBUG_ROUTE\n";
@@ -170,27 +171,17 @@ void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	p.debug.initialize(debug_variants);
 	p.debug_version = p.debug.version_create();
 	p.direct_version = p.direct.version_create();
-	p.composite_version = p.composite.version_create();
+	p.classify_version = p.classify.version_create();
 	p.resolve_version = p.resolve.version_create();
 	for (uint32_t i = 0; i < std::size(p.lighting); i++) {
-		const uint32_t layout = i % Pipelines::LIGHTING_LAYOUTS;
-		const uint32_t outputs = (layout < 2 ? 3 : 2 + (layout & 1)) + (i >= Pipelines::LIGHTING_LAYOUTS);
+		const uint32_t outputs = 2 + (i & 1) + (i >= Pipelines::LIGHTING_LAYOUTS);
 		p.lighting[i].setup(p.direct.version_get_shader(p.direct_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(outputs));
 	}
-	for (uint32_t group = 0; group < 4; group++) {
-		RID shader = p.composite.version_get_shader(p.composite_version, group);
-		for (uint32_t count = 2; count <= 8; count *= 2) {
-			for (uint32_t sample = 0; sample < count; sample++) {
-				RD::PipelineMultisampleState state;
-				// RD validates N entries; Vulkan reads the first word for N <= 32.
-				// D3D12 requires them all equal and rejects enable_sample_shading.
-				state.sample_mask.resize(count);
-				state.sample_mask.fill(1u << sample);
-				p.combine[group][count - 2 + sample].setup(shader, RD::RENDER_PRIMITIVE_TRIANGLES, {}, state, {}, RD::PipelineColorBlendState::create_disabled(2 + (group & 1)));
-			}
-		}
-	}
 	for (uint32_t i = 0; i < 2; i++) {
+		p.classify_shaders[i] = p.classify.version_get_shader(p.classify_version, i);
+		if (p.classify_shaders[i].is_valid()) {
+			p.classify_pipelines[i] = rd->compute_pipeline_create(p.classify_shaders[i]);
+		}
 		p.velocity[i].setup(p.resolve.version_get_shader(p.resolve_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(1));
 	}
 	Engine::get_singleton()->print_header("Hybrid Deferred (experimental): clustered deferred lighting with world radiance cache and RadianceGI.");
@@ -211,7 +202,7 @@ void HybridDeferredRD::free() {
 
 RadianceCache *HybridDeferredRD::get_world_cache(const Ref<RenderSceneBuffers> &p_buffers) const {
 	Ref<RenderSceneBuffersRD> rb = p_buffers;
-	if (!cache_kernels || rb.is_null() || !rb->has_custom_data(RB_SCOPE_HYBRID_DEFERRED)) {
+	if (!cache_kernels || !RadianceGI::is_enabled() || rb.is_null() || !rb->has_custom_data(RB_SCOPE_HYBRID_DEFERRED)) {
 		return nullptr;
 	}
 	Ref<HybridBuffers> buffers = rb->get_custom_data(RB_SCOPE_HYBRID_DEFERRED);
@@ -220,7 +211,7 @@ RadianceCache *HybridDeferredRD::get_world_cache(const Ref<RenderSceneBuffers> &
 
 void HybridDeferredRD::append_cache_uniforms(LocalVector<RD::Uniform> &r_uniforms, const RenderDataRD *p_render_data, RID p_empty_frame, RID p_empty_surface, const HybridBuffers *p_receivers) const {
 	// Keep the clustered pass layout stable for depth, reflection probes and frames without GI.
-	const RadianceCache *cache = p_render_data && p_render_data->reflection_probe.is_null() && RadianceGI::is_enabled() ? get_world_cache(p_render_data->render_buffers) : nullptr;
+	const RadianceCache *cache = p_render_data && p_render_data->reflection_probe.is_null() ? get_world_cache(p_render_data->render_buffers) : nullptr;
 	const bool ready = cache && cache->get_radiance().is_valid();
 	// Set 1: SSCS and material feedback own 37 and 38. See CACHE_AMBIENT_BINDING.
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 39, ready ? cache->get_frame_buffer() : p_empty_frame));
@@ -278,18 +269,22 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	const uint32_t group = (views > 1 ? 2 : 0) + split;
 	auto *sets = UniformSetCacheRD::get_singleton();
 	auto *fbs = FramebufferCacheRD::get_singleton();
-	const HybridBuffers::LightingTargets &scratch = buffers->get_lighting();
 	const RID depth = msaa ? rb.get_depth_msaa() : rb.get_depth_texture();
-	RID composite;
-	if (msaa) {
-		composite = pipelines->composite.version_get_shader(pipelines->composite_version, group);
-		ERR_FAIL_COND_V(composite.is_null(), false);
-	}
+	const uint32_t array_source = views > 1;
+	RID classify_set;
 	LocalVector<RD::Uniform> uniforms;
 	for (uint32_t i = 0; i < HybridBuffers::MRT_COUNT; i++) {
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, i, buffers->get_mrt(HybridBuffers::Attachment(i))));
 	}
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, depth));
+	if (msaa) {
+		LocalVector<RD::Uniform> classify_uniforms(uniforms);
+		classify_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, buffers->get_msaa_reuse_mask()));
+		ERR_FAIL_COND_V(pipelines->classify_pipelines[array_source].is_null(), false);
+		classify_set = sets->get_cache_vec(pipelines->classify_shaders[array_source], 0, classify_uniforms);
+		ERR_FAIL_COND_V(classify_set.is_null(), false);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, buffers->get_msaa_reuse_mask()));
+	}
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, buffers->get_metadata_buffer()));
 
 	struct Eye {
@@ -298,9 +293,6 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		RID lighting_pipeline;
 		BitField<RD::DrawFlags> lighting_flags;
 		bool radiance;
-		RID composite_fb;
-		RID composite_set;
-		RID composite_pipeline[8];
 	} eyes[RendererSceneRender::MAX_RENDER_VIEWS];
 	// Prepare both eyes before touching the scene color. Any failure leaves the
 	// whole opaque list available for forward rendering, even for BG_KEEP.
@@ -308,7 +300,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		Eye &eye = eyes[v];
 		eye.radiance = radiance_gi.render(*buffers.ptr(), p_frame.render_data, v, depth, p_frame.normal_roughness);
 		const HybridBuffers::View &view = buffers->get_view(v);
-		const uint32_t layout = msaa ? uint32_t(views > 1) : 2 + group;
+		const uint32_t layout = group + (msaa ? 4 : 0);
 		const uint32_t direct_variant = layout + (eye.radiance ? Pipelines::LIGHTING_LAYOUTS : 0);
 		const RID direct = pipelines->direct.version_get_shader(pipelines->direct_version, direct_variant);
 		ERR_FAIL_COND_V(direct.is_null(), false);
@@ -328,8 +320,8 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		// No depth attachment: the G-buffer depth is sampled by lighting.
 		eye.lighting_flags = p_flags;
 		RID target;
-		if (!msaa && eye.radiance) {
-			const RID history = view.history[view.read_index ^ 1].radiance;
+		if (eye.radiance) {
+			const RID history = msaa ? buffers->get_msaa_radiance() : view.history[view.read_index ^ 1].radiance;
 			target = split ? fbs->get_cache(color, input.specular_target, velocity, history) : fbs->get_cache(color, velocity, history);
 			// History is only sampled behind valid geometry. It has no caller
 			// clear value and must not shift the BG_KEEP or velocity clears.
@@ -342,28 +334,8 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		const auto format = rd->framebuffer_get_format(target);
 		ERR_FAIL_COND_V(rd->framebuffer_format_get_texture_samples(format) != rb.get_texture_samples(), false);
 		eye.lighting_fb = target;
-		if (msaa) {
-			eye.lighting_fb = eye.radiance ? fbs->get_cache(scratch.diffuse_transmittance, scratch.specular_metallic, scratch.motion_coverage, scratch.scene_radiance) :
-					fbs->get_cache(scratch.diffuse_transmittance, scratch.specular_metallic, scratch.motion_coverage);
-			ERR_FAIL_COND_V(eye.lighting_fb.is_null(), false);
-		}
-		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(eye.lighting_fb));
+		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format);
 		ERR_FAIL_COND_V(eye.lighting_pipeline.is_null(), false);
-		if (!msaa) {
-			continue;
-		}
-		eye.lighting_flags = RD::DRAW_IGNORE_COLOR_ALL;
-		eye.composite_fb = target;
-		for (uint32_t sample = 0; sample < count; sample++) {
-			eye.composite_pipeline[sample] = pipelines->combine[group][count - 2 + sample].get_render_pipeline(RD::INVALID_ID, format);
-			ERR_FAIL_COND_V(eye.composite_pipeline[sample].is_null(), false);
-		}
-		eye.composite_set = sets->get_cache(composite, 0,
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, scratch.diffuse_transmittance),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, scratch.specular_metallic),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, scratch.motion_coverage),
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, buffers->get_mrt(HybridBuffers::EMISSION)));
-		ERR_FAIL_COND_V(eye.composite_set.is_null(), false);
 	}
 	HybridGPU::LightingPushConstant pc = {};
 	pc.metadata_count = buffers->get_metadata_count();
@@ -378,30 +350,29 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		pc.view_index = v;
 		bool captured = eye.radiance;
 		RSG::viewport->capture_pass_timestamp("Hybrid Deferred Direct+Composite");
+		if (msaa) {
+			RD::ComputeListID list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, pipelines->classify_pipelines[array_source]);
+			rd->compute_list_bind_uniform_set(list, classify_set, 0);
+			rd->compute_list_set_push_constant(list, &pc, sizeof(pc));
+			const Size2i size = rb.get_internal_size();
+			rd->compute_list_dispatch(list, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+			rd->compute_list_end();
+		}
+
+		RD::DrawListID list = rd->draw_list_begin(eye.lighting_fb, eye.lighting_flags, p_clear, 0, 0, region);
+		rd->draw_list_bind_render_pipeline(list, eye.lighting_pipeline);
+		rd->draw_list_bind_uniform_set(list, p_frame.scene_set, 0);
+		rd->draw_list_bind_uniform_set(list, p_frame.pass_set, 1);
+		rd->draw_list_bind_uniform_set(list, eye.lighting_set, 2);
 		for (uint32_t sample = 0; sample < count; sample++) {
 			pc.sample_index = sample;
-			RD::DrawListID list = rd->draw_list_begin(eye.lighting_fb, eye.lighting_flags, p_clear, 0, 0, region);
-			rd->draw_list_bind_render_pipeline(list, eye.lighting_pipeline);
-			rd->draw_list_bind_uniform_set(list, p_frame.scene_set, 0);
-			rd->draw_list_bind_uniform_set(list, p_frame.pass_set, 1);
-			rd->draw_list_bind_uniform_set(list, eye.lighting_set, 2);
 			rd->draw_list_set_push_constant(list, &pc, sizeof(pc));
 			rd->draw_list_draw(list, false, 1, 3);
-			rd->draw_list_end();
-
-			if (!msaa) {
-				break; // Color, velocity and any radiance history are already final.
-			}
-			if (captured) {
-				captured = radiance_gi.capture(*buffers.ptr(), v, sample);
-			}
-
-			list = rd->draw_list_begin(eye.composite_fb, sample == 0 ? p_flags : BitField<RD::DrawFlags>(), p_clear, 0, 0, region);
-			rd->draw_list_bind_render_pipeline(list, eye.composite_pipeline[sample]);
-			rd->draw_list_bind_uniform_set(list, eye.composite_set, 0);
-			rd->draw_list_set_push_constant(list, &pc, sizeof(pc));
-			rd->draw_list_draw(list, false, 1, 3);
-			rd->draw_list_end();
+		}
+		rd->draw_list_end();
+		if (msaa && captured) {
+			captured = radiance_gi.capture(*buffers.ptr(), v);
 		}
 		RSG::viewport->capture_pass_timestamp("Hybrid Deferred Direct+Composite End");
 		if (captured) {

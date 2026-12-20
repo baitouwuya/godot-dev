@@ -35,6 +35,8 @@
 #include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_device.h"
 
+#include <type_traits>
+
 namespace RendererRD {
 
 // One pipeline library per renderer; one persistent torus per viewport (both eyes).
@@ -49,10 +51,12 @@ public:
 	static constexpr int SIDE = 64;
 	static constexpr int BRICK = 8;
 	static constexpr int BRICKS = CASCADES * 512;
-	static constexpr int CAPTURE_BUDGET = 16;
+	// Each admitted brick replays geometry from three orthographic views.
+	// Limit raster submissions independently of the capture SSBO capacity.
+	static constexpr int CAPTURE_BUDGET = 4;
 	static constexpr int RELIGHT_BUDGET = 64;
 	static constexpr float BASE_PITCH = 0.25f;
-	static_assert(CAPTURE_BUDGET * BRICK * BRICK * BRICK == 8192);
+	static_assert(CAPTURE_BUDGET <= std::extent_v<decltype(HybridGPU::CacheCapture::spill_counts)>);
 	struct Capture {
 		AABB bounds;
 		uint32_t brick;

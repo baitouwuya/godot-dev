@@ -551,6 +551,12 @@ TEST_CASE("[HybridDeferred] Cache dirtiness follows geometry changes and removal
 	CHECK_FALSE(RadianceCacheTestAccess::brick(*cache.ptr(), slot).invalidate);
 	CHECK_GT(RadianceCacheTestAccess::brick(*cache.ptr(), slot).dirty_since, 0);
 	RadianceCacheTestAccess::schedule(*cache.ptr());
+	// Both old and new bounds were dirtied. The shared fine brick must
+	// retain its previous contents while coarser captures use the first budget.
+	if (RadianceCacheTestAccess::brick(*cache.ptr(), slot).dirty_since != 0) {
+		CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), slot), 0u);
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+	}
 	CHECK_NE(RadianceCacheTestAccess::job(*cache.ptr(), slot) & 255u, 0u);
 	CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), slot) & 0x100u, 0u);
 }
@@ -581,6 +587,11 @@ TEST_CASE("[HybridDeferred] Incremental cache membership survives scroll, deform
 		CHECK_EQ(center.dirty_since != 0, frame == 1 || frame == 3 || frame == 6);
 		CHECK_EQ(outer.dirty_since != 0, frame == 2);
 		RadianceCacheTestAccess::schedule(*cache.ptr());
+		if (frame == 1) {
+			// Finish the initial six occupied bricks before exercising scroll.
+			RadianceCacheTestAccess::schedule(*cache.ptr());
+			CHECK_EQ(center.dirty_since, 0u);
+		}
 		if (frame == 4 || frame == 5 || frame == 6) {
 			CHECK(cache->get_captures().is_empty());
 		}
@@ -591,7 +602,7 @@ TEST_CASE("[HybridDeferred] Dense captures leave a rolling relight budget for re
 	Ref<RadianceCache> cache;
 	cache.instantiate();
 	const AABB bounds(Vector3(-7.75, -7.75, -7.75), Vector3(15.5, 15.5, 15.5));
-	for (uint64_t frame = 1; frame <= 3; frame++) {
+	for (uint64_t frame = 1; frame <= 8; frame++) {
 		LocalVector<AABB> regions;
 		cache->prepare_world_region_query(RID::from_uint64(1), Vector3(), regions);
 		RendererSceneRender::WorldRegionResult result;
@@ -601,7 +612,7 @@ TEST_CASE("[HybridDeferred] Dense captures leave a rolling relight budget for re
 		REQUIRE_EQ(cache->get_captures().size(), RadianceCache::CAPTURE_BUDGET);
 		const uint32_t count = cache->get_frame().counts[2];
 		REQUIRE_LE(count, RadianceCache::RELIGHT_BUDGET);
-		CHECK_EQ(count, frame == 1 ? 16u : frame == 2 ? 32u : 40u);
+		CHECK_EQ(count, MIN(uint32_t(frame) * RadianceCache::CAPTURE_BUDGET, RadianceCache::CAPTURE_BUDGET + 24u));
 		for (uint32_t slot = 0; slot < count; slot++) {
 			const uint32_t brick = RadianceCacheTestAccess::job(*cache.ptr(), RadianceCache::BRICKS + slot);
 			REQUIRE_LT(brick, RadianceCache::BRICKS);
@@ -655,34 +666,31 @@ TEST_CASE("[HybridDeferred] Dirty bricks keep their priority across capture budg
 	const RID scenario = RID::from_uint64(1);
 	const RID geometry = RID::from_uint64(2);
 	const AABB bounds(Vector3(-7.75, -7.75, -7.75), Vector3(15.5, 15.5, 15.5));
-	// The eight central bricks of the two outer cascades fill the first
-	// budget. Slot zero is the same world brick in the finest cascade.
+	// Every cascade has eight central bricks. Even when every submitted
+	// version changes, the oldest tickets must reach the finest cascade.
+	const uint32_t center_slots[] = { 0, 7, 56, 63, 448, 455, 504, 511 };
+	constexpr uint32_t central_count = std::size(center_slots) * RadianceCache::CASCADES;
 	const uint32_t coarse = RadianceCache::BRICKS - 512;
 	const uint32_t fine = 0;
-	for (uint64_t frame = 1; frame <= 2; frame++) {
+	uint32_t admitted = 0;
+	for (uint64_t frame = 1; admitted < central_count; frame++) {
 		LocalVector<AABB> regions;
 		cache->prepare_world_region_query(scenario, Vector3(), regions);
 		RendererSceneRender::WorldRegionResult result;
 		result.geometry.push_back({ geometry, nullptr, bounds, frame, 1, false });
 		cache->submit(std::move(result), frame);
-		CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), fine).dirty_since, 1);
-		CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), coarse).dirty_since, frame);
+		CHECK_EQ(RadianceCacheTestAccess::brick(*cache.ptr(), coarse).dirty_since, MIN(frame, uint64_t(2)));
 		RadianceCacheTestAccess::schedule(*cache.ptr());
 		REQUIRE_EQ(cache->get_captures().size(), RadianceCache::CAPTURE_BUDGET);
+		for (const auto &capture : cache->get_captures()) {
+			const uint32_t cascade = admitted / std::size(center_slots);
+			CHECK_EQ(capture.brick, coarse - 512 * cascade + center_slots[admitted % std::size(center_slots)]);
+			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), capture.brick) & 0x200u, 0u);
+			admitted++;
+		}
 		if (frame == 1) {
-			// At this age and distance the coarser cascade wins, then the
-			// physical slot orders the central 2x2x2 bricks in each cascade.
-			const uint32_t center_slots[] = { 0, 7, 56, 63, 448, 455, 504, 511 };
-			for (uint32_t i = 0; i < std::size(center_slots); i++) {
-				CHECK_EQ(cache->get_captures()[i].brick, coarse + center_slots[i]);
-				CHECK_EQ(cache->get_captures()[i + std::size(center_slots)].brick, coarse - 512 + center_slots[i]);
-			}
 			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), fine), 0x300u);
-			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), coarse) & 0x200u, 0u);
 		} else {
-			// Pending fine captures outrank newly dirtied coarse bricks.
-			CHECK_NE(RadianceCacheTestAccess::job(*cache.ptr(), fine) & 255u, 0u);
-			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), fine) & 0x200u, 0u);
 			CHECK_EQ(RadianceCacheTestAccess::job(*cache.ptr(), coarse) & 255u, 0u);
 		}
 	}

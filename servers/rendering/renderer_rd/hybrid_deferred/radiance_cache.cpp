@@ -643,9 +643,8 @@ void RadianceCache::update_and_relight(Kernels *p_kernels, RID p_records, RID p_
 	pending.lights.clear();
 	float sky_energy = 0.0f;
 	sky_texture = setup_sky(p_environment, p_sky, p_background, p_kernels->sky_array, p_exposure, sky_energy);
-	const bool gi_enabled = RadianceGI::is_enabled();
-	uniforms.ambient_scale = gi_enabled ? RadianceGI::indirect_energy() : 0.0f;
-	uniforms.bounce_intensity = gi_enabled ? RadianceGI::bounce_intensity() : 1.0f;
+	uniforms.ambient_scale = RadianceGI::indirect_energy();
+	uniforms.bounce_intensity = RadianceGI::bounce_intensity();
 	uniforms.exposure_normalization = p_exposure;
 	const int32_t *origin = uniforms.origin[CASCADES - 1];
 	const float pitch = BASE_PITCH * (1 << (CASCADES - 1));

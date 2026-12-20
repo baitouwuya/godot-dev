@@ -49,13 +49,8 @@ vec3 deferred_world_position(vec3 view_position) {
 
 layout(location = 0) in vec2 viewport_uv;
 #ifdef MULTISAMPLED
-layout(location = 0) out vec4 diffuse_transmittance;
-layout(location = 1) out vec4 specular_metallic;
-layout(location = 2) out vec4 motion_coverage;
-#ifdef WRITE_RADIANCE
-layout(location = 3) out vec4 scene_radiance;
+layout(r32ui, set = 2, binding = 12) uniform restrict readonly uimage2D reuse_mask;
 #endif
-#else
 layout(location = 0) out vec4 color_out;
 #ifdef MODE_SEPARATE_SPECULAR
 layout(location = 1) out vec4 specular_out;
@@ -67,7 +62,6 @@ layout(location = 3) out vec4 scene_radiance;
 layout(location = 1) out vec2 velocity_out;
 #ifdef WRITE_RADIANCE
 layout(location = 2) out vec4 scene_radiance;
-#endif
 #endif
 #endif
 
@@ -83,13 +77,8 @@ layout(location = 2) out vec4 scene_radiance;
 #undef cache_sky
 #endif
 
-layout(set = 2, binding = 0) uniform GBUFFER_TEXTURE rt_albedo;
-layout(set = 2, binding = 1) uniform GBUFFER_TEXTURE rt_normals;
-layout(set = 2, binding = 2) uniform GBUFFER_TEXTURE rt_surface;
-layout(set = 2, binding = 3) uniform GBUFFER_TEXTURE rt_emission;
-layout(set = 2, binding = 4) uniform GBUFFER_UINT rt_index;
-layout(set = 2, binding = 5) uniform GBUFFER_TEXTURE rt_motion;
-layout(set = 2, binding = 6) uniform GBUFFER_TEXTURE rt_depth;
+#define GBUFFER_SET 2
+#include "lighting_inputs_inc.glsl"
 
 struct Metadata {
 	uint layer_mask;
@@ -119,6 +108,16 @@ void main() {
 	mat4 inv_proj = scene_data.inv_projection_matrix;
 	vec3 eye_offset = vec3(0.0);
 #endif
+#ifdef MULTISAMPLED
+	// Output coverage translates to [[sample_mask]] in MSL. No reliance on
+	// a fixed pipeline sample mask (unavailable on Metal) or sample shading.
+	uint mask = imageLoad(reuse_mask, pixel).r;
+	uint bit = 1u << params.sample_index;
+	if (params.sample_index != 0u && (mask & bit) != 0u) {
+		discard;
+	}
+	gl_SampleMask[0] = int(params.sample_index == 0u ? mask : bit);
+#endif
 	float depth = FETCH(rt_depth).r;
 	vec4 h = inv_proj * vec4(viewport_uv * 2.0 - 1.0, depth, 1.0);
 	// A sky sample on an infinite far plane can have h.w == 0. Keep helper
@@ -135,19 +134,8 @@ void main() {
 	uint raw_index = FETCH(rt_index).r;
 	uint instance_index;
 	if (!gbuffer_unpack_index(raw_index, params.metadata_count, instance_index)) {
-#ifdef MULTISAMPLED
-		motion_coverage = vec4(0.0);
-		diffuse_transmittance = vec4(0.0);
-		specular_metallic = vec4(0.0);
-#ifdef WRITE_RADIANCE
-		scene_radiance = vec4(0.0);
-#endif
-		return;
-#else
 		// Preserve BG_KEEP, clear color and the upscaler's velocity sentinel.
-		// Previous radiance is only read behind a valid geometry ID.
 		discard;
-#endif
 	}
 
 	Metadata selected = metadata.data[instance_index];
@@ -195,7 +183,8 @@ void main() {
 				spec_supported = true;
 			}
 #else
-		if (full_rate) {
+		if (full_rate || all(equal(pixel & 1, ivec2(0)))) {
+			ivec2 exact = full_rate ? pixel : pixel / 2;
 			uvec4 chosen = texelFetch(radiance_geometry, pixel, 0);
 			bool matches = gi_valid(chosen) && all(equal(chosen.xy, expected_id));
 			// The history represents the closest covered sample. A different
@@ -207,9 +196,9 @@ void main() {
 					abs(selected_h.z / max(selected_h.w, 1e-8) - vertex.z) <= tolerance;
 			exact_receiver = matches;
 			if (matches) {
-				gi_diffuse = texelFetch(radiance_diffuse, pixel, 0);
+				gi_diffuse = texelFetch(radiance_diffuse, exact, 0);
 				if (gi_same_lobe(roughness, gi_roughness(chosen))) {
-					gi_specular = texelFetch(radiance_specular, pixel, 0);
+					gi_specular = texelFetch(radiance_specular, exact, 0);
 					spec_supported = true;
 				}
 			}
@@ -220,10 +209,10 @@ void main() {
 					(selected.flags & INSTANCE_FLAGS_DYNAMIC) != 0u, world_normal, vertex, viewport_uv, viewport_pixel,
 					inv_proj, h.w, roughness, gi_diffuse, gi_specular, spec_supported);
 		}
-		// Integration already tried both the four-ray fallback and the face
-		// cache for an exact receiver. Repeating them cannot add support.
+		// Receiver recovery already checked both the face and the ray
+		// fallback for an exact receiver. Repeating them cannot add support.
 		// Keep full-res deferred shading free of per-pixel DDA raymarching
-		// (trace_missing_lobes) to avoid warp stalls and VGPR spilling; use O(1)
+		// to avoid warp stalls and VGPR spilling; use O(1)
 		// face-cache irradiance for diffuse seams and full-res env IBL for
 		// unsupported specular seams.
 		if (!exact_receiver && gi_diffuse.a <= 0.0 && hybrid_cache.ambient_scale > 0.0) {
@@ -247,12 +236,6 @@ void main() {
 	// Finite maxima of R11G11B10F (also the MSAA capture source).
 	scene_radiance = vec4(clamp(feedback, vec3(0.0), vec3(65024.0, 65024.0, 64512.0)), 1.0);
 #endif
-#ifdef MULTISAMPLED
-	diffuse_transmittance = vec4(diffuse * fog.a + fog.rgb, fog.a);
-	specular_metallic = vec4(reflected, metallic);
-	// Opaque color alpha is also the upscaler reactive-mask input.
-	motion_coverage = vec4(FETCH(rt_motion).xy, scene_data.pass_alpha_multiplier, 1.0);
-#else
 	vec3 transmitted = (diffuse + emission) * fog.a + fog.rgb;
 #ifdef MODE_SEPARATE_SPECULAR
 	color_out = vec4(transmitted, 0.0); // No SSS for deferred pixels.
@@ -261,5 +244,4 @@ void main() {
 	color_out = vec4(transmitted + reflected, scene_data.pass_alpha_multiplier);
 #endif
 	velocity_out = FETCH(rt_motion).xy;
-#endif
 }

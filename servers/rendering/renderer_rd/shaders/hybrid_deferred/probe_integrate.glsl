@@ -11,21 +11,49 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 1) uniform utexture2D geometry;
-layout(set = 0, binding = 2) uniform utexture2DArray placement;
-layout(set = 0, binding = 3) uniform texture2DArray probe_irradiance;
-layout(set = 0, binding = 4) uniform texture2D hiz;
-layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D diffuse;
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D broad_reflection;
 
-#include "probe_sampling_inc.glsl"
+#ifdef RECOVER_RECEIVERS
+// Keep the cache DDA and its register footprint out of the hot spatial gather.
+// This pass owns one texel per invocation; no lane reads another lane's writes.
+layout(rgba16f, set = 0, binding = 5) uniform restrict image2D diffuse;
 #define CACHE_SET 1
 #include "cache_trace_inc.glsl"
 #include "cache_receiver_inc.glsl"
 
+void main() {
+	ivec2 sig_pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(sig_pixel, imageSize(diffuse))) || cache_frame.ambient_scale <= 0.0 || imageLoad(diffuse, sig_pixel).a > 0.0) {
+		return;
+	}
+	ivec2 pixel = sig_pixel * int(gi.settings.w);
+	uvec4 surface = texelFetch(geometry, pixel, 0);
+	if (!gi_valid(surface)) {
+		return;
+	}
+	vec3 world = (gi.inverse_view * vec4(gi_position(pixel, gi_depth(surface)), 1.0)).xyz;
+	vec4 result, broad;
+	recover_receiver(world, gi_normal(surface), gi.settings.x, result, broad);
+	imageStore(diffuse, sig_pixel, min(result, vec4(65504.0)));
+	imageStore(broad_reflection, sig_pixel, min(broad, vec4(65504.0)));
+}
+#else
+layout(set = 0, binding = 2) uniform utexture2DArray placement;
+layout(set = 0, binding = 3) uniform texture2DArray probe_irradiance;
+layout(set = 0, binding = 4) uniform texture2D hiz;
+layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D diffuse;
+
+#include "probe_sampling_inc.glsl"
+
 vec3 probe_weights(float offset) {
+#ifdef LINEAR_GATHER
+	// Four nearest sites, still continuous when crossing a tile center.
+	return vec3(max(-offset, 0.0), 1.0 - abs(offset), max(offset, 0.0));
+#else
 	float left = 0.5 - offset;
 	float right = 0.5 + offset;
 	return vec3(0.5 * left * left, 0.75 - offset * offset, 0.5 * right * right);
+#endif
 }
 
 // An 8x8 signal workgroup covers one 16x16 tile (half rate) or a
@@ -41,6 +69,14 @@ shared vec4 anchor_sh[8][ANCHORS];
 void load_anchor(int index, ivec2 tile, ivec2 size) {
 	ivec2 grid_size = textureSize(placement, 0).xy;
 	ivec2 offset = ivec2((index / 2) % 3, index / 6) - 1;
+#ifdef LINEAR_GATHER
+	// A full-rate quadrant only consumes the four sites on its side of
+	// the tile center. Half-rate groups span all four quadrants.
+	ivec2 quadrant = ivec2(gl_WorkGroupID.xy) & 1;
+	if (gi.settings.w == 1.0 && any(equal(offset, 1 - 2 * quadrant))) {
+		return;
+	}
+#endif
 	ivec2 site = clamp(tile + offset, ivec2(0), grid_size - 1);
 	int layer = index & 1;
 	uint origin = texelFetch(placement, ivec3(site, layer), 0).r;
@@ -105,12 +141,16 @@ void main() {
 		vec2 offset = fract(grid) - 0.5;
 		vec3 weights_x = probe_weights(offset.x);
 		vec3 weights_y = probe_weights(offset.y);
-		for (int y = 0; y < 3; ++y) {
-			for (int x = 0; x < 3; ++x) {
+#ifdef LINEAR_GATHER
+		ivec2 first = ivec2(greaterThan(offset, vec2(0.0)));
+		ivec2 end = first + 2;
+#else
+		ivec2 first = ivec2(0);
+		ivec2 end = ivec2(3);
+#endif
+		for (int y = first.y; y < end.y; ++y) {
+			for (int x = first.x; x < end.x; ++x) {
 				float spatial_weight = weights_x[x] * weights_y[y];
-				if (spatial_weight == 0.0) {
-					continue;
-				}
 				vec4 site_sum = vec4(0.0);
 				vec4 site_reflected = vec4(0.0);
 				float site_total = 0.0;
@@ -143,7 +183,7 @@ void main() {
 						seam = (1.0 - weight) * gi_seam_weight(delta, n, probe_n, tolerance, seam_radius);
 					}
 					if ((weight <= 0.0 && seam <= 0.0) ||
-							!probe_visible(pixel, p, n, anchor, q, probe_n, tolerance, same_group ? surface.xy : uvec2(0))) {
+							!probe_visible(pixel, p, n, anchor, q, probe_n, vec2(gi_depth(surface), gi_depth(probe)), tolerance, same_group ? surface.xy : uvec2(0))) {
 						continue;
 					}
 					vec4 local = anchor_sh[4][index];
@@ -196,16 +236,8 @@ void main() {
 			// Keep RGB premultiplied even if the truncated lobe overshoots.
 			broad = broad.a > 0.0 ? broad / max(1.0, broad.a) : vec4(0.0);
 		}
-		if (result.a <= 0.0 && cache_frame.ambient_scale > 0.0) {
-			vec3 world = (gi.inverse_view * vec4(p, 1.0)).xyz;
-			// No matching lattice support. Recover both fields together, not
-			// a fabricated reflection of the combined diffuse irradiance.
-			trace_missing_lobes(world, n, dominant, gi.settings.x, true, false, result, broad);
-			if (result.a <= 0.0) {
-				result = hybrid_receiver_irradiance(world, n);
-			}
-		}
 	}
 	imageStore(diffuse, sig_pixel, min(result, vec4(65504.0)));
 	imageStore(broad_reflection, sig_pixel, min(broad, vec4(65504.0)));
 }
+#endif

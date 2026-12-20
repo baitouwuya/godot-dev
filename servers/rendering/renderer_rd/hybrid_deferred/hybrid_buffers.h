@@ -47,6 +47,8 @@ class HybridBuffers : public RenderBufferCustomDataRD {
 	GDCLASS(HybridBuffers, RenderBufferCustomDataRD);
 	friend class RadianceGI;
 
+	static constexpr int PROBE_BATCHES = 8;
+
 public:
 	enum Attachment {
 		ALBEDO_METALLIC,
@@ -69,17 +71,11 @@ public:
 	static constexpr uint32_t MRT_USAGE = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 	static constexpr uint32_t HISTORY_USAGE = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 
-	// Single-sample scratch reused after each masked composite, including between eyes.
-	struct LightingTargets {
-		RID diffuse_transmittance;
-		RID specular_metallic;
-		RID motion_coverage;
-		RID scene_radiance;
-	};
 	struct History {
 		RID radiance;
 		RID geometry;
 		RID placement;
+		RID probe_batches;
 		RID signal[2]; // Diffuse, specular.
 		RID moments[2];
 	};
@@ -89,7 +85,7 @@ public:
 		LocalVector<RID> hiz_mips;
 		RID frame_uniforms;
 		RID motion;
-		RID probe_sh[2];
+		RID filtered_probes;
 		RID probe_list;
 		RID probe_indirect;
 		RID reflection_tiles;
@@ -118,7 +114,8 @@ private:
 	RenderSceneBuffersRD *buffers = nullptr;
 	LocalVector<View> views;
 	RID layered_mrt[MRT_COUNT];
-	LightingTargets lighting;
+	RID msaa_reuse_mask;
+	RID msaa_radiance;
 	// Multiview draws share one instance stream and thus one metadata table.
 	LocalVector<HybridGPU::Metadata> metadata_staging;
 	RID metadata;
@@ -137,7 +134,8 @@ public:
 	static RD::FramebufferFormatID get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage);
 	RID get_framebuffer() const;
 	RID get_mrt(Attachment p_attachment) const { return layered_mrt[p_attachment]; }
-	const LightingTargets &get_lighting() const { return lighting; }
+	RID get_msaa_reuse_mask() const { return msaa_reuse_mask; }
+	RID get_msaa_radiance() const { return msaa_radiance; }
 	static RID get_sampled_depth(RenderSceneBuffersRD &p_buffers);
 	const View &get_view(uint32_t p_view) const { return views[p_view]; }
 	RID get_radiance_diffuse(uint32_t p_view) const;

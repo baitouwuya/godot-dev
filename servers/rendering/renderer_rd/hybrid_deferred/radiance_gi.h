@@ -62,7 +62,7 @@ public:
 	void init(bool p_sky_array);
 	void free();
 	bool render(HybridBuffers &p_buffers, const RenderDataRD &p_data, uint32_t p_eye, RID p_depth, RID p_normal_roughness);
-	bool capture(HybridBuffers &p_buffers, uint32_t p_eye, uint32_t p_sample);
+	bool capture(HybridBuffers &p_buffers, uint32_t p_eye);
 };
 
 } // namespace RendererRD

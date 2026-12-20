@@ -9,7 +9,9 @@ void gi_gather_half(texture2D radiance_diffuse, texture2D radiance_specular, ute
 	ivec2 base_sig = pixel / 2;
 	// On the 2x lattice all nonzero taps have equal bilinear weight.
 	// Cancel that factor in both the average and the support threshold.
-	ivec2 last = pixel & 1;
+	// Do not count a clamped border tap twice: it would artificially
+	// strengthen weak plane support at the edge of even-sized viewports.
+	ivec2 last = min(pixel & 1, sig_size - 1 - base_sig);
 	bool broad = gi_broad_weight(roughness) >= 1.0;
 	float tolerance = max(0.005, 2.0 * abs(inv_proj[1][1]) * viewport_pixel.y / inverse_w);
 	vec4 diff_sum = vec4(0.0);
@@ -23,7 +25,7 @@ void gi_gather_half(texture2D radiance_diffuse, texture2D radiance_specular, ute
 	float seam_radius = 4.0 * abs(inv_proj[1][1]) * viewport_pixel.y / inverse_w;
 	for (int dy = 0; dy <= last.y; ++dy) {
 		for (int dx = 0; dx <= last.x; ++dx) {
-			ivec2 tap_sig = min(base_sig + ivec2(dx, dy), sig_size - 1);
+			ivec2 tap_sig = base_sig + ivec2(dx, dy);
 			ivec2 tap_full = tap_sig * 2;
 			uvec4 tap_geo = texelFetch(radiance_geometry, tap_full, 0);
 			bool same_group = gi_spatial_match(expected_id, dynamic_receiver, tap_geo);
@@ -32,6 +34,9 @@ void gi_gather_half(texture2D radiance_diffuse, texture2D radiance_specular, ute
 			}
 			vec3 tap_n = gi_normal(tap_geo);
 			float alignment = dot(world_normal, tap_n);
+			if (alignment < 0.0) {
+				continue; // Neither a tangent nor a seam can accept this tap.
+			}
 			vec2 tap_uv = viewport_uv + vec2(tap_full - pixel) * viewport_pixel;
 			vec4 tap_h = inv_proj * vec4(tap_uv * 2.0 - 1.0, gi_depth(tap_geo), 1.0);
 			vec3 tap_view = tap_h.xyz / max(tap_h.w, 1e-8);

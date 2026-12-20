@@ -42,7 +42,7 @@ void main() {
 		ivec2 at = tile.xy + ivec2(0, (i / 4) * grid_size.y);
 		sh[i] = texelFetch(probe_sh_in, ivec3(at, base_layer + (i % 4)), 0);
 	}
-	sh[1].a = 0.0; // Discard the temporal ring tag.
+	sh[1].a = sh[2].a = sh[3].a = 0.0; // Discard batch count and scramble.
 	float total_w = 1.0;
 
 	for (int dy = -1; dy <= 1; ++dy) {
@@ -71,7 +71,7 @@ void main() {
 				vec3 q = gi_position(n_pixel, gi_depth(n_surface));
 				float err = gi_plane_error(p, n, q, nn);
 				if (err >= tolerance ||
-						!probe_visible(center_pixel, p, n, n_pixel, q, nn, tolerance, same_group ? center_surface.xy : uvec2(0))) {
+						!probe_visible(center_pixel, p, n, n_pixel, q, nn, vec2(gi_depth(center_surface), gi_depth(n_surface)), tolerance, same_group ? center_surface.xy : uvec2(0))) {
 					continue;
 				}
 				float w = spatial * (1.0 - smoothstep(0.0, tolerance, err)) * smoothstep(0.8, 1.0, align);
@@ -83,7 +83,7 @@ void main() {
 					vec4 l1y = texelFetch(probe_sh_in, ivec3(at, nbase + 2), 0);
 					vec4 l1z = texelFetch(probe_sh_in, ivec3(at, nbase + 3), 0);
 					if (field == 0) {
-						l1x.a = 0.0;
+						l1x.a = l1y.a = l1z.a = 0.0;
 					}
 					sh[field * 4] += probe_evaluate(l0, l1x, l1y, l1z, n - nn) * w;
 					sh[field * 4 + 1] += l1x * w;

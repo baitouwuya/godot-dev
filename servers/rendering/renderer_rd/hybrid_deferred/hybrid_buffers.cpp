@@ -30,6 +30,8 @@
 
 #include "hybrid_buffers.h"
 
+#include "radiance_gi.h"
+
 #include "core/math/math_funcs_binary.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -74,7 +76,9 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 		WARN_PRINT_ONCE("Hybrid Deferred: exact sampled MRT sample count unavailable; keeping this viewport on clustered forward shading.");
 		return;
 	}
-	world_cache.instantiate();
+	if (RadianceGI::is_enabled()) {
+		world_cache.instantiate();
+	}
 	buffers = p_buffers;
 	views.resize(buffers->get_view_count());
 	const StringName labels[MRT_COUNT] = { SNAME("albedo_metallic"), SNAME("normals"), SNAME("surface"), SNAME("emission"), SNAME("metadata_index"), SNAME("velocity") };
@@ -88,13 +92,8 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 		}
 	}
 	if (buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1) {
-		auto scratch = [this](const StringName &p_name) {
-			return buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, MRT_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
-		};
-		lighting.diffuse_transmittance = scratch(SNAME("diffuse_transmittance"));
-		lighting.specular_metallic = scratch(SNAME("specular_metallic"));
-		lighting.motion_coverage = scratch(SNAME("motion_coverage"));
-		if (lighting.diffuse_transmittance.is_null() || lighting.specular_metallic.is_null() || lighting.motion_coverage.is_null()) {
+		msaa_reuse_mask = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("msaa_reuse_mask"), RD::DATA_FORMAT_R32_UINT, HISTORY_USAGE, RD::TEXTURE_SAMPLES_1, Size2i(), 1);
+		if (msaa_reuse_mask.is_null()) {
 			free_data();
 			return;
 		}
@@ -135,10 +134,11 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 			}
 		}
 		const bool msaa = buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1;
-		if (msaa && lighting.scene_radiance.is_null()) {
-			// Only the MSAA variant that publishes GI history needs this MRT.
-			lighting.scene_radiance = texture("", "scene_radiance", RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, size, 1, 1, MRT_USAGE);
-			if (lighting.scene_radiance.is_null()) {
+		if (msaa && msaa_radiance.is_null()) {
+			// Same packed format and sample support as the emission MRT. Resolve
+			// radiance by geometry ownership rather than averaging silhouettes.
+			msaa_radiance = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("msaa_radiance"), FORMATS[EMISSION], MRT_USAGE, buffers->get_texture_samples(), size, 1);
+			if (msaa_radiance.is_null()) {
 				return false;
 			}
 		}
@@ -147,12 +147,10 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 		view.motion = msaa || views.size() > 1 ? texture(prefix, "motion") : layered_mrt[VELOCITY];
 		// One resolved grid followed by a ring of unfiltered quadrature batches.
 		// Keep eight array layers (two anchors x four coefficients) on all devices.
-		constexpr int probe_batches = 8;
 		// Stack the visible environment and the premultiplied local field in Y.
 		const Size2i fields(probe_tiles.x, probe_tiles.y * 2);
-		const Size2i atlas(fields.x * (1 + probe_batches), fields.y);
-		view.probe_sh[0] = texture(prefix, "probe_sh_batches", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
-		view.probe_sh[1] = texture(prefix, "probe_sh_1", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fields, 8);
+		const Size2i atlas(fields.x * (1 + PROBE_BATCHES), fields.y);
+		view.filtered_probes = texture(prefix, "filtered_probes", RD::DATA_FORMAT_R16G16B16A16_SFLOAT, fields, 8);
 		if (view.frame_uniforms.is_null()) {
 			view.frame_uniforms = RD::get_singleton()->uniform_buffer_create(sizeof(HybridGPU::RadianceGIUniforms));
 		}
@@ -163,7 +161,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 		if (view.probe_indirect.is_null()) {
 			view.probe_indirect = RD::get_singleton()->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		}
-		if (view.motion.is_null() || view.probe_sh[0].is_null() || view.probe_sh[1].is_null() ||
+		if (view.motion.is_null() || view.filtered_probes.is_null() ||
 				view.frame_uniforms.is_null() || view.probe_list.is_null() || view.probe_indirect.is_null()) {
 			return false;
 		}
@@ -172,12 +170,15 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 			History &history = view.history[i];
 			const String index = itos(i);
 			// Single-sample writes the original packed capture format directly.
-			// Only the masked MSAA resolve needs storage image support.
+			// Only the nearest-sample MSAA resolve needs storage image support.
 			history.radiance = msaa ? texture(prefix, "scene_" + index) :
 					texture(prefix, "scene_" + index, RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, size, 1, 1, MRT_USAGE);
 			history.geometry = texture(prefix, "geometry_" + index, RD::DATA_FORMAT_R32G32B32A32_UINT);
 			history.placement = texture(prefix, "placement_" + index, RD::DATA_FORMAT_R32_UINT, probe_tiles, 2);
-			if (history.radiance.is_null() || history.geometry.is_null() || history.placement.is_null()) {
+			// Reprojection can follow an anchor into another tile or layer. Never
+			// race a neighboring workgroup overwriting the previous frame's ring.
+			history.probe_batches = texture(prefix, "probe_batches_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
+			if (history.radiance.is_null() || history.geometry.is_null() || history.placement.is_null() || history.probe_batches.is_null()) {
 				return false;
 			}
 		}
@@ -262,7 +263,8 @@ void HybridBuffers::free_data() {
 		}
 	}
 	views.clear();
-	lighting = {};
+	msaa_reuse_mask = RID();
+	msaa_radiance = RID();
 	for (RID &attachment : layered_mrt) {
 		attachment = RID();
 	}

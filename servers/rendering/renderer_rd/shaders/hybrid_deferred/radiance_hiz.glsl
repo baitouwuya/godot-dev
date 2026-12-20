@@ -47,12 +47,9 @@ float reduce_depth(ivec2 pixel, ivec2 source_size, int stride) {
 #include "radiance_gi_inc.glsl"
 
 #ifdef MODE_CAPTURE
-layout(set = 0, binding = 1) uniform texture2D scene_radiance;
+layout(set = 0, binding = 1) uniform texture2DMS scene_radiance;
 layout(set = 0, binding = 2) uniform texture2D surface_motion;
 layout(rgba16f, set = 0, binding = 3) uniform restrict writeonly image2D history_radiance;
-layout(push_constant, std430) uniform Params {
-	uint sample_index;
-} params;
 #else
 #include "gbuffer_read_inc.glsl"
 layout(push_constant, std430) uniform Params {
@@ -121,8 +118,8 @@ void main() {
 #elif defined(MODE_CAPTURE)
 	if (gi_inside(pixel)) {
 		vec4 motion = texelFetch(surface_motion, pixel, 0);
-		if (motion.w > 0.0 && uint(motion.z) == params.sample_index) {
-			imageStore(history_radiance, pixel, texelFetch(scene_radiance, pixel, 0));
+		if (motion.w > 0.0) {
+			imageStore(history_radiance, pixel, texelFetch(scene_radiance, pixel, int(motion.z)));
 		}
 	}
 #else

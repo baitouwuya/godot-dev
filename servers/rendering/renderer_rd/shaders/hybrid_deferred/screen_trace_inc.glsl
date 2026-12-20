@@ -19,6 +19,42 @@ vec2 screen_pixel(vec4 clip) {
 	return vec2(gi.region.xy) + (clip.xy / clip.w * 0.5 + 0.5) * vec2(gi.region.zw);
 }
 
+// A diffuse hit can straddle two previous surfaces. Normalize only the
+// compatible radiance; missing bilinear weight reduces confidence in screen
+// lighting, never the opacity of the current crossing. Keep sharp rays point
+// sampled so this cannot blur a mirror across a material boundary.
+ScreenHit screen_history(ivec2 pixel, uvec4 surface, vec2 sample_pixel, float hit_t, bool diffuse) {
+	vec2 uv = gi_previous_uv(pixel, texelFetch(velocity, pixel, 0).xy);
+	ivec2 nearest = gi_previous_pixel(uv, 1);
+	if (!gi_inside(nearest)) {
+		return ScreenHit(vec3(0.0), hit_t, 0.0);
+	}
+	vec2 coord = vec2(gi.region.xy) + uv * vec2(gi.region.zw) - 0.5;
+	ivec2 base = ivec2(floor(coord));
+	vec3 sum = vec3(0.0);
+	float support = 0.0;
+	bool complete = true;
+	for (int i = 0; i < (diffuse ? 4 : 1); ++i) {
+		ivec2 tap = diffuse ? base + ivec2(i & 1, i >> 1) : nearest;
+		vec2 w = 1.0 - abs(vec2(tap) - coord);
+		float weight = diffuse ? w.x * w.y : 1.0;
+		bool depth_motion;
+		if (!gi_inside(tap) || !gi_reprojection_valid(pixel, surface, uv, tap,
+				texelFetch(previous_geometry, tap, 0), previous_geometry, depth_motion)) {
+			complete = false;
+			continue;
+		}
+		sum += texelFetch(previous_radiance, tap, 0).rgb * weight;
+		support += weight;
+	}
+	if (support <= 0.0) {
+		return ScreenHit(vec3(0.0), hit_t, 0.0);
+	}
+	vec2 edge = min(gi_uv(sample_pixel), 1.0 - gi_uv(sample_pixel));
+	float confidence = smoothstep(0.0, 0.075, min(edge.x, edge.y)) * (complete ? 1.0 : support);
+	return ScreenHit(clamp(sum * (gi.settings.z / support), vec3(0.0), vec3(65504.0)), hit_t, confidence);
+}
+
 ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 world_normal, vec3 world_ray,
 		bool diffuse, out float clear_until) {
 	// History supplies radiance, not visibility. Even on a cut the current
@@ -110,18 +146,7 @@ ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 wor
 						if (!gi_has_owner(surface) || gi.state.y == 0u) {
 							return ScreenHit(vec3(0.0), hit_t, 0.0);
 						}
-						vec2 prev_uv = gi_previous_uv(pixel, texelFetch(velocity, pixel, 0).xy);
-						ivec2 prev_pixel = gi_previous_pixel(prev_uv, 1);
-						bool depth_motion;
-						if (gi_inside(prev_pixel) &&
-								gi_reprojection_valid(pixel, surface, prev_uv, prev_pixel,
-										texelFetch(previous_geometry, prev_pixel, 0), previous_geometry, depth_motion)) {
-							vec2 edge = min(gi_uv(sample_pixel), 1.0 - gi_uv(sample_pixel));
-							float confidence = smoothstep(0.0, 0.075, min(edge.x, edge.y));
-							vec3 color = clamp(texelFetch(previous_radiance, prev_pixel, 0).rgb * gi.settings.z, vec3(0.0), vec3(65504.0));
-							return ScreenHit(color, hit_t, confidence);
-						}
-						return ScreenHit(vec3(0.0), hit_t, 0.0);
+						return screen_history(pixel, surface, sample_pixel, hit_t, diffuse);
 					}
 				}
 				if (ray_depth < scene_depth) {

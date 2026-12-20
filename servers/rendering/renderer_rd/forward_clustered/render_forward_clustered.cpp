@@ -919,7 +919,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		uint32_t ss_flags = 0;
 		if (p_opaque_render_buffers) {
 			ss_flags |= environment_get_ssao_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO : 0;
-			const bool radiance_owner = hybrid_deferred && RendererRD::RadianceGI::is_enabled() && hybrid_deferred->get_world_cache(rd);
+			const bool radiance_owner = hybrid_deferred && hybrid_deferred->get_world_cache(rd);
 			if (!radiance_owner) {
 				ss_flags |= environment_get_ssil_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL : 0;
 				ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
@@ -1596,7 +1596,7 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.sky = &sky;
 		settings.sky_radiance_scale = sky.sky_get_radiance_scale(p_environment, p_exposure);
 		settings.gi = &gi;
-		if (hybrid_deferred && RendererRD::RadianceGI::is_enabled()) {
+		if (hybrid_deferred) {
 			settings.world_cache = hybrid_deferred->get_world_cache(p_render_buffers);
 		}
 
@@ -2120,7 +2120,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool hybrid_gbuffer_drawn = false;
 	bool hybrid_route_drawn = false;
-	const bool radiance_owner = hybrid_view && world_cache && RendererRD::RadianceGI::is_enabled() && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
+	const bool radiance_owner = hybrid_view && world_cache && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED;
 	const bool motion_vectors_required = hybrid_view || using_debug_mvs || ce_needs_motion_vectors || (!is_reflection_probe && (using_taa || using_upscaling));
 	p_render_data->scene_data->calculate_motion_vectors = motion_vectors_required;
 	p_render_data->scene_data->directional_light_count = 0;
@@ -4661,7 +4661,7 @@ void RenderForwardClustered::sdfgi_update(const Ref<RenderSceneBuffers> &p_rende
 		sdfgi = rb->get_custom_data(RB_SCOPE_SDFGI);
 	}
 
-	const bool radiance_owner = hybrid_deferred && RendererRD::RadianceGI::is_enabled() && hybrid_deferred->get_world_cache(rb);
+	const bool radiance_owner = hybrid_deferred && hybrid_deferred->get_world_cache(rb);
 	const bool requested = !radiance_owner && p_environment.is_valid() && environment_get_sdfgi_enabled(p_environment);
 	if (requested && !gi.is_sdfgi_supported()) {
 		WARN_PRINT_ONCE("SDFGI requires at least 15 storage textures per compute stage, storage texture barriers, and extended read-write storage formats. SDFGI is disabled on this device.");

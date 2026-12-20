@@ -67,7 +67,9 @@ struct RadianceGI::Kernels {
 		TRACE_MEDIUM,
 		TRACE_HIGH,
 		FILTER,
-		INTEGRATE,
+		INTEGRATE_LINEAR,
+		INTEGRATE_SPLINE,
+		RECOVER,
 		CLASSIFY,
 		REFLECT,
 		REFLECT_MSAA,
@@ -181,14 +183,14 @@ void RadianceGI::init(bool p_sky_array) {
 	const String specular = "\n#define MODE_SPECULAR\n";
 	k.hiz.initialize(Vector<String>{ "", ms, vr, vr + ms, "\n#define MIP_COUNT 1\n", "\n#define MIP_COUNT 2\n", "\n#define MIP_COUNT 3\n", "\n#define MIP_COUNT 4\n", "\n#define MODE_CAPTURE\n" });
 	k.place.initialize(Vector<String>{ "" });
-	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAYS_16\n", "\n#define PROBE_RAYS_32\n", "\n#define PROBE_RAYS_64\n" }, sky);
+	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAYS_16\n", "\n#define PROBE_RAYS_32\n", "\n#define PROBE_RAYS_64\n" }, sky + "\n#define PROBE_BATCHES " + itos(HybridBuffers::PROBE_BATCHES) + "\n");
 	k.filter.initialize(Vector<String>{ "" });
-	k.integrate.initialize(Vector<String>{ "" }, sky);
+	k.integrate.initialize(Vector<String>{ "\n#define LINEAR_GATHER\n", "", "\n#define RECOVER_RECEIVERS\n" }, sky);
 	k.classify.initialize(Vector<String>{ "" });
 	k.reflect.initialize(Vector<String>{ "", ms, vr, vr + ms }, sky);
 	k.temporal.initialize(Vector<String>{ "", specular });
 	k.atrous.initialize(Vector<String>{ "", specular });
-	const int variant_counts[] = { 9, 1, 3, 1, 1, 1, 4, 2, 2 };
+	const int variant_counts[] = { 9, 1, 3, 1, 3, 1, 4, 2, 2 };
 	uint32_t slot = 0;
 	for (uint32_t i = 0; i < 9; ++i) {
 		k.versions[i] = k.programs[i]->version_create();
@@ -228,8 +230,8 @@ static RD::Uniform image(uint32_t p_binding, RID p_rid) {
 bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, uint32_t p_eye, RID p_depth, RID p_normal_roughness) {
 	RadianceCache *cache = p_buffers.get_world_cache();
 	const Size2i size = p_data.render_buffers->get_internal_size();
-	// Avoid quarter-pixel starvation when an upscaler (e.g. FSR2 at 720p) already reduced internal resolution.
-	const bool half_res = is_half_resolution() && size.x > 1280 && size.y > 800;
+	// Keep at least a 320x180 signal when an upscaler has already reduced the internal size.
+	const bool half_res = is_half_resolution() && size.x >= 640 && size.y >= 360;
 	if (!kernels || !is_enabled() || p_normal_roughness.is_null() || !cache || cache->get_radiance().is_null() || !p_buffers.allocate_radiance(p_eye, half_res)) {
 		return false;
 	}
@@ -337,7 +339,8 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 		return false;
 	}
 	const Size2i probe_groups = (eye.probe_tiles + Size2i(7, 7)) / 8;
-	const uint32_t trace_pass = Kernels::TRACE_LOW + uint32_t(quality());
+	const uint32_t level = quality();
+	const uint32_t trace_pass = Kernels::TRACE_LOW + level;
 	const RID trace_set = cache_set(trace_pass);
 	const RID reflection_set = cache_set(Kernels::REFLECT + source_variant);
 	const auto storage = [](uint32_t p_binding, RID p_rid) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid); };
@@ -345,13 +348,15 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	if (trace_set.is_null() || reflection_set.is_null() ||
 			!k.dispatch(Kernels::PLACE, eye.probe_tiles, { ubo, texture(1, current.geometry), image(2, current.placement), storage(3, eye.probe_list), storage(4, eye.probe_indirect) }) ||
 			!k.dispatch_indirect(trace_pass, eye.probe_indirect, { ubo, depth, geometry, velocity, previous_geometry, previous_radiance,
-					texture(6, current.placement), image(7, eye.probe_sh[0]), storage(8, eye.probe_list), texture(9, previous.placement) }, nullptr, 0, trace_set)) {
+					texture(6, current.placement), image(7, current.probe_batches), storage(8, eye.probe_list), texture(9, previous.placement), texture(10, previous.probe_batches) }, nullptr, 0, trace_set)) {
 		return false;
 	}
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Filter+Integrate");
-	const RID receivers = cache_set(Kernels::INTEGRATE);
-	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[0]), image(4, eye.probe_sh[1]), texture(5, eye.hiz) }, nullptr, 0, RID(), 2) ||
-			!k.dispatch(Kernels::INTEGRATE, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.probe_sh[1]), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.wavelet) }, nullptr, 0, receivers)) {
+	const uint32_t integrate_pass = level == 0 ? Kernels::INTEGRATE_LINEAR : Kernels::INTEGRATE_SPLINE;
+	const RID receivers = cache_set(Kernels::RECOVER);
+	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, current.probe_batches), image(4, eye.filtered_probes), texture(5, eye.hiz) }, nullptr, 0, RID(), 2) ||
+			!k.dispatch(integrate_pass, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.filtered_probes), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.wavelet) }) ||
+			!k.dispatch(Kernels::RECOVER, signal_groups, { ubo, texture(1, current.geometry), image(5, eye.raw[0]), image(6, eye.wavelet) }, nullptr, 0, receivers)) {
 		return false;
 	}
 	const int passes = CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/denoiser_passes")), 0, 5);
@@ -409,10 +414,10 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	return true;
 }
 
-bool RadianceGI::capture(HybridBuffers &p_buffers, uint32_t p_eye, uint32_t p_sample) {
+bool RadianceGI::capture(HybridBuffers &p_buffers, uint32_t p_eye) {
 	const HybridBuffers::View &eye = p_buffers.views[p_eye];
 	const Size2i tiles = (p_buffers.buffers->get_internal_size() + Size2i(7, 7)) / 8;
-	return kernels->dispatch(Kernels::CAPTURE, tiles, { RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, eye.frame_uniforms), texture(1, p_buffers.lighting.scene_radiance), texture(2, eye.motion), image(3, eye.history[eye.read_index ^ 1].radiance) }, &p_sample, sizeof(p_sample));
+	return kernels->dispatch(Kernels::CAPTURE, tiles, { RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, eye.frame_uniforms), texture(1, p_buffers.get_msaa_radiance()), texture(2, eye.motion), image(3, eye.history[eye.read_index ^ 1].radiance) });
 }
 
 } // namespace RendererRD
