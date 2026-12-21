@@ -50,6 +50,7 @@
 
 #include "metal3_objects.h"
 
+#include "drivers/metal/metal_acceleration_structure.h"
 #include "drivers/metal/metal_utils.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/rendering_device_driver_metal3.h"
@@ -274,8 +275,8 @@ void MDCommandBuffer::pipeline_barrier(BitField<RDD::PipelineStageBits> p_src_st
 		VectorView<RDD::BufferBarrier> p_buffer_barriers,
 		VectorView<RDD::TextureBarrier> p_texture_barriers,
 		VectorView<RDD::AccelerationStructureBarrier> p_acceleration_structure_barriers) {
-	// Nothing to do. Ordering between levels is carried by the level fences,
-	// which are driven by command_group_begin/command_group_end. The only live
+	// Ordering between levels, including BLAS/TLAS build and ray query hazards,
+	// is carried by the level fences driven by command_group_end. The only live
 	// caller for Metal is the render graph's _group_barriers_for_render_commands;
 	// the transfer-worker calls in rendering_device.cpp are gated on
 	// API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS, which Metal returns false
@@ -1238,6 +1239,7 @@ void MDCommandBuffer::_render_bind_uniform_sets() {
 		if (set == nullptr || index >= (uint32_t)shader->sets.size()) {
 			continue;
 		}
+		_bind_acceleration_structures(*set, shader->sets[index], shader->uses_argument_buffers);
 		if (shader->uses_argument_buffers) {
 			_bind_uniforms_argument_buffers(set, shader, index, dynamic_offsets);
 		} else {
@@ -1662,6 +1664,7 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 		if (set == nullptr || index >= (uint32_t)shader->sets.size()) {
 			continue;
 		}
+		_bind_acceleration_structures(*set, shader->sets[index], shader->uses_argument_buffers);
 		if (shader->uses_argument_buffers) {
 			_bind_uniforms_argument_buffers_compute(set, shader, index, dynamic_offsets);
 		} else {
@@ -1881,6 +1884,49 @@ void MDCommandBuffer::_set_arg_buffer(MTL::RenderCommandEncoder *p_enc, const Un
 	}
 }
 
+void MDCommandBuffer::_bind_acceleration_structures(const MDUniformSet &p_set, const UniformSet &p_shader_set, bool p_uses_argument_buffers) {
+	for (uint32_t i : p_shader_set.acceleration_structures) {
+		const MDAccelerationStructure *tlas = rid::get<MDAccelerationStructure>(p_set.uniforms[i].ids[0]);
+		const UniformInfo &info = p_shader_set.uniforms[i];
+		// useResources declares residency, not ownership. Keep this build's BLAS
+		// array alive even if a later build replaces it before GPU completion.
+		if (!tlas->bottom_levels.is_empty()) {
+			retain_resource(static_cast<MTL::InstanceAccelerationStructureDescriptor *>(tlas->descriptor.get())->instancedAccelerationStructures());
+		}
+		if (!p_uses_argument_buffers) {
+			binding_cache.invalidate_buffer(info.slot.buffer);
+		}
+		if (compute.encoder) {
+			MTL::ComputeCommandEncoder *enc = compute.encoder.get();
+			if (p_uses_argument_buffers) {
+				enc->useResource(tlas->structure.get(), MTL::ResourceUsageRead);
+			} else {
+				enc->setAccelerationStructure(tlas->structure.get(), info.slot.buffer);
+			}
+			tlas->use_bottom_levels(enc);
+		} else {
+			MTL::RenderCommandEncoder *enc = render.encoder.get();
+			MTL::RenderStages stages = 0;
+			if (info.active_stages.has_flag(RDD::SHADER_STAGE_VERTEX_BIT)) {
+				stages |= MTL::RenderStageVertex;
+				if (!p_uses_argument_buffers) {
+					enc->setVertexAccelerationStructure(tlas->structure.get(), info.slot.buffer);
+				}
+			}
+			if (info.active_stages.has_flag(RDD::SHADER_STAGE_FRAGMENT_BIT)) {
+				stages |= MTL::RenderStageFragment;
+				if (!p_uses_argument_buffers) {
+					enc->setFragmentAccelerationStructure(tlas->structure.get(), info.slot.buffer);
+				}
+			}
+			if (p_uses_argument_buffers) {
+				enc->useResource(tlas->structure.get(), MTL::ResourceUsageRead, stages);
+			}
+			tlas->use_bottom_levels(enc, stages);
+		}
+	}
+}
+
 void MDCommandBuffer::_bind_uniforms_argument_buffers(MDUniformSet *p_set, MDShader *p_shader, uint32_t p_set_index, uint32_t p_dynamic_offsets) {
 	DEV_ASSERT(p_shader->uses_argument_buffers);
 	DEV_ASSERT(render.encoder.get() != nullptr);
@@ -2028,6 +2074,9 @@ void MDCommandBuffer::_bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_sha
 				NS::Range texture_range = { indexes.texture, count };
 				p_enc.set(objects, texture_range);
 			} break;
+			case RDD::UNIFORM_TYPE_ACCELERATION_STRUCTURE:
+				// Already bound and made resident by _bind_acceleration_structures().
+				break;
 			default: {
 				DEV_ASSERT(false);
 			}

@@ -59,6 +59,8 @@
 #include <initializer_list>
 #include <optional>
 
+struct MDAccelerationStructure;
+
 namespace MTL3 {
 
 // These types are defined in the global namespace (metal_objects_shared.h / rendering_device_driver_metal.h)
@@ -364,6 +366,7 @@ private:
 	void _render_set_dirty_state();
 	void _render_bind_uniform_sets();
 	void _set_arg_buffer(MTL::RenderCommandEncoder *p_enc, const UniformSet &p_shader_set, MTL::Buffer *p_buffer, uint32_t p_offset, uint32_t p_set_index);
+	void _bind_acceleration_structures(const MDUniformSet &p_set, const UniformSet &p_shader_set, bool p_uses_argument_buffers);
 	void _bind_uniforms_argument_buffers(MDUniformSet *p_set, MDShader *p_shader, uint32_t p_set_index, uint32_t p_dynamic_offsets);
 	void _bind_uniforms_direct(MDUniformSet *p_set, MDShader *p_shader, DirectEncoder p_enc, uint32_t p_set_index, uint32_t p_dynamic_offsets);
 
@@ -629,6 +632,10 @@ public:
 	void copy_texture(RDD::TextureID p_src_texture, RDD::TextureID p_dst_texture, VectorView<RDD::TextureCopyRegion> p_regions) override;
 	void copy_buffer_to_texture(RDD::BufferID p_src_buffer, RDD::TextureID p_dst_texture, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
 	void copy_texture_to_buffer(RDD::TextureID p_src_texture, RDD::BufferID p_dst_buffer, VectorView<RDD::BufferTextureCopyRegion> p_regions) override;
+
+#pragma mark - Acceleration Structures
+
+	void build_acceleration_structure(const MDAccelerationStructure &p_accel, MTL::Buffer *p_scratch);
 
 #pragma mark - Timestamp
 

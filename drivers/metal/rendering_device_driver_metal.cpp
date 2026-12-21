@@ -57,6 +57,7 @@
 #include "core/string/ustring.h"
 #include "core/templates/hash_map.h"
 #include "drivers/apple/foundation_helpers.h"
+#include "drivers/metal/metal_acceleration_structure.h"
 #include "drivers/metal/pixel_formats.h"
 #include "drivers/metal/rendering_context_driver_metal.h"
 #include "drivers/metal/rendering_shader_container_metal.h"
@@ -1307,6 +1308,9 @@ RDD::ShaderID RenderingDeviceDriverMetal::shader_create_from_container(const Ref
 			const RSCM::UniformData &bind = mtl_set.ptr()[j];
 
 			switch (uniform.type) {
+				case UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+					set.acceleration_structures.push_back(j);
+				} break;
 				case UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC:
 				case UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC: {
 					set.dynamic_uniforms.push_back(j);
@@ -1480,6 +1484,11 @@ RDD::UniformSetID RenderingDeviceDriverMetal::uniform_set_create(VectorView<Boun
 				} break;
 				case UNIFORM_TYPE_IMAGE_BUFFER: {
 					CRASH_NOW_MSG("not implemented: UNIFORM_TYPE_IMAGE_BUFFER");
+				} break;
+				case UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+					const MDAccelerationStructure *tlas = rid::get<MDAccelerationStructure>(uniform.ids[0]);
+					*(MTL::ResourceID *)(ptr + idx.buffer) = tlas->structure->gpuResourceID();
+					// Residency is declared at bind time, since the TLAS may be rebuilt.
 				} break;
 				case UNIFORM_TYPE_STORAGE_BUFFER:
 				case UNIFORM_TYPE_UNIFORM_BUFFER: {
@@ -2400,28 +2409,6 @@ RDD::PipelineID RenderingDeviceDriverMetal::compute_pipeline_create(ShaderID p_s
 
 #pragma mark - Raytracing
 
-// ----- ACCELERATION STRUCTURE -----
-
-RDD::AccelerationStructureID RenderingDeviceDriverMetal::blas_create(VectorView<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) {
-	ERR_FAIL_V_MSG(AccelerationStructureID(), "Ray tracing is not currently supported by the Metal driver.");
-}
-
-RDD::AccelerationStructureID RenderingDeviceDriverMetal::tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags) {
-	ERR_FAIL_V_MSG(AccelerationStructureID(), "Ray tracing is not currently supported by the Metal driver.");
-}
-
-void RenderingDeviceDriverMetal::acceleration_structure_instance_write(uint8_t *r_driver_instance, const AccelerationStructureInstance &p_instance) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
-}
-
-void RenderingDeviceDriverMetal::acceleration_structure_free(RDD::AccelerationStructureID p_acceleration_structure) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
-}
-
-uint32_t RenderingDeviceDriverMetal::acceleration_structure_get_scratch_size_bytes(AccelerationStructureID p_acceleration_structure) {
-	ERR_FAIL_V_MSG(0, "Ray tracing is not currently supported by the Metal driver.");
-}
-
 // ----- PIPELINE -----
 
 RDD::RaytracingPipelineID RenderingDeviceDriverMetal::raytracing_pipeline_create(VectorView<PipelineShader> p_shaders, VectorView<uint32_t> p_raygen_shader_indices, VectorView<uint32_t> p_miss_shader_indices, VectorView<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth, ShaderID p_layout_defining_shader) {
@@ -2437,14 +2424,6 @@ bool RenderingDeviceDriverMetal::raytracing_pipeline_get_shader_group_handles(Ra
 }
 
 // ----- COMMANDS -----
-
-void RenderingDeviceDriverMetal::command_build_blas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
-}
-
-void RenderingDeviceDriverMetal::command_build_tlas(CommandBufferID p_cmd_buffer, AccelerationStructureID p_acceleration_structure, BufferID p_scratch_buffer, BufferID p_instance_buffer, uint32_t p_instance_offset, uint32_t p_instance_count) {
-	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
-}
 
 void RenderingDeviceDriverMetal::command_bind_raytracing_pipeline(CommandBufferID p_cmd_buffer, RaytracingPipelineID p_pipeline) {
 	ERR_FAIL_MSG("Ray tracing is not currently supported by the Metal driver.");
@@ -2540,6 +2519,9 @@ void RenderingDeviceDriverMetal::set_object_name(ObjectType p_type, ID p_driver_
 		case OBJECT_TYPE_BUFFER: {
 			const BufferInfo *buf_info = (const BufferInfo *)p_driver_id.id;
 			buf_info->buffer.get()->setLabel(label);
+		} break;
+		case OBJECT_TYPE_ACCELERATION_STRUCTURE: {
+			rid::get<MDAccelerationStructure>(p_driver_id)->structure->setLabel(label);
 		} break;
 		case OBJECT_TYPE_SHADER: {
 			MDShader *shader = (MDShader *)(p_driver_id.id);
@@ -2803,6 +2785,8 @@ uint64_t RenderingDeviceDriverMetal::api_trait_get(ApiTrait p_trait) {
 			return true;
 		case API_TRAIT_TEXTURE_CLEARS_WITH_COPY_ENGINE:
 			return false;
+		case API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE:
+			return sizeof(MDAccelerationStructureInstance);
 		case API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS:
 			return false;
 		default:
@@ -2816,6 +2800,12 @@ bool RenderingDeviceDriverMetal::has_feature(Features p_feature) {
 			return true;
 		case SUPPORTS_FRAGMENT_SHADER_WITH_ONLY_SIDE_EFFECTS:
 			return true;
+		case SUPPORTS_RAY_QUERY:
+			if (__builtin_available(macOS 13.0, iOS 16.0, tvOS 16.0, visionOS 2.0, *)) {
+				// This feature covers both compute and fragment shaders.
+				return device_properties->features.msl_target_version >= MSL_VERSION_30 && device->supportsRaytracing() && device->supportsRaytracingFromRender();
+			}
+			return false;
 		case SUPPORTS_BUFFER_DEVICE_ADDRESS:
 			return device_properties->features.supports_gpu_address;
 		case SUPPORTS_METALFX_SPATIAL:

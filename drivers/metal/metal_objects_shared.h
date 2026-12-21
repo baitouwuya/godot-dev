@@ -832,6 +832,7 @@ struct API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) UniformI
 struct API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0), visionos(2.0)) UniformSet {
 	LocalVector<UniformInfo> uniforms;
 	LocalVector<uint32_t> dynamic_uniforms;
+	LocalVector<uint32_t> acceleration_structures;
 	uint32_t buffer_size = 0;
 	BitField<RDD::ShaderStage> active_stages = {};
 };

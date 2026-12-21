@@ -246,8 +246,8 @@ spv::ExecutionModel map_stage(RDD::ShaderStage p_stage) {
 }
 
 MetalDeviceProfile::MinimumRequirements RenderingShaderContainerMetal::inspect_spirv(const ReflectShader &p_shader) {
-	// Scan SPIR-V for OpImageTexelPointer to detect image atomic usage and determine
-	// the minimum GPU family and MSL version required.
+	// Scan SPIR-V for ray queries and image atomics to determine the minimum
+	// GPU family and MSL version required.
 	// 32-bit atomics (R32ui/R32i) require Apple6+ and MSL 3.1+.
 	// 64-bit atomics (Rg32ui/Rg32i) require Apple8+ and MSL 3.1+.
 
@@ -263,7 +263,9 @@ MetalDeviceProfile::MinimumRequirements RenderingShaderContainerMetal::inspect_s
 			const uint32_t instruction = *words;
 			const uint16_t word_count = instruction >> 16;
 			spv::Op opcode = static_cast<spv::Op>(instruction & 0xFFFF);
-			if (opcode == spv::OpImageTexelPointer) {
+			if (opcode == spv::OpCapability && words[1] == spv::CapabilityRayQueryKHR) {
+				reqs.msl_version = MAX(reqs.msl_version, MSL_VERSION_30);
+			} else if (opcode == spv::OpImageTexelPointer) {
 				atomic_image_ids.insert(words[3]);
 			}
 			words += word_count;
@@ -551,10 +553,12 @@ bool RenderingShaderContainerMetal::_set_code_from_spirv(const ReflectShader &p_
 					case RDC::UNIFORM_TYPE_UNIFORM_BUFFER_DYNAMIC:
 					case RDC::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC:
 					case RDC::UNIFORM_TYPE_UNIFORM_BUFFER:
-					case RDC::UNIFORM_TYPE_STORAGE_BUFFER: {
-						found->data_type = MTL::DataTypePointer;
+					case RDC::UNIFORM_TYPE_STORAGE_BUFFER:
+					case RDC::UNIFORM_TYPE_ACCELERATION_STRUCTURE: {
+						found->data_type = type == RDC::UNIFORM_TYPE_ACCELERATION_STRUCTURE ? MTL::DataTypeInstanceAccelerationStructure : MTL::DataTypePointer;
 						found->get_indexes(UniformData::IndexType::SLOT).buffer = next_index(Buffer, binding_stride);
 						found->get_indexes(UniformData::IndexType::ARG).buffer = next_arg_index(binding_stride);
+						// SPIRV-Cross uses Void for buffer-slot padding; the actual type comes from SPIR-V.
 						rb.basetype = SPIRType::BaseType::Void;
 					} break;
 					case RDC::UNIFORM_TYPE_INPUT_ATTACHMENT: {
