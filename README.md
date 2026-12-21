@@ -14,7 +14,7 @@ Use a matching editor and export templates built from this fork. For upstream en
 | **Embedded MCP** | Protocol `2025-11-25` (compat `2025-06-18`, `2025-03-26`) · Discovery ext `io.godot/tool-discovery v1` | 113 structured tools; server reports `VERSION_FULL_CONFIG`; SCons `mcp=auto\|yes\|no` (excluded from `template_release`) |
 | **WebGPU Backend** | Emscripten `6.0.1+` (`6.0.12+` recommended / required for `dlink_enabled` + `threads`, `--use-port=emdawnwebgpu`) | `WGP2` shader container; SCons `webgpu=yes`, `webgpu_precompile_shaders=yes`, `dlink_enabled=yes\|no` |
 | **WGSL / SPIR-V Toolchain** | SPIRV-Tools `v2026.2` (`3605cce5`) · Dawn Tint (`main` + 6 vendored patches) | Embedded in `drivers/webgpu/` + `thirdparty/{tint,spirv-tools,spirv-headers}` |
-| **Hybrid Deferred & FSR 3** | `hybrid_deferred` (`RadianceGI`) · FidelityFX SDK `v1.1.4` (FSR `3.1.4`, MIT) · `amd-ffx-api` `v2.4.0` (MIT headers) | Built into RD desktop builds (Vulkan + D3D12 + macOS Metal); optional Windows signed `ffx_api` runtime DLL dispatch |
+| **Hybrid Deferred, FSR 3 & MetalFX** | `hybrid_deferred` (`RadianceGI`) · FidelityFX SDK `v1.1.4` (FSR `3.1.4`, MIT) · `amd-ffx-api` `v2.4.0` (MIT headers) · macOS MetalFX Temporal Reactive (14.4+) & Frame Interpolation (26.0+) | Built into RD desktop builds (Vulkan + D3D12 + macOS Metal); optional Windows signed `ffx_api` runtime DLL dispatch |
 
 ## Custom Modules
 
@@ -39,11 +39,12 @@ Use a matching editor and export templates built from this fork. For upstream en
 - Start here: [WebGPU Backend & Streaming Guide](drivers/webgpu/README.md) ([简体中文](drivers/webgpu/README.zh-CN.md))
 - Deep dives: [Slim Profile](platform/web/slim_webgpu.py) · [Vendored Tint Patches](thirdparty/tint/patches/README.md)
 
-### 3. Hybrid Deferred (`RadianceGI`) & Modular AMD FSR 3.1.4 / `ffx_api` (`servers/rendering/renderer_rd/hybrid_deferred/`, `servers/rendering/renderer_rd/effects/fsr3*`)
+### 3. Hybrid Deferred (`RadianceGI`), Modular AMD FSR 3.1.4 / `ffx_api`, and macOS MetalFX (`servers/rendering/renderer_rd/hybrid_deferred/`, `servers/rendering/renderer_rd/effects/{fsr3*,metal_fx*}`)
 - Lumen-inspired **`hybrid_deferred`** rendering method combining a compact G-buffer pass (with automatic Forward+ fallback for complex materials), Hi-Z depth pyramid, 4-cascade world-space radiance cache, screen-space probe GI, glossy reflections, and temporal + À-trous denoising (`rendering/hybrid_deferred/radiance_gi/*`).
 - Modular `RendererRD::TemporalUpscaler` interface exposing `VIEWPORT_SCALING_3D_MODE_FSR3`.
 - Built-in native RD **AMD FSR 3.1.4** upscaler on Vulkan, D3D12, and macOS Metal (`thirdparty/amd-fsr3/`), plus optional Windows x86-64 dynamic **`ffx_api` v2.4.0** provider loading (`rendering/scaling_3d/fsr3_use_ffx_api`, `thirdparty/amd-ffx-api/`) with safe fallback to native RD when no external AMD DLLs are present.
-- Covered by unit tests in `tests/servers/rendering/test_hybrid_deferred.cpp` and `tests/servers/rendering/test_fsr3.cpp`.
+- Enhanced macOS **MetalFX Temporal** upscaling (internal auto-exposure + R8 reactive masks on macOS 14.4+ via shared `TemporalInputPreparation`) and **MetalFX Frame Interpolation** (`MTLFXFrameInterpolator` 2× frame generation on macOS 26.0+ with HUD-safe foreground canvas replay and paced dual-drawable Metal presentation, toggled via `rendering/scaling_3d/metal_fx_frame_interpolation_enabled` / `Viewport.metal_fx_frame_interpolation_enabled`).
+- Covered by unit tests in `tests/servers/rendering/test_hybrid_deferred.cpp`, `tests/servers/rendering/test_fsr3.cpp`, and `tests/servers/rendering/test_metal_fx.cpp`.
 
 **Documentation & Integration Notes:**
 - [AMD FSR 3.1.4 Integration Notes](thirdparty/amd-fsr3/GODOT.md) · [AMD `ffx_api` v2.4.0 & DLL Lookup Rules](thirdparty/amd-ffx-api/GODOT.md)
