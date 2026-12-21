@@ -3,4 +3,4 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
-env.add_source_files(env.servers_sources, ["hybrid_deferred_rd.cpp", "hybrid_buffers.cpp", "radiance_cache.cpp", "radiance_gi.cpp"])
+env.add_source_files(env.servers_sources, ["hybrid_deferred_rd.cpp", "hybrid_buffers.cpp", "hybrid_rt_scene.cpp", "radiance_cache.cpp", "radiance_gi.cpp"])

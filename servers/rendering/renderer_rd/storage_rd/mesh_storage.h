@@ -127,7 +127,13 @@ private:
 			LOD *lods = nullptr;
 			uint32_t lod_count = 0;
 
+			// One BLAS per surface: material overrides can change opacity independently.
+			RID blas;
+			RID blas_positions; // Float3 expansion of compressed positions only.
+			bool blas_use_base_indices = false;
+
 			// Retained on API_TRAIT_ASYNC_GPU_COMPLETION drivers (e.g. WebGPU) where synchronous buffer_get_data() is unavailable.
+			// Also retain compressed RT vertex data for lazy expansion without a GPU readback.
 			Vector<uint8_t> vertex_data_cache;
 			Vector<uint8_t> attribute_data_cache;
 			Vector<uint8_t> skin_data_cache;
@@ -187,6 +193,12 @@ private:
 	};
 
 	mutable RID_Owner<Mesh, true> mesh_owner;
+
+	static constexpr uint32_t BLAS_BUILD_BUDGET = 16;
+	uint64_t blas_build_frame = 0;
+	uint32_t blas_builds = 0;
+	uint64_t blas_invalidation = 0;
+	void _mesh_surface_free_blas(Mesh::Surface &p_surface);
 
 	/* Mesh Instance API */
 
@@ -255,6 +267,7 @@ private:
 		uint32_t custom_data_offset_cache = 0;
 
 		Vector<float> data_cache; //used if individual setting is used
+		Vector<float> rt_bulk_data; // Latest bulk upload (COW), only while data_cache is empty.
 		bool *data_cache_dirty_regions = nullptr;
 		uint32_t data_cache_dirty_region_count = 0;
 		bool *previous_data_cache_dirty_regions = nullptr;
@@ -407,6 +420,11 @@ public:
 	virtual RID mesh_surface_get_index_buffer_rd_rid(RID p_mesh, int p_surface) const override;
 
 	virtual int mesh_get_surface_count(RID p_mesh) const override;
+
+	static bool supports_ray_query();
+	// Render thread, outside command lists. Null for ineligible or not-yet-budgeted surfaces.
+	RID mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface);
+	uint64_t get_blas_invalidation() const { return blas_invalidation; }
 
 	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override;
 	virtual AABB mesh_get_custom_aabb(RID p_mesh) const override;
@@ -703,6 +721,7 @@ public:
 
 	virtual MultiMeshInterpolator *_multimesh_get_interpolator(RID p_multimesh) const override;
 
+	bool multimesh_get_rt_instance(RID p_multimesh, uint32_t p_index, Transform3D &r_transform, Color &r_tint) const;
 	void _update_dirty_multimeshes();
 	void _multimesh_get_motion_vectors_offsets(RID p_multimesh, uint32_t &r_current_offset, uint32_t &r_prev_offset);
 	bool _multimesh_uses_motion_vectors_offsets(RID p_multimesh);

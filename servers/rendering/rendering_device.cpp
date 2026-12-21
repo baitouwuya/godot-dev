@@ -300,28 +300,67 @@ RID RenderingDevice::shader_create_from_spirv(const Vector<ShaderStageSPIRVData>
 /**** ACCELERATION STRUCTURE ****/
 /********************************/
 
-Error RenderingDevice::_acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure) {
-	uint64_t scratch_size = driver->acceleration_structure_get_scratch_size_bytes(p_acceleration_structure->driver_id);
+// A static BLAS may live for the entire scene but only needs scratch during its build.
+// Independent builds may execute concurrently: only share allocations after their frame fence.
+struct BLASScratch {
+	RDD::BufferID buffer;
+	uint32_t size;
+	int frame;
+};
 
+static Mutex blas_scratch_mutex;
+static HashMap<RDD *, LocalVector<BLASScratch>> blas_scratch_pool;
+
+// Offer completed allocations for one frame, then release unused ones. -1 drains a stopped device.
+static uint64_t _retire_blas_scratch(RDD *p_driver, int p_completed_frame) {
+	MutexLock lock(blas_scratch_mutex);
+	LocalVector<BLASScratch> *pool = blas_scratch_pool.getptr(p_driver);
+	if (!pool) {
+		return 0;
+	}
+	uint64_t freed = 0;
+	for (uint32_t i = pool->size(); i > 0; --i) {
+		BLASScratch &scratch = (*pool)[i - 1];
+		if (p_completed_frame == -1 || scratch.frame == -1) {
+			p_driver->buffer_free(scratch.buffer);
+			freed += scratch.size;
+			pool->remove_at_unordered(i - 1);
+		} else if (scratch.frame == p_completed_frame) {
+			scratch.frame = -1;
+		}
+	}
+	if (pool->is_empty()) {
+		blas_scratch_pool.erase(p_driver);
+	}
+	return freed;
+}
+
+Error RenderingDevice::_acceleration_structure_scratch_buffer_create(AccelerationStructure *p_acceleration_structure) {
+	// Geometry and maximum instance count are fixed at creation. The driver includes
+	// any padding needed to align the scratch address in the requested byte size.
 	if (p_acceleration_structure->scratch_buffer) {
-		uint64_t scratch_buffer_size = driver->buffer_get_allocation_size(p_acceleration_structure->scratch_buffer);
-		if (scratch_buffer_size < scratch_size) {
-			Buffer to_dispose = Buffer();
-			to_dispose.driver_id = p_acceleration_structure->scratch_buffer;
-			DEV_ASSERT(scratch_buffer_size <= UINT32_MAX);
-			to_dispose.size = scratch_buffer_size;
-			frames[frame].buffers_to_dispose_of.push_back(to_dispose);
-			p_acceleration_structure->scratch_buffer = RDD::BufferID();
+		return OK;
+	}
+	const uint32_t size = driver->acceleration_structure_get_scratch_size_bytes(p_acceleration_structure->driver_id);
+	const bool pooled = p_acceleration_structure->type == RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+	if (pooled) {
+		MutexLock lock(blas_scratch_mutex);
+		for (BLASScratch &scratch : blas_scratch_pool[driver]) {
+			if (scratch.frame == -1 && scratch.size >= size) {
+				scratch.frame = frame;
+				p_acceleration_structure->scratch_buffer = scratch.buffer;
+				return OK;
+			}
 		}
 	}
 
-	if (!p_acceleration_structure->scratch_buffer) {
-		p_acceleration_structure->scratch_buffer = driver->buffer_create(scratch_size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
-		ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
-
-		buffer_memory.add(scratch_size);
+	p_acceleration_structure->scratch_buffer = driver->buffer_create(size, RDD::BUFFER_USAGE_STORAGE_BIT | RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT, RDD::MEMORY_ALLOCATION_TYPE_GPU, frames_drawn);
+	ERR_FAIL_COND_V(!p_acceleration_structure->scratch_buffer, ERR_CANT_CREATE);
+	buffer_memory.add(size);
+	if (pooled) {
+		MutexLock lock(blas_scratch_mutex);
+		blas_scratch_pool[driver].push_back({ p_acceleration_structure->scratch_buffer, size, frame });
 	}
-
 	return OK;
 }
 
@@ -353,6 +392,7 @@ void RenderingDevice::_tlas_remove_blas_dependencies(AccelerationStructure *p_tl
 RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometries, BitField<AccelerationStructureFlagBits> p_flags) {
 	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE) && !has_feature(SUPPORTS_RAY_QUERY), RID(), "The current rendering device has neither raytracing pipeline nor ray query support.");
 
+	ERR_FAIL_COND_V(p_geometries.is_empty(), RID());
 	thread_local LocalVector<RDD::AccelerationStructureGeometry> rdd_geometries;
 	rdd_geometries.resize(p_geometries.size());
 
@@ -374,8 +414,14 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 		Buffer *vertex_buffer = vertex_buffer_owner.get_or_null(rd_geometry.vertex_buffer);
 		ERR_FAIL_NULL_V(vertex_buffer, RID());
 
-		ERR_FAIL_COND_V_MSG((rd_geometry.vertex_offset + rd_geometry.vertex_count * rd_geometry.vertex_stride) > vertex_buffer->size, RID(), "The specified vertex offset and count are outside the range of the vertex buffer.");
+		ERR_FAIL_COND_V_MSG(!vertex_buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) || !vertex_buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT), RID(), "BLAS vertex buffers require build input and device address usage.");
 		ERR_FAIL_COND_V_MSG(rd_geometry.vertex_format >= DataFormat::DATA_FORMAT_MAX, RID(), "An invalid vertex format was specified.");
+		// Vertex attribute sizes may include padding; the last position only needs the format's actual bytes.
+		ERR_FAIL_COND_V(!rd_geometry.vertex_count || !get_format_vertex_size(rd_geometry.vertex_format), RID());
+		const uint32_t vertex_size = get_image_format_pixel_size(rd_geometry.vertex_format);
+		ERR_FAIL_COND_V(rd_geometry.vertex_stride < vertex_size, RID());
+		const uint64_t last_vertex = rd_geometry.vertex_offset + uint64_t(rd_geometry.vertex_count - 1) * rd_geometry.vertex_stride;
+		ERR_FAIL_COND_V_MSG(last_vertex + vertex_size > vertex_buffer->size, RID(), "The specified vertex offset and count are outside the range of the vertex buffer.");
 
 		rdd_geometry.vertex_buffer = vertex_buffer->driver_id;
 		rdd_geometry.vertex_offset = rd_geometry.vertex_offset;
@@ -396,9 +442,11 @@ RID RenderingDevice::blas_create(Span<AccelerationStructureGeometry> p_geometrie
 			ERR_FAIL_NULL_V(index_buffer, RID());
 
 			uint32_t index_stride = (index_buffer->format == INDEX_BUFFER_FORMAT_UINT32 ? sizeof(uint32_t) : sizeof(uint16_t));
-			ERR_FAIL_COND_V_MSG((rd_geometry.index_offset + rd_geometry.index_count * index_stride) > index_buffer->size, RID(), "The specified index offset and count are outside the range of the index buffer.");
+			ERR_FAIL_COND_V_MSG(!index_buffer->usage.has_flag(RDD::BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT) || !index_buffer->usage.has_flag(RDD::BUFFER_USAGE_DEVICE_ADDRESS_BIT), RID(), "BLAS index buffers require build input and device address usage.");
+			ERR_FAIL_COND_V(!rd_geometry.index_count || rd_geometry.index_offset % index_stride, RID());
+			ERR_FAIL_COND_V_MSG(rd_geometry.index_offset + uint64_t(rd_geometry.index_count) * index_stride > index_buffer->size, RID(), "The specified index offset and count are outside the range of the index buffer.");
 #ifdef DEBUG_ENABLED
-			ERR_FAIL_COND_V_MSG(index_buffer->max_index != 0xFFFFFFFF && index_buffer->max_index >= rd_geometry.vertex_count, RID(), "The index buffer contains an index that is outside the specified vertex range.");
+			ERR_FAIL_COND_V_MSG(rd_geometry.index_count == index_buffer->index_count && index_buffer->max_index != 0xFFFFFFFF && index_buffer->max_index >= rd_geometry.vertex_count, RID(), "The index buffer contains an index that is outside the specified vertex range.");
 #endif
 			rdd_geometry.index_buffer = index_buffer->driver_id;
 			rdd_geometry.index_offset = rd_geometry.index_offset;
@@ -474,6 +522,9 @@ BitField<RDD::BufferUsageBits> RenderingDevice::_creation_to_usage_bits(BitField
 RID RenderingDevice::tlas_create(uint32_t p_max_instance_count, BitField<AccelerationStructureFlagBits> p_flags) {
 	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE) && !has_feature(SUPPORTS_RAY_QUERY), RID(), "The current rendering device has neither raytracing pipeline nor ray query support.");
 
+	const uint64_t instance_size = driver->api_trait_get(RDD::API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE);
+	ERR_FAIL_COND_V(!p_max_instance_count || !instance_size || p_max_instance_count > UINT32_MAX / instance_size, RID());
+
 	AccelerationStructure acceleration_structure;
 	acceleration_structure.type = RDD::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
 	acceleration_structure.driver_id = driver->tlas_create(p_max_instance_count, p_flags);
@@ -502,11 +553,13 @@ Error RenderingDevice::blas_build(RID p_blas) {
 
 	AccelerationStructure *blas = acceleration_structure_owner.get_or_null(p_blas);
 	ERR_FAIL_NULL_V_MSG(blas, ERR_INVALID_PARAMETER, "BLAS argument is not valid.");
+	ERR_FAIL_COND_V(blas->type != RDD::ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, ERR_INVALID_PARAMETER);
 
 	Error err = _acceleration_structure_scratch_buffer_create(blas);
 	ERR_FAIL_COND_V(err != OK, err);
 
 	draw_graph.add_blas_build(blas->driver_id, blas->scratch_buffer, blas->draw_tracker, blas->draw_trackers);
+	blas->scratch_buffer = RDD::BufferID(); // The frame pool, not the BLAS, owns this allocation.
 
 	blas->invalidated = false;
 	_blas_remove_tlas_dependencies(blas, p_blas);
@@ -523,6 +576,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 
 	AccelerationStructure *tlas = acceleration_structure_owner.get_or_null(p_tlas);
 	ERR_FAIL_NULL_V_MSG(tlas, ERR_INVALID_PARAMETER, "TLAS argument is not valid.");
+	ERR_FAIL_COND_V(tlas->type != RDD::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, ERR_INVALID_PARAMETER);
 	ERR_FAIL_COND_V_MSG(p_instances.size() > tlas->max_instance_count, ERR_INVALID_PARAMETER, "Exceeded the maximum amount of instances allowed in the TLAS.");
 
 	Error err = _acceleration_structure_scratch_buffer_create(tlas);
@@ -543,7 +597,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 			instance_buffer.used_size = 0;
 		}
 
-		if (frames_drawn == instance_buffer.frame_used && (instance_buffer.used_size + instance_buffer_used_size) <= instance_buffer_size) {
+		if (frames_drawn == instance_buffer.frame_used && instance_buffer_used_size <= instance_buffer_size - instance_buffer.used_size) {
 			instance_buffer_offset = instance_buffer.used_size;
 			instance_buffer.used_size += instance_buffer_used_size;
 			instance_buffer_index = i;
@@ -566,7 +620,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
 		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		instance_buffer.used_size = instance_buffer_used_size;
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -575,7 +629,11 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 
 	AccelerationStructure::InstanceBuffer &instance_buffer = tlas->instance_buffers[instance_buffer_index];
 
+	// Never expose a previous build if an instance fails validation after unlinking its BLASes.
+	tlas->invalidated = true;
 	_tlas_remove_blas_dependencies(tlas, p_tlas);
+	// Query-only consumers have no hit table, even on a device that also supports pipelines.
+	const bool requires_hit_sbt = !has_feature(SUPPORTS_RAY_QUERY);
 
 	thread_local LocalVector<RDG::ResourceTracker *> draw_trackers;
 	draw_trackers.clear();
@@ -583,6 +641,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 	for (uint32_t i = 0; i < p_instances.size(); i++) {
 		const AccelerationStructureInstance &rd_instance = p_instances[i];
 
+		ERR_FAIL_COND_V_MSG(rd_instance.id > 0xFFFFFF, ERR_INVALID_PARAMETER, "Acceleration structure instance IDs are limited to 24 bits.");
 		RDD::AccelerationStructureInstance rdd_instance;
 		rdd_instance.transform = rd_instance.transform;
 		rdd_instance.id = rd_instance.id;
@@ -591,7 +650,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 		rdd_instance.flags = rd_instance.flags;
 
 		if (rd_instance.blas.is_valid()) {
-			ERR_FAIL_COND_V_MSG(!rd_instance.hit_sbt_range, ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
+			ERR_FAIL_COND_V_MSG(requires_hit_sbt && !rd_instance.hit_sbt_range, ERR_INVALID_PARAMETER, "Instance " + itos(i) + " has an invalid hit shader binding table range.");
 
 			AccelerationStructure *blas = acceleration_structure_owner.get_or_null(rd_instance.blas);
 			ERR_FAIL_NULL_V(blas, ERR_INVALID_PARAMETER);
@@ -691,7 +750,7 @@ void RenderingDevice::_hit_sbt_add_dirty_range(HitShaderBindingTable *p_hit_sbt,
 }
 
 RID RenderingDevice::hit_sbt_create(RID p_raytracing_pipeline, uint32_t p_initial_hit_group_capacity) {
-	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE) && !has_feature(SUPPORTS_RAY_QUERY), RID(), "The current rendering device has neither raytracing pipeline nor ray query support.");
+	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE), RID(), "The current rendering device has no raytracing pipeline support.");
 
 	RaytracingPipeline *raytracing_pipeline = raytracing_pipeline_owner.get_or_null(p_raytracing_pipeline);
 	ERR_FAIL_NULL_V(raytracing_pipeline, RID());
@@ -4969,6 +5028,7 @@ RID RenderingDevice::uniform_set_create(const VectorView<RD::Uniform> &p_uniform
 				RID accel_id = uniform.get_id(0);
 				AccelerationStructure *accel = acceleration_structure_owner.get_or_null(accel_id);
 				ERR_FAIL_NULL_V_MSG(accel, RID(), "Acceleration Structure supplied (binding: " + itos(uniform.binding) + ") is invalid.");
+				ERR_FAIL_COND_V_MSG(accel->type != RDD::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, RID(), "Only a TLAS can be bound as an acceleration structure uniform.");
 
 				if (accel->draw_tracker != nullptr) {
 					draw_trackers.push_back(accel->draw_tracker);
@@ -5376,7 +5436,7 @@ Error RenderingDevice::_raytracing_pipeline_create_sbt_buffer(RDD::RaytracingPip
 }
 
 RID RenderingDevice::raytracing_pipeline_create(Span<PipelineShader> p_raygen_shaders, Span<PipelineShader> p_miss_shaders, Span<HitGroup> p_hit_groups, uint32_t p_max_trace_recursion_depth) {
-	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE) && !has_feature(SUPPORTS_RAY_QUERY), RID(), "The current rendering device has neither raytracing pipeline nor ray query support.");
+	ERR_FAIL_COND_V_MSG(!has_feature(SUPPORTS_RAYTRACING_PIPELINE), RID(), "The current rendering device has no raytracing pipeline support.");
 
 	struct PipelineShaderKey : PipelineShader {
 		ShaderStage shader_stage = {};
@@ -6056,6 +6116,18 @@ void RenderingDevice::draw_list_bind_render_pipeline(DrawListID p_list, RID p_re
 #endif
 }
 
+// BLAS dependencies are weak. A cached uniform set can outlive a BLAS used by its TLAS.
+template <typename Owner>
+static bool _acceleration_structures_ready(const Vector<RID> &p_structures, Owner &p_owner) {
+	for (RID id : p_structures) {
+		const auto *structure = p_owner.get_or_null(id);
+		if (!structure || structure->invalidated) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_uniform_set, uint32_t p_index) {
 	ERR_RENDER_THREAD_GUARD();
 
@@ -6068,6 +6140,7 @@ void RenderingDevice::draw_list_bind_uniform_set(DrawListID p_list, RID p_unifor
 
 	const UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
+	ERR_FAIL_COND_MSG(!_acceleration_structures_ready(uniform_set->acceleration_structures, acceleration_structure_owner), "A bound TLAS is unbuilt or has been invalidated and must be rebuilt.");
 
 	if (p_index > draw_list.state.set_count) {
 		draw_list.state.set_count = p_index;
@@ -6766,15 +6839,7 @@ void RenderingDevice::raytracing_list_bind_uniform_set(RaytracingListID p_list, 
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
-
-#ifdef DEBUG_ENABLED
-	// Validate the acceleration structures.
-	for (RID acceleration_structure_id : uniform_set->acceleration_structures) {
-		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(acceleration_structure_id);
-		ERR_FAIL_NULL(acceleration_structure);
-		ERR_FAIL_COND_MSG(acceleration_structure->invalidated, "Acceleration structure either has not been built yet, or has been invalidated by an operation and needs to be rebuilt.");
-	}
-#endif
+	ERR_FAIL_COND_MSG(!_acceleration_structures_ready(uniform_set->acceleration_structures, acceleration_structure_owner), "A bound TLAS is unbuilt or has been invalidated and must be rebuilt.");
 
 	if (p_index > raytracing_list.state.set_count) {
 		raytracing_list.state.set_count = p_index;
@@ -7044,6 +7109,7 @@ void RenderingDevice::compute_list_bind_uniform_set(ComputeListID p_list, RID p_
 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
+	ERR_FAIL_COND_MSG(!_acceleration_structures_ready(uniform_set->acceleration_structures, acceleration_structure_owner), "A bound TLAS is unbuilt or has been invalidated and must be rebuilt.");
 
 	if (p_index > compute_list.state.set_count) {
 		compute_list.state.set_count = p_index;
@@ -8367,12 +8433,11 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 	while (frames[p_frame].acceleration_structures_to_dispose_of.front()) {
 		AccelerationStructure &acceleration_structure = frames[p_frame].acceleration_structures_to_dispose_of.front()->get();
 
-		driver->acceleration_structure_free(acceleration_structure.driver_id);
-
 		if (acceleration_structure.scratch_buffer) {
-			buffer_memory.sub(driver->buffer_get_allocation_size(acceleration_structure.scratch_buffer));
+			buffer_memory.sub(driver->acceleration_structure_get_scratch_size_bytes(acceleration_structure.driver_id));
 			driver->buffer_free(acceleration_structure.scratch_buffer);
 		}
+		driver->acceleration_structure_free(acceleration_structure.driver_id);
 
 		if (!acceleration_structure.instance_buffers.is_empty()) {
 			uint32_t instance_buffer_size = driver->api_trait_get(RDD::API_TRAIT_ACCELERATION_STRUCTURE_INSTANCE_SIZE) * acceleration_structure.max_instance_count;
@@ -8381,7 +8446,7 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 				driver->buffer_free(instance_buffer.driver_id);
 			}
 
-			buffer_memory.sub(instance_buffer_size * acceleration_structure.instance_buffers.size());
+			buffer_memory.sub(uint64_t(instance_buffer_size) * acceleration_structure.instance_buffers.size());
 		}
 
 		frames[p_frame].acceleration_structures_to_dispose_of.pop_front();
@@ -8502,6 +8567,7 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 	// Erase pending resources.
 	GodotProfileZoneGrouped(_profile_zone, "_free_pending_resources");
 	_free_pending_resources(frame);
+	buffer_memory.sub(_retire_blas_scratch(driver, frame));
 
 	// Advance staging buffers if used.
 	if (upload_staging_buffers.used) {
@@ -9336,6 +9402,7 @@ void RenderingDevice::finalize() {
 
 	// Delete everything the graph has created.
 	draw_graph.finalize();
+	buffer_memory.sub(_retire_blas_scratch(driver, -1));
 
 	// Free all resources.
 	_free_rids(render_pipeline_owner, "Pipeline");

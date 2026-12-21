@@ -259,7 +259,14 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 	mesh->blend_shape_count = p_blend_shape_count;
 }
 
-/// Returns stride
+static constexpr BitField<RD::BufferCreationBits> BLAS_INPUT_FLAGS = RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT | RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT;
+
+// Storage-writable geometry can change on the GPU without a mesh region update.
+static bool _is_blas_surface(RSE::PrimitiveType p_primitive, uint64_t p_format, uint32_t p_blend_shapes) {
+	return p_primitive == RSE::PRIMITIVE_TRIANGLES && (p_format & RSE::ARRAY_FORMAT_VERTEX) && !p_blend_shapes &&
+			!(p_format & (RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FORMAT_BONES | RSE::ARRAY_FORMAT_WEIGHTS | RSE::ARRAY_FLAG_USE_STORAGE_BUFFER));
+}
+
 void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::SurfaceData &p_surface) {
 	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
 	ERR_FAIL_NULL(mesh);
@@ -380,8 +387,13 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
+	const bool compressed = new_surface.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+	const bool rt_input = _is_blas_surface(s->primitive, s->format, mesh->blend_shape_count) && supports_ray_query();
+	const BitField<RD::BufferCreationBits> vertex_flags = rt_input && !compressed ? BLAS_INPUT_FLAGS : as_storage_flag;
+	const BitField<RD::BufferCreationBits> index_flags = rt_input ? BLAS_INPUT_FLAGS : requested_storage_flag;
+
 	if (new_surface.vertex_data.size()) {
-		if (async_gpu) {
+		if (async_gpu || (rt_input && compressed)) {
 			s->vertex_data_cache = new_surface.vertex_data;
 		}
 		// If we have an uncompressed surface that contains normals, but not tangents, we need to differentiate the array
@@ -395,10 +407,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 			Vector<uint8_t> new_vertex_data;
 			new_vertex_data.resize_initialized(new_surface.vertex_data.size() + sizeof(uint16_t) * 2);
 			memcpy(new_vertex_data.ptrw(), new_surface.vertex_data.ptr(), new_surface.vertex_data.size());
-			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_vertex_data.size(), new_vertex_data, as_storage_flag);
+			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_vertex_data.size(), new_vertex_data, vertex_flags);
 			s->vertex_buffer_size = new_vertex_data.size();
 		} else {
-			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.vertex_data.size(), new_surface.vertex_data, as_storage_flag);
+			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.vertex_data.size(), new_surface.vertex_data, vertex_flags);
 			s->vertex_buffer_size = new_surface.vertex_data.size();
 		}
 	}
@@ -428,9 +440,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 		if (async_gpu) {
 			s->index_data_cache = new_surface.index_data;
 		}
-		bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
+		const bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
+		const RD::IndexBufferFormat index_format = is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32;
 
-		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag);
+		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, index_format, new_surface.index_data, false, index_flags);
 		s->index_buffer_size = new_surface.index_data.size();
 		s->index_count = new_surface.index_count;
 		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
@@ -440,7 +453,8 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 
 			for (int i = 0; i < new_surface.lods.size(); i++) {
 				uint32_t indices = new_surface.lods[i].index_data.size() / (is_index_16 ? 2 : 4);
-				s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.lods[i].index_data);
+				const BitField<RD::BufferCreationBits> lod_flags = i == 0 && rt_input ? BLAS_INPUT_FLAGS : BitField<RD::BufferCreationBits>();
+				s->lods[i].index_buffer = RD::get_singleton()->index_buffer_create(indices, index_format, new_surface.lods[i].index_data, false, lod_flags);
 				s->lods[i].index_buffer_size = new_surface.lods[i].index_data.size();
 				s->lods[i].index_array = RD::get_singleton()->index_array_create(s->lods[i].index_buffer, 0, indices);
 				s->lods[i].edge_length = new_surface.lods[i].edge_length;
@@ -535,8 +549,101 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->material_cache.clear();
 }
 
+bool MeshStorage::supports_ray_query() {
+	RD *rd = RD::get_singleton();
+	return rd && rd->has_feature(RD::SUPPORTS_RAY_QUERY) && rd->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
+}
+
+RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface) {
+	if (!supports_ray_query()) {
+		return RID();
+	}
+	Mesh *mesh = mesh_owner.get_or_null(p_mesh);
+	ERR_FAIL_NULL_V(mesh, RID());
+	ERR_FAIL_UNSIGNED_INDEX_V(p_surface, mesh->surface_count, RID());
+	Mesh::Surface &s = *mesh->surfaces[p_surface];
+	if (s.blas.is_valid()) {
+		return s.blas;
+	}
+	if (!_is_blas_surface(s.primitive, s.format, mesh->blend_shape_count) || !s.vertex_count) {
+		return RID();
+	}
+
+	// Keep the material/geometry mapping one-to-one. LOD1 shares the base position
+	// stream, but its topology is no longer authoritative after a base index edit.
+	RD::AccelerationStructureGeometry geometry;
+	geometry.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+	geometry.vertex_buffer = s.vertex_buffer;
+	geometry.vertex_count = s.vertex_count;
+	geometry.vertex_stride = 3 * sizeof(float);
+	geometry.vertex_format = RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	if (s.lod_count && !s.blas_use_base_indices && s.lods[0].index_count && s.lods[0].index_count % 3 == 0) {
+		geometry.index_buffer = s.lods[0].index_buffer;
+		geometry.index_count = s.lods[0].index_count;
+	} else {
+		geometry.index_buffer = s.index_buffer;
+		geometry.index_count = s.index_count;
+	}
+	if ((geometry.index_count ? geometry.index_count : geometry.vertex_count) % 3 != 0) {
+		return RID();
+	}
+
+	// A missing RID is the pending state. Only visible requests consume the shared
+	// frame budget; no queue can retain a removed mesh or a shifted surface index.
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (frame != blas_build_frame) {
+		blas_build_frame = frame;
+		blas_builds = 0;
+	}
+	if (blas_builds >= BLAS_BUILD_BUDGET) {
+		return RID();
+	}
+	blas_builds++;
+
+	RD *rd = RD::get_singleton();
+	if (s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
+		// R16G16B16A16_UNORM: xyz are relative to the surface AABB, w encodes
+		// tangent rotation. Normals follow the entire position stream, not each vertex.
+		ERR_FAIL_COND_V(s.vertex_count > UINT32_MAX / geometry.vertex_stride || s.vertex_data_cache.size() < s.vertex_count * 4 * sizeof(uint16_t), RID());
+		const uint16_t *packed = reinterpret_cast<const uint16_t *>(s.vertex_data_cache.ptr());
+		LocalVector<float> positions;
+		positions.resize(s.vertex_count * 3);
+		for (uint32_t i = 0; i < s.vertex_count; ++i) {
+			for (uint32_t axis = 0; axis < 3; ++axis) {
+				positions[3 * i + axis] = s.aabb.position[axis] + s.aabb.size[axis] * (packed[4 * i + axis] / 65535.0f);
+			}
+		}
+		const uint32_t bytes = positions.size() * sizeof(float);
+		s.blas_positions = rd->vertex_buffer_create(bytes, Span<uint8_t>(reinterpret_cast<const uint8_t *>(positions.ptr()), bytes), BLAS_INPUT_FLAGS);
+		ERR_FAIL_COND_V(s.blas_positions.is_null(), RID());
+		geometry.vertex_buffer = s.blas_positions;
+	}
+
+	s.blas = rd->blas_create(Span<RD::AccelerationStructureGeometry>(&geometry, 1), RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	if (s.blas.is_null() || rd->blas_build(s.blas) != OK) {
+		_mesh_surface_free_blas(s);
+		ERR_FAIL_V_MSG(RID(), "Could not build mesh surface BLAS.");
+	}
+	return s.blas;
+}
+
+void MeshStorage::_mesh_surface_free_blas(Mesh::Surface &p_surface) {
+	// Free before any input buffer: RD owns the strong buffer -> BLAS dependency
+	// and invalidates weak TLAS links when the BLAS is retired.
+	if (p_surface.blas.is_valid()) {
+		RD::get_singleton()->free_rid(p_surface.blas);
+		p_surface.blas = RID();
+		blas_invalidation++;
+	}
+	if (p_surface.blas_positions.is_valid()) {
+		RD::get_singleton()->free_rid(p_surface.blas_positions);
+		p_surface.blas_positions = RID();
+	}
+}
+
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	Mesh::Surface &s = *p_mesh->surfaces[p_surface];
+	_mesh_surface_free_blas(s);
 
 	if (s.vertex_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.vertex_buffer); // Clears arrays as dependency automatically, including all versions.
@@ -605,6 +712,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 		memcpy(s.vertex_data_cache.ptrw() + p_offset, r, copy_bytes);
 	}
 
+	_mesh_surface_free_blas(s);
 	RD::get_singleton()->buffer_update(s.vertex_buffer, p_offset, data_size, r);
 }
 
@@ -662,6 +770,8 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 		memcpy(s.index_data_cache.ptrw() + p_offset, r, copy_bytes);
 	}
 
+	_mesh_surface_free_blas(s);
+	s.blas_use_base_indices = true;
 	RD::get_singleton()->buffer_update(s.index_buffer, p_offset, data_size, r);
 }
 
@@ -1671,6 +1781,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 
 	//print_line("allocate, elements: " + itos(p_instances) + " 2D: " + itos(p_transform_format == RSE::MULTIMESH_TRANSFORM_2D) + " colors " + itos(multimesh->uses_colors) + " data " + itos(multimesh->uses_custom_data) + " stride " + itos(multimesh->stride_cache) + " total size " + itos(multimesh->stride_cache * multimesh->instances));
 	multimesh->data_cache = Vector<float>();
+	multimesh->rt_bulk_data.clear();
 	multimesh->aabb = AABB();
 	multimesh->aabb_dirty = false;
 	multimesh->visible_instances = MIN(multimesh->visible_instances, multimesh->instances);
@@ -1801,6 +1912,7 @@ void MeshStorage::_multimesh_make_local(MultiMesh *multimesh) const {
 	if (multimesh->motion_vectors_enabled) {
 		buffer_size *= 2;
 	}
+	multimesh->rt_bulk_data.clear();
 	multimesh->data_cache.resize(buffer_size);
 	{
 		float *w = multimesh->data_cache.ptrw();
@@ -1905,6 +2017,14 @@ void MeshStorage::_multimesh_mark_all_dirty(MultiMesh *multimesh, bool p_data, b
 	}
 }
 
+static Transform3D _multimesh_read_transform(const float *p_data) {
+	return Transform3D(
+			p_data[0], p_data[1], p_data[2],
+			p_data[4], p_data[5], p_data[6],
+			p_data[8], p_data[9], p_data[10],
+			p_data[3], p_data[7], p_data[11]);
+}
+
 void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p_data, int p_instances) {
 	ERR_FAIL_COND(multimesh->mesh.is_null());
 	if (multimesh->custom_aabb != AABB()) {
@@ -1917,19 +2037,7 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
 		Transform3D t;
 
 		if (multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D) {
-			t.basis.rows[0][0] = data[0];
-			t.basis.rows[0][1] = data[1];
-			t.basis.rows[0][2] = data[2];
-			t.origin.x = data[3];
-			t.basis.rows[1][0] = data[4];
-			t.basis.rows[1][1] = data[5];
-			t.basis.rows[1][2] = data[6];
-			t.origin.y = data[7];
-			t.basis.rows[2][0] = data[8];
-			t.basis.rows[2][1] = data[9];
-			t.basis.rows[2][2] = data[10];
-			t.origin.z = data[11];
-
+			t = _multimesh_read_transform(data);
 		} else {
 			t.basis.rows[0][0] = data[0];
 			t.basis.rows[0][1] = data[1];
@@ -2105,27 +2213,33 @@ Transform3D MeshStorage::_multimesh_instance_get_transform(RID p_multimesh, int 
 
 	_multimesh_make_local(multimesh);
 
-	Transform3D t;
-	{
-		const float *r = multimesh->data_cache.ptr();
+	return _multimesh_read_transform(multimesh->data_cache.ptr() + (multimesh->motion_vectors_current_offset + p_index) * multimesh->stride_cache);
+}
 
-		const float *dataptr = r + (multimesh->motion_vectors_current_offset + p_index) * multimesh->stride_cache;
-
-		t.basis.rows[0][0] = dataptr[0];
-		t.basis.rows[0][1] = dataptr[1];
-		t.basis.rows[0][2] = dataptr[2];
-		t.origin.x = dataptr[3];
-		t.basis.rows[1][0] = dataptr[4];
-		t.basis.rows[1][1] = dataptr[5];
-		t.basis.rows[1][2] = dataptr[6];
-		t.origin.y = dataptr[7];
-		t.basis.rows[2][0] = dataptr[8];
-		t.basis.rows[2][1] = dataptr[9];
-		t.basis.rows[2][2] = dataptr[10];
-		t.origin.z = dataptr[11];
+bool MeshStorage::multimesh_get_rt_instance(RID p_multimesh, uint32_t p_index, Transform3D &r_transform, Color &r_tint) const {
+	const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, false);
+	ERR_FAIL_UNSIGNED_INDEX_V(p_index, uint32_t(multimesh->instances), false);
+	// Indirect draws have no authoritative CPU transform/count snapshot.
+	if (multimesh->indirect || multimesh->xform_format != RSE::MULTIMESH_TRANSFORM_3D) {
+		return false;
 	}
-
-	return t;
+	const float *data = multimesh->rt_bulk_data.ptr();
+	if (!multimesh->data_cache.is_empty()) {
+		data = multimesh->data_cache.ptr() + multimesh->motion_vectors_current_offset * multimesh->stride_cache;
+	}
+	if (!data) {
+		return false;
+	}
+	data += p_index * multimesh->stride_cache;
+	r_transform = _multimesh_read_transform(data);
+	if (multimesh->uses_colors) {
+		const float *color = data + multimesh->color_offset_cache;
+		r_tint = Color(color[0], color[1], color[2], color[3]);
+	} else {
+		r_tint = Color(1, 1, 1);
+	}
+	return true;
 }
 
 Transform2D MeshStorage::_multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const {
@@ -2223,6 +2337,11 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	{
 		if (RD::get_singleton()->get_driver_trait(RDD::API_TRAIT_ASYNC_GPU_COMPLETION) && multimesh->data_cache.is_empty()) {
 			_multimesh_make_local(multimesh);
+		}
+		// Keep the current CPU upload without opting bulk-only MultiMeshes into the
+		// dirty-region upload path. TLAS gathering must never stall for GPU readback.
+		if (multimesh->data_cache.is_empty() && !multimesh->indirect && multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D && supports_ray_query()) {
+			multimesh->rt_bulk_data = p_buffer;
 		}
 		const float *r = p_buffer.ptr();
 		RD::get_singleton()->buffer_update(multimesh->buffer, multimesh->motion_vectors_current_offset * multimesh->stride_cache * sizeof(float), p_buffer.size() * sizeof(float), r);
