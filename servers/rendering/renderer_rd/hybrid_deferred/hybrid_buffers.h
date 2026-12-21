@@ -75,6 +75,7 @@ public:
 		RID geometry;
 		RID placement;
 		RID probe_batches;
+		RID probe_guide; // Four RGBA8 rows of log luminance per anchor.
 		RID signal[2]; // Diffuse, glossy.
 		RID broad; // Premultiplied local lobe, accumulated with diffuse.
 		RID moments[2];

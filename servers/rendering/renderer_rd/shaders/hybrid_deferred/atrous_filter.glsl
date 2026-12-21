@@ -27,6 +27,7 @@ layout(push_constant, std430) uniform Params {
 // wider cross stencils have little or no reuse within an 8x8 group.
 const int TILE_RADIUS = 4;
 const int TILE_EDGE = 8 + 2 * TILE_RADIUS;
+shared uint need_geometry;
 shared uvec4 surfaces[TILE_EDGE * TILE_EDGE];
 #endif
 
@@ -45,13 +46,34 @@ void main() {
 	int pitch = 8 + 2 * radius;
 	ivec2 local = ivec2(gl_LocalInvocationID.xy) + radius;
 	int center_index = local.y * pitch + local.x;
-	// The step is uniform; clipped lanes must also participate before returning.
+	vec4 statistics = texelFetch(moments, min(sig_pixel, size - 1), 0);
+	float variance = max(0.0, statistics.y - statistics.x * statistics.x);
+	// Fade out only wide stencils. The variance of FP16 log moments has
+	// a rounding floor proportional to the second moment. Cap it for HDR.
+	if (radius > 1) {
+		float limit = clamp(statistics.y * 0.002, 0.0005, 0.0025);
+		variance *= 1.0 - statistics.w * (1.0 - smoothstep(limit, limit * 2.0, variance));
+	}
+	// The vote controls halo traffic only, never which pixels are filtered.
+	// Clipped lanes also participate in every workgroup barrier.
+	if (tiled && radius > 1) {
+		if (gl_LocalInvocationIndex == 0u) {
+			need_geometry = 0u;
+		}
+		barrier();
+		if (variance > 0.0) {
+			atomicOr(need_geometry, 1u);
+		}
+		barrier();
+	}
 	if (tiled) {
-		ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - radius;
-		for (int i = int(gl_LocalInvocationIndex); i < pitch * pitch; i += 64) {
-			ivec2 coord = origin + ivec2(i % pitch, i / pitch);
-			if (all(lessThan(uvec2(coord), uvec2(size)))) {
-				surfaces[i] = texelFetch(geometry, coord * scale, 0);
+		if (radius == 1 || need_geometry != 0u) {
+			ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - radius;
+			for (int i = int(gl_LocalInvocationIndex); i < pitch * pitch; i += 64) {
+				ivec2 coord = origin + ivec2(i % pitch, i / pitch);
+				if (all(lessThan(uvec2(coord), uvec2(size)))) {
+					surfaces[i] = texelFetch(geometry, coord * scale, 0);
+				}
 			}
 		}
 		barrier();
@@ -63,11 +85,7 @@ void main() {
 	ivec2 pixel = min(sig_pixel * scale, full_size - 1);
 #ifdef MODE_SPECULAR
 	uvec4 surface = texelFetch(geometry, pixel, 0);
-#else
-	uvec4 surface = tiled ? surfaces[center_index] : texelFetch(geometry, pixel, 0);
-#endif
 	float roughness = gi_roughness(surface);
-#ifdef MODE_SPECULAR
 	if (!gi_valid(surface) || gi_broad_weight(roughness) >= 1.0) {
 		return;
 	}
@@ -76,25 +94,22 @@ void main() {
 #ifdef MODE_SPECULAR
 	bool filter_pixel = roughness > GI_MIRROR_ROUGHNESS &&
 			float(params.step_size) <= mix(1.0, 8.0, gi_broad_weight(roughness));
-#else
-	vec4 broad = texelFetch(broad_in, sig_pixel, 0);
-	// An unsupported center is not a measurement of black. Only the first
-	// (adjacent) stencil may fill it; wider steps must not jump an occluder.
-	bool filter_pixel = center.a > 0.0 || params.step_size == 1;
-#endif
-	if (!gi_valid(surface) || !filter_pixel) {
+	if (!filter_pixel) {
 		imageStore(signal_out, sig_pixel, center);
-#ifndef MODE_SPECULAR
-		imageStore(broad_out, sig_pixel, broad);
-#endif
 		return;
 	}
 	vec4 statistics = texelFetch(moments, sig_pixel, 0);
 	float variance = max(0.0, statistics.y - statistics.x * statistics.x);
-#ifndef MODE_SPECULAR
-	// Every off-center weight in a wider diffuse pass contains variance.
-	// A converged center can skip the entire stencil, not the first pass.
-	if (params.step_size > 1 && variance == 0.0) {
+#else
+	vec4 broad = texelFetch(broad_in, sig_pixel, 0);
+	// The adjacent pass still repairs holes. Wider taps cannot fill them.
+	if (radius > 1 && (variance == 0.0 || center.a <= 0.0)) {
+		imageStore(signal_out, sig_pixel, center);
+		imageStore(broad_out, sig_pixel, broad);
+		return;
+	}
+	uvec4 surface = tiled ? surfaces[center_index] : texelFetch(geometry, pixel, 0);
+	if (!gi_valid(surface)) {
 		imageStore(signal_out, sig_pixel, center);
 		imageStore(broad_out, sig_pixel, broad);
 		return;

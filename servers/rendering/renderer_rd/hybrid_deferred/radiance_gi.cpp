@@ -63,9 +63,8 @@ struct RadianceGI::Kernels {
 		HIZ_MIP_4,
 		CAPTURE,
 		PLACE,
-		TRACE_LOW,
-		TRACE_MEDIUM,
-		TRACE_HIGH,
+		TRACE_16,
+		TRACE_32,
 		FILTER,
 		INTEGRATE_LINEAR,
 		INTEGRATE_SPLINE,
@@ -184,14 +183,14 @@ void RadianceGI::init(bool p_sky_array) {
 	const String specular = "\n#define MODE_SPECULAR\n";
 	k.hiz.initialize(Vector<String>{ "", ms, vr, vr + ms, "\n#define MIP_COUNT 1\n", "\n#define MIP_COUNT 2\n", "\n#define MIP_COUNT 3\n", "\n#define MIP_COUNT 4\n", "\n#define MODE_CAPTURE\n" });
 	k.place.initialize(Vector<String>{ "" });
-	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAYS_16\n", "\n#define PROBE_RAYS_32\n", "\n#define PROBE_RAYS_64\n" }, sky + "\n#define PROBE_BATCHES " + itos(HybridBuffers::PROBE_BATCHES) + "\n");
+	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAY_COUNT 16u\n", "\n#define PROBE_RAY_COUNT 32u\n" }, sky + "\n#define PROBE_BATCHES " + itos(HybridBuffers::PROBE_BATCHES) + "\n");
 	k.filter.initialize(Vector<String>{ "" });
 	k.integrate.initialize(Vector<String>{ "\n#define LINEAR_GATHER\n", "", "\n#define RECOVER_RECEIVERS\n" }, sky);
 	k.classify.initialize(Vector<String>{ "", "\n#define COMPOSE_GLOSSY\n" });
 	k.reflect.initialize(Vector<String>{ "", ms, vr, vr + ms }, sky);
 	k.temporal.initialize(Vector<String>{ "", specular });
 	k.atrous.initialize(Vector<String>{ "", specular });
-	const int variant_counts[] = { 9, 1, 3, 1, 3, 2, 4, 2, 2 };
+	const int variant_counts[] = { 9, 1, 2, 1, 3, 2, 4, 2, 2 };
 	uint32_t slot = 0;
 	for (uint32_t i = 0; i < 9; ++i) {
 		k.versions[i] = k.programs[i]->version_create();
@@ -343,7 +342,8 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	// The filter stages both layers of an 8x4 block and its one-site halo.
 	const Size2i probe_groups((eye.probe_tiles.x + 7) / 8, (eye.probe_tiles.y + 3) / 4);
 	const uint32_t level = quality();
-	const uint32_t trace_pass = Kernels::TRACE_LOW + level;
+	// Low and Medium share the ray budget; Medium retains the spline gather.
+	const uint32_t trace_pass = level == 2 ? Kernels::TRACE_32 : Kernels::TRACE_16;
 	const RID trace_set = cache_set(trace_pass);
 	const RID reflection_set = cache_set(Kernels::REFLECT + source_variant);
 	const auto storage = [](uint32_t p_binding, RID p_rid) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid); };
@@ -351,7 +351,8 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	if (trace_set.is_null() || reflection_set.is_null() ||
 			!k.dispatch(Kernels::PLACE, eye.probe_tiles, { ubo, texture(1, current.geometry), image(2, current.placement), storage(3, eye.probe_list), storage(4, eye.probe_indirect) }) ||
 			!k.dispatch_indirect(trace_pass, eye.probe_indirect, { ubo, depth, geometry, velocity, previous_geometry, previous_radiance,
-					texture(6, current.placement), image(7, current.probe_batches), storage(8, eye.probe_list), texture(9, previous.placement), texture(10, previous.probe_batches) }, nullptr, 0, trace_set)) {
+					texture(6, current.placement), image(7, current.probe_batches), storage(8, eye.probe_list), texture(9, previous.placement), texture(10, previous.probe_batches),
+					texture(11, previous.probe_guide), image(12, current.probe_guide) }, nullptr, 0, trace_set)) {
 		return false;
 	}
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Filter+Integrate");

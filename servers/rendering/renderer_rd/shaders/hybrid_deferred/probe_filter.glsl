@@ -53,7 +53,8 @@ void main() {
 	for (int i = 0; i < 8; ++i) {
 		sh[i] = read_band(i, index);
 	}
-	sh[1].a = sh[2].a = sh[3].a = 0.0; // Discard batch count and phase.
+	float resolved = sh[3].a;
+	sh[1].a = sh[2].a = sh[3].a = 0.0; // Discard batch metadata.
 	float total_w = 1.0;
 
 	for (int dy = -1; dy <= 1; ++dy) {
@@ -88,6 +89,7 @@ void main() {
 					vec4 l1y = read_band(field * 4 + 2, tap);
 					vec4 l1z = read_band(field * 4 + 3, tap);
 					if (field == 0) {
+						resolved += w * l1z.a;
 						l1x.a = l1y.a = l1z.a = 0.0;
 					}
 					sh[field * 4] += probe_evaluate(l0, l1x, l1y, l1z, n - nn) * w;
@@ -102,11 +104,13 @@ void main() {
 	float inv_w = 1.0 / total_w;
 	// Impute only blocked, unmeasured mass from the conditional mean of
 	// measured hits on compatible planes. Never renormalize the visible sky.
-	float missing = min(sh[0].a, max(0.0, total_w - sh[4].a));
+	// Clipping to the remaining spatial weight would bias high-MIS-mass
+	// batches downwards. Coverage is bounded at the receiver instead.
+	float missing = sh[0].a;
 	if (sh[4].a > 0.0) {
 		sh[4].rgb += sh[4].rgb * (missing / sh[4].a);
 	}
-	sh[0].a = float(sh[4].a > 0.0 || missing < total_w);
+	sh[0].a = float(resolved > 0.0);
 	sh[4].a += missing;
 	for (int i = 0; i < 8; ++i) {
 		ivec2 at = tile.xy + ivec2(0, (i / 4) * grid_size.y);

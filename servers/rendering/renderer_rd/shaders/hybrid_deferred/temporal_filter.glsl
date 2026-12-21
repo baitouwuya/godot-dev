@@ -64,7 +64,6 @@ void main() {
 		imageStore(next_broad, sig_pixel, vec4(0.0));
 		return;
 	}
-	const float hit_dist = 0.0;
 	vec4 broad = texelFetch(current_broad, sig_pixel, 0);
 	vec4 history_broad = vec4(0.0);
 #endif
@@ -150,6 +149,7 @@ void main() {
 	// of confidence on a gap so stale lighting cannot persist indefinitely.
 	if (signal.a <= 0.0) {
 		old.z = max(old.z - 1.0, 0.0);
+		old.w = 0.0; // Missing support is not a settled measurement.
 		imageStore(next_signal, sig_pixel, old.z > 0.0 ? history_signal : vec4(0.0));
 		imageStore(next_broad, sig_pixel, old.z > 0.0 ? history_broad : vec4(0.0));
 		imageStore(next_moments, sig_pixel, old);
@@ -226,6 +226,12 @@ void main() {
 		// 1/13 new light while panning, even with fully matching coverage.
 		old.z = min(old.z, 12.0);
 	}
+	// Diffuse has no hit distance. Use moments.w for confidence in both
+	// signals before blending; the wide wavelets also test log variance.
+	float delta = max(abs(difference), abs(gi_signal_luma(broad) - gi_signal_luma(history_broad)));
+	delta = max(delta, 1.0 - visibility_agreement);
+	float settled = !gi_dynamic(surface) && stationary && gi.settings.z == 1.0 ?
+			smoothstep(8.0, 12.0, old.z) * (1.0 - smoothstep(0.015, 0.03, delta)) : 0.0;
 #endif
 	float weight = old.z / (old.z + 1.0);
 	if (count > 1.0 && history_signal.a > 0.0) {
@@ -261,8 +267,11 @@ void main() {
 		signal = mix(signal, history_signal, weight);
 	}
 	imageStore(next_signal, sig_pixel, signal);
-#ifndef MODE_SPECULAR
+	float confidence = min(1.0 / (1.0 - weight), 32.0);
+#ifdef MODE_SPECULAR
+	imageStore(next_moments, sig_pixel, vec4(moments, confidence, hit_dist));
+#else
 	imageStore(next_broad, sig_pixel, mix(broad, history_broad, weight));
+	imageStore(next_moments, sig_pixel, vec4(moments, confidence, settled));
 #endif
-	imageStore(next_moments, sig_pixel, vec4(moments, min(1.0 / (1.0 - weight), 32.0), hit_dist));
 }

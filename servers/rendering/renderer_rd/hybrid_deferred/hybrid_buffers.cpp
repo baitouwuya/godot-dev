@@ -263,6 +263,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 		// Reprojection can follow an anchor into another tile or layer. Never
 		// race a neighboring workgroup overwriting the previous frame's ring.
 		history.probe_batches = texture(sig_prefix, "probe_batches_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, atlas, 8);
+		history.probe_guide = texture(sig_prefix, "probe_guide_" + index, RD::DATA_FORMAT_R8G8B8A8_UNORM, probe_tiles, 8);
 		history.broad = texture(sig_prefix, "broad_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
 		view.raw[i] = texture(sig_prefix, "raw_" + index, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, target_signal_size);
 		for (uint32_t j = 0; j < 2; ++j) {
@@ -273,7 +274,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 				return false;
 			}
 		}
-		if (view.raw[i].is_null() || history.placement.is_null() || history.probe_batches.is_null() || history.broad.is_null()) {
+		if (view.raw[i].is_null() || history.placement.is_null() || history.probe_batches.is_null() || history.probe_guide.is_null() || history.broad.is_null()) {
 			return false;
 		}
 	}
