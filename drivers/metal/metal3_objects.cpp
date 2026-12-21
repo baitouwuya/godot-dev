@@ -275,12 +275,8 @@ void MDCommandBuffer::pipeline_barrier(BitField<RDD::PipelineStageBits> p_src_st
 		VectorView<RDD::BufferBarrier> p_buffer_barriers,
 		VectorView<RDD::TextureBarrier> p_texture_barriers,
 		VectorView<RDD::AccelerationStructureBarrier> p_acceleration_structure_barriers) {
-	// Ordering between levels, including BLAS/TLAS build and ray query hazards,
-	// is carried by the level fences driven by command_group_end. The only live
-	// caller for Metal is the render graph's _group_barriers_for_render_commands;
-	// the transfer-worker calls in rendering_device.cpp are gated on
-	// API_TRAIT_TEXTURES_REQUIRE_LAYOUT_TRANSITIONS, which Metal returns false
-	// for, and RenderingDevice exposes no public barrier API.
+	// The graph uses command groups instead of per-resource barriers. Transfer
+	// workers do not need layout transitions on Metal either.
 	DEV_ASSERT(!(render.encoder || compute.encoder || blit.encoder || inline_render.encoder));
 }
 
@@ -1609,6 +1605,19 @@ void MDCommandBuffer::compute_begin_pass() {
 	}
 }
 
+void MDCommandBuffer::compute_next_list(bool p_barrier) {
+	DEV_ASSERT(type == MDCommandBufferStateType::Compute && compute.encoder && sync_mode == RDM::SyncMode::Barriers);
+	if (p_barrier) {
+		compute.encoder->memoryBarrier(MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
+	}
+
+	// Logical lists never inherit descriptors or push constants. Keep the actual
+	// encoder bindings cached, including a pipeline not yet applied by a dispatch.
+	compute.reset_bindings();
+	push_constant_binding = MetalPushConstantBinding();
+	push_constant_data_len = 0;
+}
+
 void MDCommandBuffer::compute_end_pass() {
 	if (type == MDCommandBufferStateType::Compute) {
 		_end_compute_dispatch();
@@ -1617,11 +1626,7 @@ void MDCommandBuffer::compute_end_pass() {
 
 void MDCommandBuffer::_compute_set_dirty_state() {
 	if (compute.dirty.has_flag(ComputeState::DIRTY_PIPELINE)) {
-		if (!compute.encoder) {
-			compute.encoder = NS::RetainPtr(command_buffer()->computeCommandEncoder(MTL::DispatchTypeConcurrent));
-			_encode_residency(compute.encoder.get());
-			_fence_wait(compute.encoder.get());
-		}
+		DEV_ASSERT(compute.encoder);
 		compute.encoder->setComputePipelineState(compute.pipeline->state.get());
 	}
 
@@ -1674,14 +1679,12 @@ void MDCommandBuffer::_compute_bind_uniform_sets() {
 	}
 }
 
-void MDCommandBuffer::ComputeState::reset() {
-	pipeline = nullptr;
-	encoder.reset();
-	dirty = DIRTY_NONE;
+void MDCommandBuffer::ComputeState::reset_bindings() {
+	dirty.clear_flag(DIRTY_UNIFORMS);
+	dirty.clear_flag(DIRTY_PUSH);
 	uniform_sets.clear();
 	dynamic_offsets = 0;
 	uniform_set_mask = 0;
-	resource_tracker.reset();
 }
 
 void MDCommandBuffer::compute_bind_uniform_sets(VectorView<RDD::UniformSetID> p_uniform_sets, RDD::ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) {
@@ -1756,7 +1759,10 @@ void MDCommandBuffer::_end_compute_dispatch() {
 	_pop_active_encoder_labels();
 	_fence_update(compute.encoder.get());
 	compute.end_encoding();
-	compute.reset();
+	compute.reset_bindings();
+	compute.pipeline = nullptr;
+	compute.dirty.clear();
+	compute.resource_tracker.reset();
 	reset();
 }
 
@@ -2088,8 +2094,10 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 	DEV_ASSERT(p_shader->uses_argument_buffers);
 	DEV_ASSERT(compute.encoder);
 
-	MTL::ComputeCommandEncoder *enc = compute.encoder.get();
-	compute.resource_tracker.merge_from(p_set->usage_to_resources);
+	DirectEncoder enc(compute.encoder.get(), binding_cache, DirectEncoder::COMPUTE);
+	if (sync_mode == RDM::SyncMode::HazardTracking) {
+		compute.resource_tracker.merge_from(p_set->usage_to_resources);
+	}
 
 	const UniformSet &shader_set = p_shader->sets[p_set_index];
 	if (!shader_set.active_stages.has_flag(RDD::SHADER_STAGE_COMPUTE_BIT)) {
@@ -2124,9 +2132,9 @@ void MDCommandBuffer::_bind_uniforms_argument_buffers_compute(MDUniformSet *p_se
 			*(uint64_t *)(ptr + idx.buffer) = gpu_address;
 		}
 
-		enc->setBuffer(alloc.buffer, alloc.offset, p_set_index);
+		enc.set(alloc.buffer, alloc.offset, p_set_index);
 	} else {
-		enc->setBuffer(p_set->arg_buffer.buffer.get(), 0, p_set_index);
+		enc.set(p_set->arg_buffer.buffer.get(), 0, p_set_index);
 	}
 }
 

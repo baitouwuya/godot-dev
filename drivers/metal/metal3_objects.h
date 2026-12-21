@@ -533,7 +533,7 @@ public:
 		// Bit mask of the uniform sets that are dirty, to prevent redundant binding.
 		uint64_t uniform_set_mask = 0;
 
-		_FORCE_INLINE_ void reset();
+		_FORCE_INLINE_ void reset_bindings();
 		void end_encoding();
 
 		_FORCE_INLINE_ void mark_uniforms_dirty() {
@@ -613,6 +613,7 @@ public:
 #pragma mark - Compute Commands
 
 	void compute_begin_pass() override;
+	void compute_next_list(bool p_barrier);
 	void compute_end_pass() override;
 	void compute_bind_uniform_sets(VectorView<RDD::UniformSetID> p_uniform_sets, RDD::ShaderID p_shader, uint32_t p_first_set_index, uint32_t p_set_count, uint32_t p_dynamic_offsets) override;
 	void compute_dispatch(uint32_t p_x_groups, uint32_t p_y_groups, uint32_t p_z_groups) override;

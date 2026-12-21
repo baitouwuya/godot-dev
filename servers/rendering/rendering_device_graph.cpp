@@ -39,7 +39,8 @@
 #define PRINT_DRAW_LIST_STATS 0
 
 RenderingDeviceGraph::RenderingDeviceGraph() {
-	driver_honors_barriers = false;
+	driver_uses_pipeline_barriers = false;
+	driver_uses_group_barriers = false;
 	driver_buffer_clears_with_copy_engine = false;
 	driver_texture_clears_with_copy_engine = false;
 	driver_buffers_require_transitions = false;
@@ -286,12 +287,18 @@ int32_t RenderingDeviceGraph::_add_to_command_list(int32_t p_command_index, int3
 	return next_index;
 }
 
-void RenderingDeviceGraph::_add_adjacent_command(int32_t p_previous_command_index, int32_t p_command_index, RecordedCommand *r_command) {
+void RenderingDeviceGraph::_add_dependency(int32_t p_previous_command_index, int32_t p_command_index, RecordedCommand *r_command) {
+	// Every dependency points from a previously recorded command to the one being
+	// recorded. Its level is final, so compute the longest path as we add edges
+	// instead of storing and topologically sorting the same DAG again at replay.
+	DEV_ASSERT(p_previous_command_index >= 0 && p_previous_command_index < p_command_index);
 	const uint32_t previous_command_data_offset = command_data_offsets[p_previous_command_index];
 	RecordedCommand &previous_command = *reinterpret_cast<RecordedCommand *>(&command_data[previous_command_data_offset]);
-	previous_command.adjacent_command_list_index = _add_to_command_list(p_command_index, previous_command.adjacent_command_list_index);
-	previous_command.next_stages = previous_command.next_stages | r_command->self_stages;
-	r_command->previous_stages = r_command->previous_stages | previous_command.self_stages;
+	r_command->level = MAX(r_command->level, previous_command.level + 1);
+	if (driver_uses_pipeline_barriers) {
+		previous_command.next_stages = previous_command.next_stages | r_command->self_stages;
+		r_command->previous_stages = r_command->previous_stages | previous_command.self_stages;
+	}
 }
 
 int32_t RenderingDeviceGraph::_add_to_slice_read_list(int32_t p_command_index, Rect2i p_subresources, int32_t p_list_index) {
@@ -401,31 +408,31 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 	}
 
 	if (r_command->type == RecordedCommand::TYPE_CAPTURE_TIMESTAMP) {
-		// All previous commands starting from the previous timestamp should be adjacent to this command.
+		// Wait for every command since the previous timestamp, including the timestamp itself.
 		int32_t start_command_index = uint32_t(MAX(command_timestamp_index, 0));
 		for (int32_t i = start_command_index; i < p_command_index; i++) {
-			_add_adjacent_command(i, p_command_index, r_command);
+			_add_dependency(i, p_command_index, r_command);
 		}
 
 		// Make this command the new active timestamp command.
 		command_timestamp_index = p_command_index;
 	} else if (command_timestamp_index >= 0) {
-		// Timestamp command should be adjacent to this command.
-		_add_adjacent_command(command_timestamp_index, p_command_index, r_command);
+		// No later command can move before the active timestamp.
+		_add_dependency(command_timestamp_index, p_command_index, r_command);
 	}
 
 	if (command_synchronization_pending) {
-		// All previous commands should be adjacent to this command.
+		// Wait for all commands since the previous synchronization.
 		int32_t start_command_index = uint32_t(MAX(command_synchronization_index, 0));
 		for (int32_t i = start_command_index; i < p_command_index; i++) {
-			_add_adjacent_command(i, p_command_index, r_command);
+			_add_dependency(i, p_command_index, r_command);
 		}
 
 		command_synchronization_index = p_command_index;
 		command_synchronization_pending = false;
 	} else if (command_synchronization_index >= 0) {
-		// Synchronization command should be adjacent to this command.
-		_add_adjacent_command(command_synchronization_index, p_command_index, r_command);
+		// Keep subsequent commands after this synchronization.
+		_add_dependency(command_synchronization_index, p_command_index, r_command);
 	}
 
 	for (uint32_t i = 0; i < p_resource_count; i++) {
@@ -607,7 +614,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 		ResourceTracker *search_tracker = resource_has_parent ? resource_tracker->parent : resource_tracker;
 		bool different_usage = resource_tracker->usage != new_resource_usage;
 		bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0);
-		if (different_usage || write_usage_after_write) {
+		if (driver_uses_pipeline_barriers && (different_usage || write_usage_after_write)) {
 			// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 			if (resource_tracker->texture_driver_id.id != 0) {
 				if (resource_tracker->usage_access.is_empty()) {
@@ -646,17 +653,19 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			search_tracker->previous_frame_stages.clear();
 		}
 
+		bool compute_read_transition = false;
 		if (different_usage) {
-			// Even if the usage of the resource isn't a write usage explicitly, a different usage implies a transition and it should therefore be considered a write.
-			// However, this is not necessary if the driver does not consider different usages as different states (e.g. no image layouts).
-			write_usage = write_usage || (driver_textures_require_layout_transitions && bool(resource_tracker->texture_driver_id)) || driver_buffers_require_transitions;
+			// Transitions must wait for prior readers, even when the new usage is read-only.
+			const bool layout_transition = driver_textures_require_layout_transitions && resource_tracker->texture_driver_id;
+			compute_read_transition = layout_transition && driver_uses_pipeline_barriers && !write_usage && r_command->type == RecordedCommand::TYPE_COMPUTE_LIST;
+			write_usage = write_usage || layout_transition || driver_buffers_require_transitions;
 			resource_tracker->usage = new_resource_usage;
 		}
 
 		bool write_usage_has_partial_coverage = !different_usage && _check_command_partial_coverage(resource_tracker, p_command_index);
 		if (search_tracker->write_command_or_list_index >= 0) {
 			if (search_tracker->write_command_list_enabled) {
-				// Make this command adjacent to any commands that wrote to this resource and intersect with the slice if it applies.
+				// Depend on all previous writes intersecting this slice.
 				// For buffers or textures that never use slices, this list will only be one element long at most.
 				int32_t previous_write_list_index = -1;
 				int32_t write_list_index = search_tracker->write_command_or_list_index;
@@ -667,9 +676,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 							ERR_FAIL_COND_MSG(!resource_has_parent, "Command can't have itself as a dependency.");
 						} else if (!write_list_node.partial_coverage || _check_command_intersection(resource_tracker, write_list_node.command_index, p_command_index)) {
 							_check_discardable_attachment_dependency(search_tracker, write_list_node.command_index, p_command_index);
-
-							// Command is dependent on this command. Add this command to the adjacency list of the write command.
-							_add_adjacent_command(write_list_node.command_index, p_command_index, r_command);
+							_add_dependency(write_list_node.command_index, p_command_index, r_command);
 
 							if (resource_has_parent && write_usage && search_tracker_rect.encloses(write_list_node.subresources) && !write_usage_has_partial_coverage) {
 								// Eliminate redundant writes from the list.
@@ -693,9 +700,16 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 				// The index is just the latest command index that wrote to the resource.
 				if (search_tracker->write_command_or_list_index == p_command_index) {
 					ERR_FAIL_MSG("Command can't have itself as a dependency.");
+				} else if (search_tracker->write_is_compute_read_transition && !resource_has_parent && !write_usage && r_command->type == RecordedCommand::TYPE_COMPUTE_LIST) {
+					// A layout transition is a write for scheduling, but it runs *before*
+					// the level. Whole-texture compute readers in that same layout can
+					// share it. Retain the level floor and track every reader for WAR.
+					const uint32_t offset = command_data_offsets[search_tracker->write_command_or_list_index];
+					const RecordedCommand *transition = reinterpret_cast<const RecordedCommand *>(&command_data[offset]);
+					r_command->level = MAX(r_command->level, transition->level);
 				} else {
 					_check_discardable_attachment_dependency(search_tracker, search_tracker->write_command_or_list_index, p_command_index);
-					_add_adjacent_command(search_tracker->write_command_or_list_index, p_command_index, r_command);
+					_add_dependency(search_tracker->write_command_or_list_index, p_command_index, r_command);
 				}
 			}
 		}
@@ -715,9 +729,10 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			} else {
 				search_tracker->write_command_or_list_index = p_command_index;
 				search_tracker->write_command_list_enabled = false;
+				search_tracker->write_is_compute_read_transition = compute_read_transition;
 			}
 
-			// We add this command to the adjacency list of all commands that were reading from the entire resource.
+			// Wait for all full-resource readers.
 			int32_t read_full_command_list_index = search_tracker->read_full_command_list_index;
 			while (read_full_command_list_index >= 0) {
 				int32_t read_full_command_index = command_list_nodes[read_full_command_list_index].command_index;
@@ -728,8 +743,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 						ERR_FAIL_MSG("Command can't have itself as a dependency.");
 					}
 				} else {
-					// Add this command to the adjacency list of each command that was reading this resource.
-					_add_adjacent_command(read_full_command_index, p_command_index, r_command);
+					_add_dependency(read_full_command_index, p_command_index, r_command);
 				}
 
 				read_full_command_list_index = read_full_next_index;
@@ -740,7 +754,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 				search_tracker->read_full_command_list_index = -1;
 			}
 
-			// We add this command to the adjacency list of all commands that were reading from resource slices.
+			// Wait for readers of overlapping slices.
 			int32_t previous_slice_command_list_index = -1;
 			int32_t read_slice_command_list_index = search_tracker->read_slice_command_list_index;
 			while (read_slice_command_list_index >= 0) {
@@ -763,9 +777,8 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 				}
 
 				if (!resource_has_parent || search_tracker_rect.intersects(read_list_node.subresources)) {
-					// Add this command to the adjacency list of each command that was reading this resource.
 					// We only add the dependency if there's an intersection between slices or this resource isn't a slice.
-					_add_adjacent_command(read_list_node.command_index, p_command_index, r_command);
+					_add_dependency(read_list_node.command_index, p_command_index, r_command);
 				}
 			}
 		} else if (resource_has_parent) {
@@ -779,7 +792,7 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 }
 
 void RenderingDeviceGraph::_add_texture_barrier_to_command(RDD::TextureID p_texture_id, BitField<RDD::BarrierAccessBits> p_src_access, BitField<RDD::BarrierAccessBits> p_dst_access, ResourceUsage p_prev_usage, ResourceUsage p_next_usage, RDD::TextureSubresourceRange p_subresources, LocalVector<RDD::TextureBarrier> &r_barrier_vector, int32_t &r_barrier_index, int32_t &r_barrier_count) {
-	if (!driver_honors_barriers) {
+	if (!driver_uses_pipeline_barriers) {
 		return;
 	}
 
@@ -800,10 +813,6 @@ void RenderingDeviceGraph::_add_texture_barrier_to_command(RDD::TextureID p_text
 
 #if USE_BUFFER_BARRIERS
 void RenderingDeviceGraph::_add_buffer_barrier_to_command(RDD::BufferID p_buffer_id, BitField<RDD::BarrierAccessBits> p_src_access, BitField<RDD::BarrierAccessBits> p_dst_access, int32_t &r_barrier_index, int32_t &r_barrier_count) {
-	if (!driver_honors_barriers) {
-		return;
-	}
-
 	if (r_barrier_index < 0) {
 		r_barrier_index = command_buffer_barriers.size();
 	}
@@ -820,10 +829,6 @@ void RenderingDeviceGraph::_add_buffer_barrier_to_command(RDD::BufferID p_buffer
 #endif
 
 void RenderingDeviceGraph::_add_acceleration_structure_barrier_to_command(RDD::AccelerationStructureID p_acceleration_structure_id, BitField<RDD::BarrierAccessBits> p_src_access, BitField<RDD::BarrierAccessBits> p_dst_access, LocalVector<RDD::AccelerationStructureBarrier> &r_barrier_vector, int32_t &r_barrier_index, int32_t &r_barrier_count) {
-	if (!driver_honors_barriers) {
-		return;
-	}
-
 	if (r_barrier_index < 0) {
 		r_barrier_index = r_barrier_vector.size();
 	}
@@ -1136,7 +1141,7 @@ RDD::CommandBufferID RenderingDeviceGraph::CommandBufferPool::begin_continuation
 	return buffer;
 }
 
-void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
+void RenderingDeviceGraph::_run_render_commands(const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, RDD::CommandBufferID &r_command_buffer, CommandBufferPool &r_command_buffer_pool, int32_t &r_current_label_index, int32_t &r_current_label_level) {
 	// A group and its active debug label cannot span command buffers. The optional
 	// external buffer is already closed and must not receive any graph commands.
 	auto split_command_buffer = [&](RDD::CommandBufferID p_external_buffer) {
@@ -1152,11 +1157,16 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 	};
 
 	driver->command_group_begin(r_command_buffer);
+	bool compute_pass_open = false;
 	for (uint32_t i = 0; i < p_sorted_commands_count; i++) {
 		const uint32_t command_index = p_sorted_commands[i].index;
 		const uint32_t command_data_offset = command_data_offsets[command_index];
 		const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-		_run_label_command_change(r_command_buffer, command->label_index, p_level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
+		if (compute_pass_open && command->type != RecordedCommand::TYPE_COMPUTE_LIST) {
+			driver->command_end_compute_pass(r_command_buffer);
+			compute_pass_open = false;
+		}
+		_run_label_command_change(r_command_buffer, command->label_index, p_sorted_commands[i].level, false, true, &p_sorted_commands[i], p_sorted_commands_count - i, r_current_label_index, r_current_label_level);
 
 		switch (command->type) {
 			case RecordedCommand::TYPE_BOTTOM_LEVEL_ACCELERATION_STRUCTURE_BUILD: {
@@ -1210,9 +1220,18 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 				}
 
 				const RecordedComputeListCommand *compute_list_command = reinterpret_cast<const RecordedComputeListCommand *>(command);
-				driver->command_begin_compute_pass(r_command_buffer);
+				if (compute_pass_open) {
+					// Lists at the same level are independent. Only an actual level
+					// change within a compute-only group needs an encoder barrier.
+					driver->command_next_compute_list(r_command_buffer, p_sorted_commands[i - 1].level != p_sorted_commands[i].level);
+				} else {
+					driver->command_begin_compute_pass(r_command_buffer);
+				}
 				_run_compute_list_command(r_command_buffer, compute_list_command->instruction_data(), compute_list_command->instruction_data_size);
-				driver->command_end_compute_pass(r_command_buffer);
+				compute_pass_open = driver_uses_group_barriers;
+				if (!compute_pass_open) {
+					driver->command_end_compute_pass(r_command_buffer);
+				}
 			} break;
 			case RecordedCommand::TYPE_DRAW_LIST: {
 				if (driver_workarounds.avoid_compute_after_draw) {
@@ -1284,6 +1303,9 @@ void RenderingDeviceGraph::_run_render_commands(int32_t p_level, const RecordedC
 			}
 		}
 	}
+	if (compute_pass_open) {
+		driver->command_end_compute_pass(r_command_buffer);
+	}
 	driver->command_group_end(r_command_buffer);
 }
 
@@ -1325,7 +1347,7 @@ void RenderingDeviceGraph::_run_label_command_change(RDD::CommandBufferID p_comm
 				const uint32_t command_index = p_sorted_commands[i].index;
 				const uint32_t command_data_offset = command_data_offsets[command_index];
 				const RecordedCommand *command = reinterpret_cast<RecordedCommand *>(&command_data[command_data_offset]);
-				if (command->label_index != p_new_label_index) {
+				if (p_sorted_commands[i].level != p_sorted_commands[0].level || command->label_index != p_new_label_index) {
 					break;
 				}
 
@@ -1393,6 +1415,13 @@ void RenderingDeviceGraph::_boost_priority_for_render_commands(RecordedCommandSo
 		return;
 	}
 
+	// The level is already sorted. A single priority (e.g. all compute lists)
+	// cannot change order, even if the previous level ended with that priority.
+	if (p_sorted_commands[0].priority == p_sorted_commands[p_sorted_commands_count - 1].priority) {
+		r_boosted_priority = p_sorted_commands[0].priority;
+		return;
+	}
+
 	const uint32_t boosted_priority_value = 0;
 	if (r_boosted_priority > 0) {
 		bool perform_sort = false;
@@ -1415,7 +1444,7 @@ void RenderingDeviceGraph::_boost_priority_for_render_commands(RecordedCommandSo
 }
 
 void RenderingDeviceGraph::_group_barriers_for_render_commands(RDD::CommandBufferID p_command_buffer, const RecordedCommandSort *p_sorted_commands, uint32_t p_sorted_commands_count, bool p_full_memory_barrier) {
-	if (!driver_honors_barriers) {
+	if (!driver_uses_pipeline_barriers) {
 		return;
 	}
 
@@ -1795,7 +1824,8 @@ void RenderingDeviceGraph::initialize(RDD *p_driver, RenderPassCreationFunction 
 		}
 	}
 
-	driver_honors_barriers = driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
+	driver_uses_group_barriers = driver->uses_command_group_barriers();
+	driver_uses_pipeline_barriers = !driver_uses_group_barriers && driver->api_trait_get(RDD::API_TRAIT_HONORS_PIPELINE_BARRIERS);
 	driver_buffer_clears_with_copy_engine = driver->api_trait_get(RDD::API_TRAIT_BUFFER_CLEARS_WITH_COPY_ENGINE);
 	driver_texture_clears_with_copy_engine = driver->api_trait_get(RDD::API_TRAIT_TEXTURE_CLEARS_WITH_COPY_ENGINE);
 	driver_buffers_require_transitions = driver->api_trait_get(RDD::API_TRAIT_BUFFERS_REQUIRE_TRANSITIONS);
@@ -2663,60 +2693,6 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 
 	thread_local LocalVector<RecordedCommandSort> commands_sorted;
 	if (p_reorder_commands) {
-		thread_local LocalVector<int64_t> command_stack;
-		thread_local LocalVector<int32_t> sorted_command_indices;
-		thread_local LocalVector<uint32_t> command_degrees;
-		int32_t adjacency_list_index = 0;
-		int32_t command_index;
-
-		// Count all the incoming connections to every node by traversing their adjacency list.
-		command_degrees.resize(command_count);
-		memset(command_degrees.ptr(), 0, sizeof(uint32_t) * command_degrees.size());
-		for (uint32_t i = 0; i < command_count; i++) {
-			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				DEV_ASSERT((command_list_node.command_index != int32_t(i)) && "Command can't have itself as a dependency.");
-				command_degrees[command_list_node.command_index] += 1;
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-		}
-
-		// Push to the stack all nodes that have no incoming connections.
-		command_stack.clear();
-		for (uint32_t i = 0; i < command_count; i++) {
-			if (command_degrees[i] == 0) {
-				command_stack.push_back(i);
-			}
-		}
-
-		sorted_command_indices.clear();
-		while (!command_stack.is_empty()) {
-			// Pop command from the stack.
-			command_index = command_stack[command_stack.size() - 1];
-			command_stack.resize(command_stack.size() - 1);
-
-			// Add it to the sorted commands.
-			sorted_command_indices.push_back(command_index);
-
-			// Search for its adjacents and lower their degree for every visit. If the degree reaches zero, we push the command to the stack.
-			const uint32_t command_data_offset = command_data_offsets[command_index];
-			const RecordedCommand &recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				uint32_t &command_degree = command_degrees[command_list_node.command_index];
-				DEV_ASSERT(command_degree > 0);
-				command_degree--;
-				if (command_degree == 0) {
-					command_stack.push_back(command_list_node.command_index);
-				}
-
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-		}
-
 		// Batch buffer, texture, draw lists and compute operations together.
 		const uint32_t PriorityTable[] = {
 			0, // TYPE_NONE
@@ -2744,23 +2720,10 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 		commands_sorted.resize(command_count);
 
 		for (uint32_t i = 0; i < command_count; i++) {
-			const int32_t sorted_command_index = sorted_command_indices[i];
-			const uint32_t command_data_offset = command_data_offsets[sorted_command_index];
-			const RecordedCommand recorded_command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offset]);
-			const uint32_t next_command_level = commands_sorted[sorted_command_index].level + 1;
-			adjacency_list_index = recorded_command.adjacent_command_list_index;
-			while (adjacency_list_index >= 0) {
-				const RecordedCommandListNode &command_list_node = command_list_nodes[adjacency_list_index];
-				uint32_t &adjacent_command_level = commands_sorted[command_list_node.command_index].level;
-				if (adjacent_command_level < next_command_level) {
-					adjacent_command_level = next_command_level;
-				}
-
-				adjacency_list_index = command_list_node.next_list_index;
-			}
-
-			commands_sorted[sorted_command_index].index = sorted_command_index;
-			commands_sorted[sorted_command_index].priority = PriorityTable[recorded_command.type];
+			const RecordedCommand &command = *reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[i]]);
+			commands_sorted[i].index = i;
+			commands_sorted[i].level = command.level;
+			commands_sorted[i].priority = PriorityTable[command.type];
 		}
 	} else {
 		commands_sorted.clear();
@@ -2768,6 +2731,7 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 
 		for (uint32_t i = 0; i < command_count; i++) {
 			commands_sorted[i].index = i;
+			commands_sorted[i].level = i;
 		}
 	}
 
@@ -2805,33 +2769,40 @@ void RenderingDeviceGraph::end(bool p_reorder_commands, bool p_full_barriers, RD
 #endif
 
 			uint32_t boosted_priority = 0;
-			uint32_t current_level = commands_sorted[0].level;
-			uint32_t current_level_start = 0;
-			for (uint32_t i = 0; i < command_count; i++) {
-				if (current_level != commands_sorted[i].level) {
-					RecordedCommandSort *level_command_ptr = &commands_sorted[current_level_start];
-					uint32_t level_command_count = i - current_level_start;
-					_boost_priority_for_render_commands(level_command_ptr, level_command_count, boosted_priority);
-					_group_barriers_for_render_commands(r_command_buffer, level_command_ptr, level_command_count, p_full_barriers);
-					_run_render_commands(current_level, level_command_ptr, level_command_count, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
-					current_level = commands_sorted[i].level;
-					current_level_start = i;
+			uint32_t group_start = 0;
+			for (uint32_t start = 0; start < command_count;) {
+				// Only whole compute-only levels can share a group. In a mixed
+				// level another encoder may also need to wait or signal its fence.
+				bool compute_only = driver_uses_group_barriers && !p_full_barriers;
+				uint32_t end = start;
+				do {
+					if (compute_only) {
+						const RecordedCommand *command = reinterpret_cast<const RecordedCommand *>(&command_data[command_data_offsets[commands_sorted[end].index]]);
+						compute_only = command->type == RecordedCommand::TYPE_COMPUTE_LIST;
+					}
+					end++;
+				} while (end < command_count && commands_sorted[end].level == commands_sorted[start].level);
+
+				_boost_priority_for_render_commands(&commands_sorted[start], end - start, boosted_priority);
+				if (!compute_only && group_start < start) {
+					_run_render_commands(&commands_sorted[group_start], start - group_start, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
+					group_start = start;
 				}
+				if (!compute_only || end == command_count) {
+					_group_barriers_for_render_commands(r_command_buffer, &commands_sorted[group_start], end - group_start, p_full_barriers);
+					_run_render_commands(&commands_sorted[group_start], end - group_start, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
+					group_start = end;
+				}
+				start = end;
 			}
 
-			RecordedCommandSort *level_command_ptr = &commands_sorted[current_level_start];
-			uint32_t level_command_count = command_count - current_level_start;
-			_boost_priority_for_render_commands(level_command_ptr, level_command_count, boosted_priority);
-			_group_barriers_for_render_commands(r_command_buffer, level_command_ptr, level_command_count, p_full_barriers);
-			_run_render_commands(current_level, level_command_ptr, level_command_count, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
-
 #if PRINT_RENDER_GRAPH
-			print_line("COMMANDS", command_count, "LEVELS", current_level + 1);
+			print_line("COMMANDS", command_count, "LEVELS", commands_sorted[command_count - 1].level + 1);
 #endif
 		} else {
 			for (uint32_t i = 0; i < command_count; i++) {
 				_group_barriers_for_render_commands(r_command_buffer, &commands_sorted[i], 1, p_full_barriers);
-				_run_render_commands(i, &commands_sorted[i], 1, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
+				_run_render_commands(&commands_sorted[i], 1, r_command_buffer, r_command_buffer_pool, current_label_index, current_label_level);
 			}
 		}
 

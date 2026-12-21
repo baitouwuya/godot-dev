@@ -108,6 +108,11 @@ public:
 
 	CommandBufferID command_buffer_create(CommandPoolID p_cmd_pool) override;
 
+	bool uses_command_group_barriers() const override { return sync_mode == Barriers; }
+	void command_next_compute_list(CommandBufferID p_cmd_buffer, bool p_barrier) override {
+		reinterpret_cast<MDCommandBuffer *>(p_cmd_buffer.id)->compute_next_list(p_barrier);
+	}
+
 #pragma mark - Timestamp
 
 	QueryPoolID timestamp_query_pool_create(uint32_t p_query_count) override;

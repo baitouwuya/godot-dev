@@ -2477,8 +2477,8 @@ void RenderingDeviceDriverMetal::command_end_label(CommandBufferID p_cmd_buffer)
 
 void RenderingDeviceDriverMetal::command_group_end(CommandBufferID p_cmd_buffer) {
 	MDCommandBufferBase *cb = (MDCommandBufferBase *)(p_cmd_buffer.id);
-	// Closing the encoder here is what guarantees no encoder straddles a level
-	// boundary, which is what makes per-encoder fences sufficient.
+	// Fences separate groups. Compute-only levels within one group have already
+	// been ordered by memory barriers on their shared encoder.
 	cb->end();
 	cb->advance_sync_level();
 }

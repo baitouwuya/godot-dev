@@ -884,6 +884,12 @@ public:
 	virtual void command_begin_label(CommandBufferID p_cmd_buffer, const char *p_label_name, const Color &p_color) = 0;
 	virtual void command_end_label(CommandBufferID p_cmd_buffer) = 0;
 
+	// Opt in to group-wide synchronization instead of per-resource graph barriers.
+	// Such drivers can continue a compute pass across independent lists, and
+	// must order consecutive compute-only levels with an in-pass barrier.
+	virtual bool uses_command_group_barriers() const { return false; }
+	virtual void command_next_compute_list(CommandBufferID p_cmd_buffer, bool p_barrier) {}
+
 	// Marks the start/end of a coherent batch of commands. Drivers may use this
 	// to flush incidental encoder state (e.g. a still-open blit encoder used for
 	// housekeeping copies) so subsequent commands start fresh. Default no-op.

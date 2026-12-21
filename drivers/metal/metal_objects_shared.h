@@ -574,7 +574,7 @@ struct RenderStateBase {
 	BitField<DirtyFlag> dirty = DIRTY_NONE;
 };
 
-/// Alternating fences between render graph levels.
+/// Alternating fences between render graph command groups (sync levels).
 /// Every encoder in level k waits on fences[(k + 1) & 1] and updates fences[k & 1].
 /// Command buffers recorded in order share one, so levels stay ordered across them.
 class MDLevelFences {
