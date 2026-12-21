@@ -42,7 +42,7 @@ bool HybridBuffers::supports_samples(RD::TextureSamples p_samples) {
 	if (p_samples == RD::TEXTURE_SAMPLES_1) {
 		return true;
 	}
-	for (RD::DataFormat format : { FORMATS[ALBEDO_METALLIC], FORMATS[NORMALS], FORMATS[EMISSION], FORMATS[METADATA_INDEX], FORMATS[VELOCITY] }) {
+	for (RD::DataFormat format : { FORMATS[ALBEDO_METALLIC], FORMATS[NORMALS], RADIANCE_FORMAT, FORMATS[INDEX_EMISSION], FORMATS[VELOCITY] }) {
 		if (!RD::get_singleton()->texture_supports_sampled_color_samples(format, p_samples)) {
 			return false;
 		}
@@ -50,20 +50,73 @@ bool HybridBuffers::supports_samples(RD::TextureSamples p_samples) {
 	return p_samples <= RD::TEXTURE_SAMPLES_8;
 }
 
-RD::FramebufferFormatID HybridBuffers::get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage) {
-	Vector<RD::AttachmentFormat> attachments;
+bool HybridBuffers::supports_direct_subpass() {
+	// Metal 3 ends the encoder between RD subpasses; D3D12 binds SRVs.
+	// Neither can read memoryless inputs across that boundary.
+	RD *rd = RD::get_singleton();
+	return rd->get_device_api_name() == "Vulkan" && rd->get_driver_trait(RDD::API_TRAIT_SUPPORTS_INPUT_ATTACHMENTS) &&
+			rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32G32B32A32_UINT, MRT_USAGE) &&
+			RenderSceneBuffersRD::get_depth_format(false, false, true) == RD::DATA_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+RD::AttachmentFormat HybridBuffers::get_material_format(uint32_t p_index, RD::TextureSamples p_samples, bool p_subpass) {
 	RD::AttachmentFormat attachment;
 	attachment.samples = p_samples;
+	attachment.format = FORMATS[p_index];
 	attachment.usage_flags = MRT_USAGE;
-	for (RD::DataFormat format : FORMATS) {
-		attachment.format = format;
-		attachments.push_back(attachment);
+	if (p_subpass) {
+		// RD also requires SAMPLING_BIT for input uniforms. Vulkan strips it
+		// on lazy allocations. Only surface has no debug-view consumer.
+		attachment.usage_flags |= RD::TEXTURE_USAGE_INPUT_ATTACHMENT_BIT;
+		if (p_index == SURFACE) {
+			attachment.usage_flags |= RD::TEXTURE_USAGE_TRANSIENT_BIT;
+		} else if (p_index == INDEX_EMISSION) {
+			attachment.format = RD::DATA_FORMAT_R32G32B32A32_UINT; // Z holds the depth-equal fragment's D32 bits.
+		}
 	}
+	return attachment;
+}
+
+Vector<RD::FramebufferPass> HybridBuffers::get_direct_passes(bool p_split) {
+	RD::FramebufferPass geometry;
+	geometry.color_attachments = { ALBEDO_METALLIC, NORMALS, SURFACE, INDEX_EMISSION, VELOCITY };
+	geometry.depth_attachment = MRT_COUNT;
+	RD::FramebufferPass direct;
+	direct.input_attachments = { ALBEDO_METALLIC, NORMALS, SURFACE, INDEX_EMISSION };
+	direct.preserve_attachments = { VELOCITY, MRT_COUNT };
+	direct.color_attachments = { MRT_COUNT + 1 };
+	if (p_split) {
+		direct.color_attachments.push_back(MRT_COUNT + 2);
+	}
+	return { geometry, direct };
+}
+
+RD::FramebufferFormatID HybridBuffers::get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage, RD::DataFormat p_color, RD::DataFormat p_specular) {
+	const bool subpass = p_color != RD::DATA_FORMAT_MAX;
 	const bool msaa = p_samples != RD::TEXTURE_SAMPLES_1;
+	Vector<RD::AttachmentFormat> attachments;
+	for (uint32_t i = 0; i < VELOCITY; i++) {
+		attachments.push_back(get_material_format(i, p_samples, subpass));
+	}
+	RD::AttachmentFormat attachment;
+	attachment.samples = p_samples;
+	attachment.format = FORMATS[VELOCITY];
+	attachment.usage_flags = RenderSceneBuffersRD::get_velocity_usage_bits(false, msaa, p_storage);
+	attachments.push_back(attachment);
 	attachment.format = RenderSceneBuffersRD::get_depth_format(false, msaa, p_storage);
 	attachment.usage_flags = RenderSceneBuffersRD::get_depth_usage_bits(false, msaa, p_storage);
 	attachments.push_back(attachment);
-	return RD::get_singleton()->framebuffer_format_create(attachments, p_views);
+	if (!subpass) {
+		return RD::get_singleton()->framebuffer_format_create(attachments, p_views);
+	}
+	attachment.format = p_color;
+	attachment.usage_flags = RenderSceneBuffersRD::get_color_usage_bits(false, false, p_storage);
+	attachments.push_back(attachment);
+	if (p_specular != RD::DATA_FORMAT_MAX) {
+		attachment.format = p_specular;
+		attachments.push_back(attachment);
+	}
+	return RD::get_singleton()->framebuffer_format_create_multipass(attachments, get_direct_passes(p_specular != RD::DATA_FORMAT_MAX));
 }
 
 void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
@@ -81,10 +134,15 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 	}
 	buffers = p_buffers;
 	views.resize(buffers->get_view_count());
-	const StringName labels[MRT_COUNT] = { SNAME("albedo_metallic"), SNAME("normals"), SNAME("surface"), SNAME("emission"), SNAME("metadata_index"), SNAME("velocity") };
-	for (uint32_t i = 0; i < MRT_COUNT; i++) {
-		// Match the prepass depth sample count. Never average integer IDs via a hardware resolve.
-		layered_mrt[i] = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, labels[i], FORMATS[i], MRT_USAGE, buffers->get_texture_samples());
+	// GI needs current roughness before lighting; MSAA needs the quad classifier.
+	// The mono path has no intervening compute, per-eye outputs or VRS rate changes.
+	direct_subpass = world_cache.is_null() && buffers->get_texture_samples() == RD::TEXTURE_SAMPLES_1 && views.size() == 1 &&
+			!buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE) && supports_direct_subpass();
+	const StringName labels[VELOCITY] = { SNAME("albedo_metallic"), SNAME("normals"), SNAME("surface"), SNAME("index_emission") };
+	for (uint32_t i = 0; i < VELOCITY; i++) {
+		// The graph promotes discardable stores if a debug draw reads them.
+		const RD::AttachmentFormat attachment = get_material_format(i, buffers->get_texture_samples(), direct_subpass);
+		layered_mrt[i] = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, labels[i], attachment.format, attachment.usage_flags, attachment.samples, Size2i(), 0, 1, true, direct_subpass);
 		// RD can normalize a request to a lower sample count. Never mix it with the prepass depth.
 		if (layered_mrt[i].is_null() || RD::get_singleton()->texture_get_format(layered_mrt[i]).samples != buffers->get_texture_samples()) {
 			free_data();
@@ -135,23 +193,24 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 		}
 		const bool msaa = buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1;
 		if (msaa && msaa_radiance.is_null()) {
-			// Same packed format and sample support as the emission MRT. Resolve
-			// radiance by geometry ownership rather than averaging silhouettes.
-			msaa_radiance = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("msaa_radiance"), FORMATS[EMISSION], MRT_USAGE, buffers->get_texture_samples(), size, 1);
+			// Resolve radiance by geometry ownership rather than averaging silhouettes.
+			msaa_radiance = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("msaa_radiance"), RADIANCE_FORMAT, MRT_USAGE, buffers->get_texture_samples(), size, 1);
 			if (msaa_radiance.is_null()) {
 				return false;
 			}
 		}
 		// Mono single-sample already has a 2D velocity SRV. MSAA needs the
 		// selected sample index, and XR inputs are array SRVs even per eye.
-		view.motion = msaa || views.size() > 1 ? texture(prefix, "motion") : layered_mrt[VELOCITY];
+		if (msaa || views.size() > 1) {
+			view.motion = texture(prefix, "motion");
+		}
 		if (view.frame_uniforms.is_null()) {
 			view.frame_uniforms = RD::get_singleton()->uniform_buffer_create(sizeof(HybridGPU::RadianceGIUniforms));
 		}
 		if (view.probe_indirect.is_null()) {
 			view.probe_indirect = RD::get_singleton()->storage_buffer_create(16, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		}
-		if (view.motion.is_null() || view.frame_uniforms.is_null() || view.probe_indirect.is_null()) {
+		if (((msaa || views.size() > 1) && view.motion.is_null()) || view.frame_uniforms.is_null() || view.probe_indirect.is_null()) {
 			return false;
 		}
 		for (uint32_t i = 0; i < 2; ++i) {
@@ -160,7 +219,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 			// Single-sample writes the original packed capture format directly.
 			// Only the nearest-sample MSAA resolve needs storage image support.
 			history.radiance = msaa ? texture(prefix, "scene_" + index) :
-					texture(prefix, "scene_" + index, RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32, size, 1, 1, MRT_USAGE);
+					texture(prefix, "scene_" + index, RADIANCE_FORMAT, size, 1, 1, MRT_USAGE);
 			history.geometry = texture(prefix, "geometry_" + index, RD::DATA_FORMAT_R32G32B32A32_UINT);
 			if (history.radiance.is_null() || history.geometry.is_null()) {
 				return false;
@@ -281,7 +340,7 @@ void HybridBuffers::free_data() {
 }
 
 // Query depth at draw time: an XR swapchain can replace the depth override.
-RID HybridBuffers::get_sampled_depth(RenderSceneBuffersRD &p_buffers) {
+RID HybridBuffers::get_sampled_depth(RenderSceneBuffersRD &p_buffers, bool p_require_d32) {
 	const RD::TextureSamples samples = p_buffers.get_texture_samples();
 	const RID depth = samples == RD::TEXTURE_SAMPLES_1 ? p_buffers.get_depth_texture() : p_buffers.get_depth_msaa();
 	if (depth.is_null()) {
@@ -291,7 +350,8 @@ RID HybridBuffers::get_sampled_depth(RenderSceneBuffersRD &p_buffers) {
 	const Size2i size = p_buffers.get_internal_size();
 	const uint32_t views = p_buffers.get_view_count();
 	// The shader variant reflects the view dimension, not just the layer count.
-	if (format.texture_type != (views > 1 ? RD::TEXTURE_TYPE_2D_ARRAY : RD::TEXTURE_TYPE_2D) ||
+	if ((p_require_d32 && format.format != RD::DATA_FORMAT_D32_SFLOAT_S8_UINT) ||
+			format.texture_type != (views > 1 ? RD::TEXTURE_TYPE_2D_ARRAY : RD::TEXTURE_TYPE_2D) ||
 			!(format.usage_bits & RD::TEXTURE_USAGE_SAMPLING_BIT) || !(format.usage_bits & RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
 			format.samples != samples || format.array_layers != views || format.width != uint32_t(size.x) || format.height != uint32_t(size.y)) {
 		return RID();
@@ -299,18 +359,30 @@ RID HybridBuffers::get_sampled_depth(RenderSceneBuffersRD &p_buffers) {
 	return depth;
 }
 
-RID HybridBuffers::get_framebuffer() const {
+RID HybridBuffers::get_mrt(Attachment p_attachment) const {
+	return p_attachment == VELOCITY ? buffers->get_velocity_buffer(buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1) : layered_mrt[p_attachment];
+}
+
+RID HybridBuffers::get_framebuffer(RID p_specular) const {
 	ERR_FAIL_NULL_V(buffers, RID());
-	const RID depth = get_sampled_depth(*buffers);
-	if (depth.is_null()) {
+	const RID depth = get_sampled_depth(*buffers, direct_subpass);
+	const RID velocity = get_mrt(VELOCITY);
+	if (depth.is_null() || velocity.is_null()) {
 		return RID();
+	}
+	if (direct_subpass) {
+		Vector<RID> targets = { layered_mrt[ALBEDO_METALLIC], layered_mrt[NORMALS], layered_mrt[SURFACE], layered_mrt[INDEX_EMISSION], velocity, depth, buffers->get_internal_texture() };
+		if (p_specular.is_valid()) {
+			targets.push_back(p_specular);
+		}
+		return FramebufferCacheRD::get_singleton()->get_cache_multipass(targets, get_direct_passes(p_specular.is_valid()));
 	}
 	if (buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
 		return FramebufferCacheRD::get_singleton()->get_cache_multiview(views.size(), layered_mrt[ALBEDO_METALLIC], layered_mrt[NORMALS],
-				layered_mrt[SURFACE], layered_mrt[EMISSION], layered_mrt[METADATA_INDEX], layered_mrt[VELOCITY], depth, buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE));
+				layered_mrt[SURFACE], layered_mrt[INDEX_EMISSION], velocity, depth, buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE));
 	}
 	return FramebufferCacheRD::get_singleton()->get_cache_multiview(views.size(), layered_mrt[ALBEDO_METALLIC], layered_mrt[NORMALS],
-			layered_mrt[SURFACE], layered_mrt[EMISSION], layered_mrt[METADATA_INDEX], layered_mrt[VELOCITY], depth);
+			layered_mrt[SURFACE], layered_mrt[INDEX_EMISSION], velocity, depth);
 }
 
 void HybridBuffers::commit_history(uint32_t p_view) {

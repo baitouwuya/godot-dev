@@ -2759,7 +2759,38 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe && RenderSceneBuffersRD::is_material_feedback_enabled());
 			if (run_hybrid_lighting && depth_pre_pass) {
-				const RID gbuffer = hybrid_buffers->get_framebuffer();
+				// Unlike geometry draws, this pass spans every visible cluster.
+				const bool no_omni = current_cluster_builder && current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_OMNI_LIGHT) == 0;
+				const bool no_spot = current_cluster_builder && current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_SPOT_LIGHT) == 0;
+				const bool has_local_lights = !(no_omni && no_spot);
+				auto lighting = base_specialization;
+				lighting.use_forward_gi = false;
+				lighting.use_light_projector = has_local_lights && p_render_data->has_positional_light_projectors;
+				lighting.use_light_soft_shadows = has_local_lights && p_render_data->has_finite_positional_lights;
+				lighting.use_directional_soft_shadows = p_render_data->directional_light_soft_shadows;
+				RendererRD::HybridDeferredRD::FrameInput frame{ *p_render_data, render_base_uniform_set, rp_uniform_set, lighting.packed_0, lighting.packed_1,
+					use_msaa ? rb_data->get_normal_roughness_msaa() : rb_data->get_normal_roughness() };
+				// Skip whole light classes before the per-pixel cluster fetch and
+				// subgroup reductions. Area lights already have a specialization.
+				if (current_cluster_builder) {
+					if (no_omni) {
+						frame.empty_cluster_flags |= RendererRD::HybridGPU::LIGHTING_NO_OMNI;
+					}
+					if (no_spot) {
+						frame.empty_cluster_flags |= RendererRD::HybridGPU::LIGHTING_NO_SPOT;
+					}
+					if (current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_REFLECTION_PROBE) == 0) {
+						frame.empty_cluster_flags |= RendererRD::HybridGPU::LIGHTING_NO_PROBES;
+					}
+				}
+				static_assert(RendererSceneRender::MAX_RENDER_VIEWS == 2);
+				if (using_separate_specular) {
+					for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+						frame.views[v].specular_target = use_msaa ? rb_data->get_specular_msaa(v) : rb_data->get_specular(v);
+					}
+				}
+				const bool subpass = hybrid_buffers->uses_direct_subpass();
+				const RID gbuffer = hybrid_buffers->get_framebuffer(frame.views[0].specular_target);
 				if (gbuffer.is_valid()) {
 					pass_timestamp("Hybrid G-Buffer");
 					RenderListParameters geometry = render_list_params;
@@ -2767,42 +2798,34 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					geometry.color_pass_flags = 0;
 					Vector<Color> clear;
 					clear.resize(RendererRD::HybridBuffers::MRT_COUNT);
-					clear.fill(Color(0, 0, 0, 0)); // RT4 zero is never a valid instance.
-					_render_list_with_draw_list(&geometry, gbuffer, RD::DRAW_CLEAR_COLOR_ALL, clear, 0.0f, 0u, p_render_data->render_region);
-
-					pass_timestamp("Hybrid G-Buffer End");
-					// Unlike geometry draws, this pass spans every visible cluster.
-					const bool no_omni = current_cluster_builder && current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_OMNI_LIGHT) == 0;
-					const bool no_spot = current_cluster_builder && current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_SPOT_LIGHT) == 0;
-					const bool has_local_lights = !(no_omni && no_spot);
-					auto lighting = base_specialization;
-					lighting.use_forward_gi = false;
-					lighting.use_light_projector = has_local_lights && p_render_data->has_positional_light_projectors;
-					lighting.use_light_soft_shadows = has_local_lights && p_render_data->has_finite_positional_lights;
-					lighting.use_directional_soft_shadows = p_render_data->directional_light_soft_shadows;
-					RendererRD::HybridDeferredRD::FrameInput frame{ *p_render_data, render_base_uniform_set, rp_uniform_set, lighting.packed_0, lighting.packed_1,
-						use_msaa ? rb_data->get_normal_roughness_msaa() : rb_data->get_normal_roughness() };
-					// Skip whole light classes before the per-pixel cluster fetch and
-					// subgroup reductions. Area lights already have a specialization.
-					if (current_cluster_builder) {
-						if (no_omni) {
-							frame.empty_cluster_flags |= RendererRD::HybridGPU::LIGHTING_NO_OMNI;
+					clear.fill(Color(0, 0, 0, 0)); // RT3.x zero is never a valid instance.
+					clear.write[RendererRD::HybridBuffers::VELOCITY] = c[using_separate_specular ? 2 : 1];
+					RD::DrawListID direct_list = RD::INVALID_ID;
+					if (subpass) {
+						// RD numbers clears across the entire framebuffer, not per pass.
+						BitField<RD::DrawFlags> flags = RD::DRAW_CLEAR_COLOR_ALL;
+						if (load_color) {
+							flags.clear_flag(RD::DRAW_CLEAR_COLOR_5);
 						}
-						if (no_spot) {
-							frame.empty_cluster_flags |= RendererRD::HybridGPU::LIGHTING_NO_SPOT;
+						clear.push_back(c[0]);
+						if (using_separate_specular) {
+							clear.push_back(c[1]);
 						}
-						if (current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_REFLECTION_PROBE) == 0) {
-							frame.empty_cluster_flags |= RendererRD::HybridGPU::LIGHTING_NO_PROBES;
-						}
+						RD *rd = RD::get_singleton();
+						geometry.framebuffer_format = rd->framebuffer_get_format(gbuffer);
+						RD::DrawListID list = rd->draw_list_begin(gbuffer, flags, clear, 0.0f, 0u, p_render_data->render_region);
+						_render_list(list, geometry.framebuffer_format, &geometry, 0, geometry.element_count);
+						direct_list = rd->draw_list_switch_to_next_pass();
+					} else {
+						_render_list_with_draw_list(&geometry, gbuffer, RD::DRAW_CLEAR_COLOR_ALL, clear, 0.0f, 0u, p_render_data->render_region);
+						pass_timestamp("Hybrid G-Buffer End");
 					}
-					static_assert(RendererSceneRender::MAX_RENDER_VIEWS == 2);
-					if (using_separate_specular) {
-						for (uint32_t v = 0; v < rb->get_view_count(); v++) {
-							frame.views[v].specular_target = use_msaa ? rb_data->get_specular_msaa(v) : rb_data->get_specular(v);
-						}
+					hybrid_gbuffer_drawn = !geometry.gbuffer_failed && hybrid_deferred->render_lighting(frame, draw_flags, c, subpass ? gbuffer : RID(), direct_list);
+					if (subpass) {
+						RD::get_singleton()->draw_list_end();
+						pass_timestamp("Hybrid G-Buffer End");
 					}
-					if (!geometry.gbuffer_failed && hybrid_deferred->render_lighting(frame, draw_flags, c)) {
-						hybrid_gbuffer_drawn = true;
+					if (hybrid_gbuffer_drawn) {
 						render_list_params.skip_deferred = true;
 						if (has_forward_opaque) {
 							pass_timestamp("Hybrid Forward Fallback");
@@ -2812,7 +2835,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 							render_list_params.render_pass_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data,
 									is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true, hybrid_buffers.ptr());
 						}
-						draw_flags = RD::DRAW_DEFAULT_ALL; // Composite owns background and velocity clears.
+						draw_flags = RD::DRAW_DEFAULT_ALL; // Geometry owns velocity; lighting owns background.
 					}
 				}
 			}
@@ -5456,8 +5479,13 @@ void RenderForwardClustered::_mesh_compile_pipelines_for_surface(const SurfacePi
 		if (prewarm_gbuffer) {
 			pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_GBUFFER;
 			pipeline_key.color_pass_flags = multiview ? SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MULTIVIEW : 0;
-			pipeline_key.framebuffer_format_id = RendererRD::HybridBuffers::get_pipeline_format(samples, multiview ? 2 : 1, buffers_can_be_storage);
-			_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.mesh_surface, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
+			const bool subpass = !multiview && samples == RD::TEXTURE_SAMPLES_1 && hybrid_deferred->prewarm_direct_subpass();
+			const uint32_t variants = subpass && p_global.use_separate_specular ? 2 : 1;
+			for (uint32_t split = 0; split < variants; split++) {
+				pipeline_key.framebuffer_format_id = RendererRD::HybridBuffers::get_pipeline_format(samples, multiview ? 2 : 1, buffers_can_be_storage,
+						subpass ? buffers_color_format : RD::DATA_FORMAT_MAX, split ? RenderBufferDataForwardClustered::get_specular_format() : RD::DATA_FORMAT_MAX);
+				_mesh_compile_pipeline_for_surface(p_surface.shader, p_surface.mesh_surface, true, p_surface.instanced, p_source, pipeline_key, r_pipeline_pairs);
+			}
 		}
 		for (uint32_t lightmap = 0; lightmap < lightmap_iterations; lightmap++) {
 			for (uint32_t alpha = p_surface.uses_opaque ? 0 : 1; alpha < alpha_iterations; alpha++) {

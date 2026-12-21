@@ -55,7 +55,7 @@ enum LightingFlags : uint32_t {
 	LIGHTING_NO_PROBES = 1u << 3,
 };
 
-// std430, one lighting/composite pair per eye and sample. Zero RT4 is background; check against
+// std430, one lighting/composite pair per eye and sample. Zero RT3.x is background; check against
 // metadata_count before dereferencing any nonzero value minus one.
 struct alignas(16) LightingPushConstant {
 	uint32_t sample_index;

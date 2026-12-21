@@ -1038,9 +1038,8 @@ layout(location = 1) out uvec2 voxel_gi_buffer;
 layout(location = 0) out vec4 gbuffer_albedo_metallic;
 layout(location = 1) out vec4 gbuffer_normals;
 layout(location = 2) out vec4 gbuffer_surface;
-layout(location = 3) out vec4 gbuffer_emission;
-layout(location = 4) out uint gbuffer_metadata;
-layout(location = 5) out vec2 motion_vector;
+layout(location = 3) out uvec3 gbuffer_index_emission;
+layout(location = 4) out vec2 motion_vector;
 #else // RENDER DEPTH
 
 #ifdef MODE_SEPARATE_SPECULAR
@@ -1572,8 +1571,10 @@ void fragment_shader(in SceneData scene_data) {
 	bool diffuse_burley = false;
 #endif
 	// As in forward shading, exposure applies once, after emissive decals.
-	gbuffer_emission = vec4(max(emission * scene_data.emissive_exposure_normalization, vec3(0.0)), 0.0);
-	gbuffer_metadata = gbuffer_pack_index(instance_index, diffuse_burley);
+	// The stored RG32UI target drops Z. The Vulkan input-attachment path
+	// also carries the depth-equal fragment's D32 value (RD inputs are color-only).
+	gbuffer_index_emission = uvec3(gbuffer_pack_index(instance_index, diffuse_burley),
+			gbuffer_pack_emission(emission * scene_data.emissive_exposure_normalization), floatBitsToUint(gl_FragCoord.z));
 #else
 	//apply energy conservation
 

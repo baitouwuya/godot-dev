@@ -49,6 +49,7 @@ class HybridDeferredRD {
 	RadianceGI radiance_gi;
 	RID cache_capture_records;
 	uint32_t supported_sample_mask = 0;
+	bool direct_subpass_supported = false;
 	RenderingDevice *rd = nullptr;
 
 public:
@@ -76,7 +77,8 @@ public:
 	void update_and_relight(RadianceCache &p_cache, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
 	void configure_render_buffers(RenderSceneBuffersRD &p_buffers);
 	bool supports_samples(RD::TextureSamples p_samples) const { return supported_sample_mask & (1u << p_samples); }
-	bool render_lighting(const FrameInput &p_frame, BitField<RD::DrawFlags> p_flags, const Vector<Color> &p_clear);
+	bool prewarm_direct_subpass() const { return direct_subpass_supported && !cache_kernels; }
+	bool render_lighting(const FrameInput &p_frame, BitField<RD::DrawFlags> p_flags, const Vector<Color> &p_clear, RID p_subpass_framebuffer, RD::DrawListID p_subpass_draw);
 	void resolve_velocity(const RenderDataRD &p_render_data);
 	RID get_debug_route_framebuffer(RenderSceneBuffersRD &p_buffers) const;
 	void render_debug(const RenderDataRD &p_render_data, RSE::ViewportDebugDraw p_mode, bool p_gbuffer_drawn, bool p_route_drawn);

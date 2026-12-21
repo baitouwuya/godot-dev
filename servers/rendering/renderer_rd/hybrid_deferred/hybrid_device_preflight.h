@@ -46,7 +46,7 @@ String get_hybrid_device_unsupported_reason(const Device &p_rd) {
 	}
 
 	// Geometry uses the existing four clustered sets; metadata is read by fullscreen lighting,
-	// not bound as another fragment storage buffer alongside six color outputs.
+	// not bound as another fragment storage buffer alongside five color outputs.
 	const uint64_t attachments = p_rd.limit_get(RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS);
 	if (attachments < HybridBuffers::MRT_COUNT) {
 		return vformat("requires %d simultaneous color attachments, found %d", HybridBuffers::MRT_COUNT, attachments);
@@ -58,7 +58,7 @@ String get_hybrid_device_unsupported_reason(const Device &p_rd) {
 	// Set 1: four atlases, lightmaps, voxel volumes, scene textures (including SSCS), cache volumes.
 	// Bindings 42-44: filtered diffuse, specular and receiver geometry for each eye.
 	constexpr uint32_t pass_textures = 4 + 16 + 8 + 13 + 2 + 3 * RendererSceneRender::MAX_RENDER_VIEWS;
-	constexpr uint32_t lighting_textures = 7 + pass_textures + 11; // Base + pass + lighting (including occupancy).
+	constexpr uint32_t lighting_textures = 7 + pass_textures + 9; // Base + pass + lighting (including occupancy).
 	// The 11 read-only SSBOs share the D3D12 SRV budget. Capture and material feedback are UAVs.
 	if (api == "D3D12") {
 		if (p_rd.limit_get(RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE) < lighting_textures + 11) {
@@ -104,9 +104,12 @@ String get_hybrid_device_unsupported_reason(const Device &p_rd) {
 		return "requires 8x8 compute workgroups";
 	}
 
+	if (!p_rd.texture_is_format_supported_for_usage(HybridBuffers::RADIANCE_FORMAT, HybridBuffers::MRT_USAGE)) {
+		return "requires sampleable B10G11R11_UFLOAT radiance attachments";
+	}
 	for (RD::DataFormat format : HybridBuffers::FORMATS) {
 		if (!p_rd.texture_is_format_supported_for_usage(format, HybridBuffers::MRT_USAGE)) {
-			return "requires sampleable RGBA8_UNORM, RGBA16_UNORM, B10G11R11_UFLOAT, R32_UINT and RG16F color attachments";
+			return "requires sampleable RGBA8_UNORM, RGBA16_UNORM, RG32_UINT and RG16F color attachments";
 		}
 	}
 	// Retain Phase A's storage checks for normal/roughness, velocity and resolved depth.

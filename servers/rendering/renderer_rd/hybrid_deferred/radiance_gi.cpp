@@ -301,7 +301,7 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const RD::Uniform ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, eye.frame_uniforms);
 	Kernels &k = *kernels;
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Hi-Z");
-	LocalVector<RD::Uniform> base_uniforms = { ubo, texture(1, p_depth), texture(2, mrt(HybridBuffers::NORMALS)), texture(3, mrt(HybridBuffers::SURFACE)), texture(4, mrt(HybridBuffers::METADATA_INDEX)),
+	LocalVector<RD::Uniform> base_uniforms = { ubo, texture(1, p_depth), texture(2, mrt(HybridBuffers::NORMALS)), texture(3, mrt(HybridBuffers::SURFACE)), texture(4, mrt(HybridBuffers::INDEX_EMISSION)),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_buffers.get_metadata_buffer()), image(7, eye.hiz_mips[0]), image(8, current.geometry), texture(10, p_normal_roughness) };
 	if (source_variant != 0) {
 		base_uniforms.push_back(texture(5, mrt(HybridBuffers::VELOCITY)));
@@ -325,7 +325,8 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	}
 	const RD::Uniform depth = texture(1, eye.hiz);
 	const RD::Uniform geometry = texture(2, current.geometry);
-	const RD::Uniform velocity = texture(3, eye.motion);
+	const RID motion = source_variant == 0 ? mrt(HybridBuffers::VELOCITY) : eye.motion;
+	const RD::Uniform velocity = texture(3, motion);
 	const RD::Uniform previous_geometry = texture(4, previous.geometry);
 	const RD::Uniform previous_radiance = texture(5, previous.radiance);
 	const auto cache_set = [&](uint32_t p_pass) {
@@ -363,7 +364,7 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	}
 	const int passes = CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/denoiser_passes")), 0, 5);
 	const RD::Uniform g = texture(1, current.geometry);
-	const RD::Uniform m = texture(2, eye.motion);
+	const RD::Uniform m = texture(2, motion);
 	const RD::Uniform old_g = texture(3, previous.geometry);
 	// Keep the local, premultiplied part of E/pi separate from the visible sky.
 	// Transport both with exactly the same receiver weights, before tracing any

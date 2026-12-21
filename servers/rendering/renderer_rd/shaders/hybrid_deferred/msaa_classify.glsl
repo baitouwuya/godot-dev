@@ -8,6 +8,7 @@
 
 #include "lighting_push_inc.glsl"
 #include "gbuffer_read_inc.glsl"
+#define CLASSIFY_MSAA
 #define GBUFFER_SET 0
 #include "lighting_inputs_inc.glsl"
 
@@ -47,11 +48,10 @@ void main() {
 	uint mask = 1u;
 	float center = depth;
 	if (inside) {
-		uint owner = texelFetch(rt_index, FETCH_COORD, 0).r;
+		uvec2 owner = texelFetch(rt_index_emission, FETCH_COORD, 0).xy;
 		vec4 normals = texelFetch(rt_normals, FETCH_COORD, 0);
 		vec4 albedo = texelFetch(rt_albedo, FETCH_COORD, 0);
 		vec4 surface = texelFetch(rt_surface, FETCH_COORD, 0);
-		vec3 emission = texelFetch(rt_emission, FETCH_COORD, 0).rgb;
 		vec2 motion = texelFetch(rt_motion, FETCH_COORD, 0).xy;
 		uint matching = 1u;
 		vec4 z = vec4(depth);
@@ -64,23 +64,21 @@ void main() {
 			}
 			// The index includes the BRDF flag and identifies the metadata
 			// row. Keep all quantized material channels and velocity exact.
-			if (texelFetch(rt_index, FETCH_COORD, i).r != owner) {
+			if (texelFetch(rt_index_emission, FETCH_COORD, i).xy != owner) {
 				continue;
 			}
 			// Issue the independent material reads together on interiors.
 			bvec3 material = bvec3(texelFetch(rt_normals, FETCH_COORD, i) == normals,
 					texelFetch(rt_albedo, FETCH_COORD, i) == albedo,
 					texelFetch(rt_surface, FETCH_COORD, i) == surface);
-			bvec2 auxiliary = bvec2(texelFetch(rt_emission, FETCH_COORD, i).rgb == emission,
-					texelFetch(rt_motion, FETCH_COORD, i).xy == motion);
-			if (all(material) && all(auxiliary)) {
+			if (all(material) && texelFetch(rt_motion, FETCH_COORD, i).xy == motion) {
 				matching |= 1u << i;
 				if (sample_z == depth) {
 					mask |= 1u << i;
 				}
 			}
 		}
-		if (params.sample_count == 4u && matching == 15u && owner != 0u && coplanar(lane, z)) {
+		if (params.sample_count == 4u && matching == 15u && owner.x != 0u && coplanar(lane, z)) {
 			// Opposite samples straddle the center. Avoid a sample-zero
 			// offset in lighting, shadows and feedback on sloping surfaces.
 			center = (z.x + z.w) * 0.5;

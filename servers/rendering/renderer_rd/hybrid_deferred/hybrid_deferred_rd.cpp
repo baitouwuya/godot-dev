@@ -92,7 +92,8 @@ struct HybridDeferredRD::Pipelines {
 	RID debug_version;
 	// Layout bits: separate specular, array source, MSAA, radiance history.
 	static constexpr uint32_t LIGHTING_LAYOUTS = 8;
-	PipelineCacheRD lighting[2 * LIGHTING_LAYOUTS];
+	static constexpr uint32_t DIRECT_SUBPASS = 2 * LIGHTING_LAYOUTS;
+	PipelineCacheRD lighting[DIRECT_SUBPASS + 2];
 	uint32_t pcf_samples = 0;
 	PipelineCacheRD velocity[2];
 	PipelineCacheRD debug_draw[DEBUG_VARIANT_COUNT * 2];
@@ -142,8 +143,10 @@ void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	// Match the dynamic binding of the existing opaque uniform set exactly.
 	const String history = "\n#define WRITE_RADIANCE\n";
 	Vector<String> lighting_variants;
-	for (uint32_t i = 0; i < std::size(p.lighting); i++) {
-		lighting_variants.push_back((i & 1 ? split : "") + (i & 2 ? stereo : "") + (i & 4 ? ms : "") + (i & Pipelines::LIGHTING_LAYOUTS ? history : ""));
+	direct_subpass_supported = HybridBuffers::supports_direct_subpass();
+	const uint32_t layouts = direct_subpass_supported ? std::size(p.lighting) : Pipelines::DIRECT_SUBPASS;
+	for (uint32_t i = 0; i < layouts; i++) {
+		lighting_variants.push_back((i & 1 ? split : "") + (i & 2 ? stereo : "") + (i & 4 ? ms : "") + (i & Pipelines::LIGHTING_LAYOUTS ? history : "") + (i >= Pipelines::DIRECT_SUBPASS ? "\n#define DIRECT_SUBPASS\n" : ""));
 	}
 	p.direct.initialize(lighting_variants, r_scene_defines, {}, { ShaderRD::DynamicBuffer::encode(1, 2) });
 	p.classify.initialize(Vector<String>{ ms, ms + stereo });
@@ -174,8 +177,8 @@ void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	p.direct_version = p.direct.version_create();
 	p.classify_version = p.classify.version_create();
 	p.resolve_version = p.resolve.version_create();
-	for (uint32_t i = 0; i < std::size(p.lighting); i++) {
-		const uint32_t outputs = 2 + (i & 1) + (i >= Pipelines::LIGHTING_LAYOUTS);
+	for (int i = 0; i < lighting_variants.size(); i++) {
+		const uint32_t outputs = 1 + (i & 1) + ((i & Pipelines::LIGHTING_LAYOUTS) != 0);
 		p.lighting[i].setup(p.direct.version_get_shader(p.direct_version, i), RD::RENDER_PRIMITIVE_TRIANGLES, {}, {}, {}, RD::PipelineColorBlendState::create_disabled(outputs));
 	}
 	for (uint32_t i = 0; i < 2; i++) {
@@ -258,7 +261,8 @@ void HybridDeferredRD::configure_render_buffers(RenderSceneBuffersRD &p_buffers)
 	}
 }
 
-bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::DrawFlags> p_flags, const Vector<Color> &p_clear) {
+bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::DrawFlags> p_flags, const Vector<Color> &p_clear, RID p_subpass_framebuffer, RD::DrawListID p_subpass_draw) {
+	const bool subpass = p_subpass_framebuffer.is_valid();
 	RenderSceneBuffersRD &rb = *p_frame.render_data.render_buffers.ptr();
 	Ref<HybridBuffers> buffers = rb.get_custom_data(RB_SCOPE_HYBRID_DEFERRED);
 	const uint32_t views = rb.get_view_count();
@@ -293,12 +297,15 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	const uint32_t array_source = views > 1;
 	RID classify_set;
 	LocalVector<RD::Uniform> uniforms;
-	for (uint32_t i = 0; i < HybridBuffers::MRT_COUNT; i++) {
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, i, buffers->get_mrt(HybridBuffers::Attachment(i))));
+	for (uint32_t i = 0; i < HybridBuffers::VELOCITY; i++) {
+		uniforms.push_back(RD::Uniform(subpass ? RD::UNIFORM_TYPE_INPUT_ATTACHMENT : RD::UNIFORM_TYPE_TEXTURE, i, buffers->get_mrt(HybridBuffers::Attachment(i))));
 	}
-	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, depth));
+	if (!subpass) {
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, depth));
+	}
 	if (msaa) {
 		LocalVector<RD::Uniform> classify_uniforms(uniforms);
+		classify_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, buffers->get_mrt(HybridBuffers::VELOCITY)));
 		classify_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, buffers->get_msaa_reuse_mask()));
 		ERR_FAIL_COND_V(pipelines->classify_pipelines[array_source].is_null(), false);
 		classify_set = sets->get_cache_vec(pipelines->classify_shaders[array_source], 0, classify_uniforms);
@@ -318,10 +325,10 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 	// whole opaque list available for forward rendering, even for BG_KEEP.
 	for (uint32_t v = 0; v < views; v++) {
 		Eye &eye = eyes[v];
-		eye.radiance = radiance_gi.render(*buffers.ptr(), p_frame.render_data, v, depth, p_frame.normal_roughness);
+		eye.radiance = !subpass && radiance_gi.render(*buffers.ptr(), p_frame.render_data, v, depth, p_frame.normal_roughness);
 		const HybridBuffers::View &view = buffers->get_view(v);
 		const uint32_t layout = group + (msaa ? 4 : 0);
-		const uint32_t direct_variant = layout + (eye.radiance ? Pipelines::LIGHTING_LAYOUTS : 0);
+		const uint32_t direct_variant = layout + (subpass ? Pipelines::DIRECT_SUBPASS : (eye.radiance ? Pipelines::LIGHTING_LAYOUTS : 0));
 		const RID direct = pipelines->direct.version_get_shader(pipelines->direct_version, direct_variant);
 		ERR_FAIL_COND_V(direct.is_null(), false);
 		LocalVector<RD::Uniform> lighting_uniforms(uniforms);
@@ -335,20 +342,20 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		ERR_FAIL_COND_V(eye.lighting_set.is_null(), false);
 		const ViewInput &input = p_frame.views[v];
 		const RID color = msaa ? rb.get_color_msaa(v) : rb.get_internal_texture(v);
-		const RID velocity = rb.get_velocity_buffer(msaa, v);
-		ERR_FAIL_COND_V(color.is_null() || velocity.is_null() || split != input.specular_target.is_valid(), false);
-		// No depth attachment: the G-buffer depth is sampled by lighting.
+		ERR_FAIL_COND_V(color.is_null() || split != input.specular_target.is_valid(), false);
+		// Stored lighting reads depth as a texture. Subpass lighting reads
+		// the depth-equal value via the integer color input instead.
 		eye.lighting_flags = p_flags;
-		RID target;
+		RID target = p_subpass_framebuffer;
 		if (eye.radiance) {
 			const RID history = msaa ? buffers->get_msaa_radiance() : view.history[view.read_index ^ 1].radiance;
-			target = split ? fbs->get_cache(color, input.specular_target, velocity, history) : fbs->get_cache(color, velocity, history);
+			target = split ? fbs->get_cache(color, input.specular_target, history) : fbs->get_cache(color, history);
 			// History is only sampled behind valid geometry. It has no caller
-			// clear value and must not shift the BG_KEEP or velocity clears.
-			eye.lighting_flags.clear_flag(split ? RD::DRAW_CLEAR_COLOR_3 : RD::DRAW_CLEAR_COLOR_2);
-			eye.lighting_flags.set_flag(split ? RD::DRAW_IGNORE_COLOR_3 : RD::DRAW_IGNORE_COLOR_2);
-		} else {
-			target = split ? fbs->get_cache(color, input.specular_target, velocity) : fbs->get_cache(color, velocity);
+			// clear value and must not inherit the original velocity clear.
+			eye.lighting_flags.clear_flag(split ? RD::DRAW_CLEAR_COLOR_2 : RD::DRAW_CLEAR_COLOR_1);
+			eye.lighting_flags.set_flag(split ? RD::DRAW_IGNORE_COLOR_2 : RD::DRAW_IGNORE_COLOR_1);
+		} else if (!subpass) {
+			target = split ? fbs->get_cache(color, input.specular_target) : fbs->get_cache(color);
 		}
 		ERR_FAIL_COND_V(target.is_null(), false);
 		const auto format = rd->framebuffer_get_format(target);
@@ -356,7 +363,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		eye.lighting_fb = target;
 		// ID 4 removes the bilateral gather entirely for full-rate GI.
 		const uint32_t full_rate = uint32_t(eye.radiance && view.signal_scale == 1) << 4;
-		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format, false, 0, lighting_features | full_rate);
+		eye.lighting_pipeline = pipelines->lighting[direct_variant].get_render_pipeline(RD::INVALID_ID, format, false, subpass ? 1 : 0, lighting_features | full_rate);
 		ERR_FAIL_COND_V(eye.lighting_pipeline.is_null(), false);
 	}
 	HybridGPU::LightingPushConstant pc = {};
@@ -371,7 +378,9 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 		const Eye &eye = eyes[v];
 		pc.view_index = v;
 		bool captured = eye.radiance;
-		RSG::viewport->capture_pass_timestamp("Hybrid Deferred Direct+Composite");
+		if (!subpass) {
+			RSG::viewport->capture_pass_timestamp("Hybrid Deferred Direct+Composite");
+		}
 		if (msaa) {
 			RD::ComputeListID list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, pipelines->classify_pipelines[array_source]);
@@ -382,7 +391,7 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 			rd->compute_list_end();
 		}
 
-		RD::DrawListID list = rd->draw_list_begin(eye.lighting_fb, eye.lighting_flags, p_clear, 0, 0, region);
+		RD::DrawListID list = subpass ? p_subpass_draw : rd->draw_list_begin(eye.lighting_fb, eye.lighting_flags, p_clear, 0, 0, region);
 		rd->draw_list_bind_render_pipeline(list, eye.lighting_pipeline);
 		rd->draw_list_bind_uniform_set(list, p_frame.scene_set, 0);
 		rd->draw_list_bind_uniform_set(list, p_frame.pass_set, 1);
@@ -391,6 +400,9 @@ bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::D
 			pc.sample_index = sample;
 			rd->draw_list_set_push_constant(list, &pc, sizeof(pc));
 			rd->draw_list_draw(list, false, 1, 3);
+		}
+		if (subpass) {
+			return true; // Caller owns the multipass draw list.
 		}
 		rd->draw_list_end();
 		if (msaa && captured) {
@@ -421,7 +433,7 @@ void HybridDeferredRD::resolve_velocity(const RenderDataRD &p_render_data) {
 		const RD::TextureFormat format = rd->texture_get_format(destination);
 		if (!(format.usage_bits & RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT)) {
 			// A resolve-only XR override cannot be a raster target. Retain its native
-			// velocity resolve contract; the six G-buffer attachments are never resolved this way.
+			// velocity resolve contract; never average the integer material or owner.
 			rd->texture_resolve_multisample(rb.get_velocity_buffer(true, v), destination);
 			continue;
 		}
@@ -502,7 +514,7 @@ void HybridDeferredRD::render_debug(const RenderDataRD &p_render_data, RSE::View
 					variant = msaa ? DEBUG_GBUFFER_MSAA : DEBUG_GBUFFER;
 					push.option = normals;
 					bind(buffers->get_mrt(normals ? HybridBuffers::NORMALS : HybridBuffers::ALBEDO_METALLIC));
-					bind(buffers->get_mrt(HybridBuffers::METADATA_INDEX));
+					bind(buffers->get_mrt(HybridBuffers::INDEX_EMISSION));
 				}
 			} break;
 			case RSE::VIEWPORT_DEBUG_DRAW_HYBRID_MATERIAL_ROUTE: {
@@ -512,7 +524,7 @@ void HybridDeferredRD::render_debug(const RenderDataRD &p_render_data, RSE::View
 					bind(rb.get_texture(RB_SCOPE_HYBRID_DEFERRED, SNAME("debug_transparent_coverage")));
 					if (p_gbuffer_drawn) {
 						variant = msaa ? DEBUG_ROUTE_MSAA : DEBUG_ROUTE;
-						bind(buffers->get_mrt(HybridBuffers::METADATA_INDEX));
+						bind(buffers->get_mrt(HybridBuffers::INDEX_EMISSION));
 					}
 				}
 			} break;

@@ -59,15 +59,11 @@ layout(r32ui, set = 2, binding = 12) uniform restrict readonly uimage2D reuse_ma
 layout(location = 0) out vec4 color_out;
 #ifdef MODE_SEPARATE_SPECULAR
 layout(location = 1) out vec4 specular_out;
-layout(location = 2) out vec2 velocity_out;
-#ifdef WRITE_RADIANCE
-layout(location = 3) out vec4 scene_radiance;
-#endif
-#else
-layout(location = 1) out vec2 velocity_out;
 #ifdef WRITE_RADIANCE
 layout(location = 2) out vec4 scene_radiance;
 #endif
+#elif defined(WRITE_RADIANCE)
+layout(location = 1) out vec4 scene_radiance;
 #endif
 
 #include "gbuffer_read_inc.glsl"
@@ -129,6 +125,8 @@ void main() {
 	}
 	gl_SampleMask[0] = int(params.sample_index == 0u ? mask : bit);
 	float depth = planar ? uintBitsToFloat(reuse & ~MSAA_PLANE_BIT) : FETCH(rt_depth).r;
+#elif defined(DIRECT_SUBPASS)
+	float depth = uintBitsToFloat(FETCH(rt_index_emission).z);
 #else
 	float depth = FETCH(rt_depth).r;
 #endif
@@ -144,7 +142,7 @@ void main() {
 #endif
 #include "../clustered_coordinates_inc.glsl"
 
-	uint raw_index = FETCH(rt_index).r;
+	uint raw_index = FETCH(rt_index_emission).x;
 	uint instance_index;
 	if (!gbuffer_unpack_index(raw_index, params.metadata_count, instance_index)) {
 		// Preserve BG_KEEP, clear color and the upscaler's velocity sentinel.
@@ -235,13 +233,15 @@ void main() {
 
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
 	vec3 diffuse = (diffuse_light * albedo * ao + ambient_light) * (1.0 - metallic);
-	vec3 emission = FETCH(rt_emission).rgb;
+	// Decode emission here, not across the entire clustered light loop.
+	vec3 emission = gbuffer_unpack_emission(FETCH(rt_index_emission).y);
 	vec3 reflected = (direct_specular_light * ao + indirect_specular_light) * fog.a;
 #ifdef WRITE_RADIANCE
 	// Match cache transport, without camera specular, fog or display gain.
 	vec3 reflectance = gi_transport_reflectance(albedo, metallic, specular, roughness);
 	vec3 recursive = gi_recursive_reflectance(reflectance, hybrid_cache.bounce_intensity);
-	vec3 feedback = diffuse_light * ao * reflectance + feedback_indirect * recursive + emission;
+	vec3 outgoing = fma(diffuse_light * ao, reflectance, emission);
+	vec3 feedback = outgoing + feedback_indirect * recursive;
 	// Finite maxima of R11G11B10F (also the MSAA capture source).
 	scene_radiance = vec4(clamp(feedback, vec3(0.0), vec3(65024.0, 65024.0, 64512.0)), 1.0);
 #endif
@@ -252,5 +252,4 @@ void main() {
 #else
 	color_out = vec4(transmitted + reflected, scene_data.pass_alpha_multiplier);
 #endif
-	velocity_out = FETCH(rt_motion).xy;
 }

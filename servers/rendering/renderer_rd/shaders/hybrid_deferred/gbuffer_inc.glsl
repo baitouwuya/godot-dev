@@ -20,8 +20,25 @@ void gbuffer_unpack_albedo_metallic(vec4 enc, out vec3 albedo, out float metalli
 	metallic = enc.a;
 }
 
-// RT4 must be cleared to zero. Never interpolate or average these indices.
-// Bit 31 stores the diffuse Burley model flag so RT3 can use R11G11B10F.
+// Store the old unsigned R11G11B10F payload beside the integer owner. The
+// 5-bit exponents have the same bias as half. Truncate the significands
+// directly (including subnormals) rather than rounding through FP16 first.
+uint gbuffer_pack_emission(vec3 rgb) {
+	vec3 e = clamp(rgb, vec3(0.0), vec3(65024.0, 65024.0, 64512.0));
+	const float min_normal = 1.0 / 16384.0;
+	uvec3 bits = floatBitsToUint(max(e, vec3(min_normal))) - 0x38000000u;
+	uvec3 subnormal = uvec3(min(e, vec3(min_normal)) * vec3(1048576.0, 1048576.0, 524288.0));
+	uvec3 enc = mix(subnormal, bits >> uvec3(17, 17, 18), greaterThanEqual(e, vec3(min_normal)));
+	return enc.x | (enc.y << 11u) | (enc.z << 22u);
+}
+
+vec3 gbuffer_unpack_emission(uint word) {
+	uint rg = ((word & 0x7ffu) << 4u) | ((word & 0x3ff800u) << 9u);
+	return vec3(unpackHalf2x16(rg), unpackHalf2x16((word >> 22u) << 5u).x);
+}
+
+// RT3.x must be cleared to zero. Never interpolate or average these indices.
+// Bit 31 stores the diffuse Burley model flag.
 const uint GBUFFER_BURLEY_BIT = 0x80000000u;
 const uint GBUFFER_INDEX_MASK = 0x7fffffffu;
 

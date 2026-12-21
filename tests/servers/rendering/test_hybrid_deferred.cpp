@@ -342,15 +342,15 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	CHECK_FALSE(OS::is_clustered_rendering_method("dummy"));
 
 	TestDevice device;
-	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 6;
+	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 5;
 	device.limits[RD::LIMIT_MAX_BOUND_UNIFORM_SETS] = 4;
 	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes() - 1;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("scene uniform buffer"));
 	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes();
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 66;
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 67;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 64;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_UNIFORM_SET] = 65;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 67;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 65;
 	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET] = 11;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
 	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_UNIFORM_SET] = 12;
@@ -358,9 +358,9 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("descriptor"));
 	device.limits[RD::LIMIT_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE] = 13;
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
-	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 5;
+	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 4;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("color attachments"));
-	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 6;
+	device.limits[RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS] = 5;
 	device.limits[RD::LIMIT_MAX_PUSH_CONSTANT_SIZE] = 31;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("push constant"));
 	device.limits[RD::LIMIT_MAX_PUSH_CONSTANT_SIZE] = 32;
@@ -378,9 +378,9 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	device.unsupported_format = RD::DATA_FORMAT_MAX;
 
 	device.api = "D3D12";
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 77;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 75;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("SRVs"));
-	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 78;
+	device.limits[RD::LIMIT_MAX_TEXTURES_PER_SHADER_STAGE] = 76;
 	device.limits[RD::LIMIT_MAX_PUSH_CONSTANT_SIZE] = 0;
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
 	device.api = "Metal";
@@ -395,7 +395,7 @@ TEST_CASE("[HybridDeferred] Clustered renderer capability and native device pref
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("unsupported RenderingDevice API 'WebGPU'"));
 }
 
-TEST_CASE("[HybridDeferred] Metal requires R32UI color and storage support independently of texture atomics") {
+TEST_CASE("[HybridDeferred] Metal requires RG32UI material color and R32UI storage independently of texture atomics") {
 	TestDevice device;
 	device.api = "Metal";
 	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes();
@@ -404,7 +404,12 @@ TEST_CASE("[HybridDeferred] Metal requires R32UI color and storage support indep
 	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
 
 	device.unsupported_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
+	device.unsupported_format = RD::DATA_FORMAT_R32G32_UINT;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("color attachments"));
+	device.unsupported_format = RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32;
+	CHECK(get_hybrid_device_unsupported_reason(device).contains("radiance attachments"));
+	device.unsupported_format = RD::DATA_FORMAT_R32_UINT;
 	device.unsupported_usage = RD::TEXTURE_USAGE_STORAGE_BIT;
 	CHECK(get_hybrid_device_unsupported_reason(device).contains("storage volumes"));
 }

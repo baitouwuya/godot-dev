@@ -54,18 +54,17 @@ public:
 		ALBEDO_METALLIC,
 		NORMALS,
 		SURFACE,
-		EMISSION,
-		METADATA_INDEX,
+		INDEX_EMISSION,
 		VELOCITY,
 		MRT_COUNT,
 	};
-	static_assert(MRT_COUNT == 6);
+	static_assert(MRT_COUNT == 5);
+	static constexpr RD::DataFormat RADIANCE_FORMAT = RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32;
 	static constexpr RD::DataFormat FORMATS[MRT_COUNT] = {
 		RD::DATA_FORMAT_R8G8B8A8_UNORM,
 		RD::DATA_FORMAT_R16G16B16A16_UNORM,
 		RD::DATA_FORMAT_R8G8B8A8_UNORM,
-		RD::DATA_FORMAT_B10G11R11_UFLOAT_PACK32,
-		RD::DATA_FORMAT_R32_UINT,
+		RD::DATA_FORMAT_R32G32_UINT,
 		RD::DATA_FORMAT_R16G16_SFLOAT,
 	};
 	static constexpr uint32_t MRT_USAGE = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
@@ -115,7 +114,8 @@ private:
 	Ref<RadianceCache> world_cache;
 	RenderSceneBuffersRD *buffers = nullptr;
 	LocalVector<View> views;
-	RID layered_mrt[MRT_COUNT];
+	bool direct_subpass = false;
+	RID layered_mrt[VELOCITY]; // Velocity belongs to RenderSceneBuffersRD.
 	RID msaa_reuse_mask;
 	RID msaa_radiance;
 	// Multiview draws share one instance stream and thus one metadata table.
@@ -124,6 +124,8 @@ private:
 	uint32_t metadata_capacity = 0;
 	uint32_t metadata_count = 0;
 
+	static RD::AttachmentFormat get_material_format(uint32_t p_index, RD::TextureSamples p_samples, bool p_subpass);
+	static Vector<RD::FramebufferPass> get_direct_passes(bool p_split);
 	bool allocate_radiance(uint32_t p_view, bool p_half_resolution);
 
 public:
@@ -133,12 +135,14 @@ public:
 	RadianceCache *get_world_cache() const { return world_cache.ptr(); }
 	bool is_configured() const { return buffers != nullptr; }
 	static bool supports_samples(RD::TextureSamples p_samples);
-	static RD::FramebufferFormatID get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage);
-	RID get_framebuffer() const;
-	RID get_mrt(Attachment p_attachment) const { return layered_mrt[p_attachment]; }
+	static bool supports_direct_subpass();
+	static RD::FramebufferFormatID get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage, RD::DataFormat p_color, RD::DataFormat p_specular);
+	bool uses_direct_subpass() const { return direct_subpass; }
+	RID get_framebuffer(RID p_specular) const;
+	RID get_mrt(Attachment p_attachment) const;
 	RID get_msaa_reuse_mask() const { return msaa_reuse_mask; }
 	RID get_msaa_radiance() const { return msaa_radiance; }
-	static RID get_sampled_depth(RenderSceneBuffersRD &p_buffers);
+	static RID get_sampled_depth(RenderSceneBuffersRD &p_buffers, bool p_require_d32 = false);
 	const View &get_view(uint32_t p_view) const { return views[p_view]; }
 	RID get_radiance_diffuse(uint32_t p_view) const;
 	RID get_radiance_specular(uint32_t p_view) const;
