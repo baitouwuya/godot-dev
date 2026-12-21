@@ -155,6 +155,7 @@ static uint32_t brick_index(const Vector3i &p_world, int p_cascade) {
 }
 
 void RadianceCache::prepare_world_region_query(RID p_scenario, const Vector3 &p_camera, LocalVector<AABB> &r_regions) {
+	camera_position = p_camera;
 	const bool reset = frame == 0 || p_scenario != scenario;
 	if (reset) {
 		previous.clear();

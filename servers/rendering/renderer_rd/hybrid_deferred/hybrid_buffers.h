@@ -109,6 +109,7 @@ public:
 		bool allocated = false;
 		uint32_t read_index = 0;
 		bool history_valid = false;
+		bool previous_hwrt = false;
 	};
 
 private:

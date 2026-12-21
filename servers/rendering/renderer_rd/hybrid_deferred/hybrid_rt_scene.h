@@ -30,9 +30,7 @@
 
 #pragma once
 
-#include "core/templates/rid.h"
-
-class RenderDataRD;
+#include "servers/rendering/renderer_scene_render.h"
 
 namespace RendererRD {
 
@@ -44,11 +42,9 @@ class HybridRTScene {
 	uint32_t instance_count = 0;
 	uint64_t blas_invalidation = 0;
 
-	void _clear();
-
 public:
 	// std430: struct RTInstanceData { vec4 albedo_roughness; vec4 emission_metallic; };
-	// layout(std430, ...) readonly buffer SurfaceCards { RTInstanceData cards[]; };
+	// layout(std430, ...) readonly buffer RTInstances { RTInstanceData rt_instances[]; };
 	// For a committed triangle, index with rayQueryGetIntersectionInstanceCustomIndexEXT(q, true).
 	// One record per opaque surface per transform. RGB is scene-linear, before exposure.
 	struct alignas(16) RTInstanceData {
@@ -65,8 +61,9 @@ public:
 
 	static bool is_supported();
 	// Call on the render thread outside command lists, before binding either resource.
-	// Transforms and query rays use world space. No RenderDataRD pointers are retained.
-	void update(const RenderDataRD &p_render_data, float p_max_distance);
+	// Transforms and query rays use world space. No geometry pointers are retained.
+	void update(const LocalVector<RendererSceneRender::WorldRegionGeometry> &p_geometry, const Vector3 &p_camera, float p_max_distance);
+	void clear();
 	bool is_valid() const;
 	RID get_tlas() const { return is_valid() ? tlas : RID(); }
 	RID get_instance_data_buffer() const { return is_valid() ? instance_data_buffer : RID(); }

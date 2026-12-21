@@ -1,10 +1,13 @@
 #[compute]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
 
 #extension GL_EXT_samplerless_texture_functions : require
+#ifdef USE_HARDWARE_RAY_TRACING
+#extension GL_EXT_ray_query : require
+#endif
 
 #include "../oct_inc.glsl"
 #include "radiance_gi_inc.glsl"

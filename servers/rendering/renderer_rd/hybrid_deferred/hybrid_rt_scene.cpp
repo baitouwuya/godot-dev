@@ -34,8 +34,8 @@
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
-#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/storage/variant_converters.h"
 
 namespace RendererRD {
 
@@ -75,27 +75,28 @@ bool get_opaque_card(RID p_material, RTInstanceData &r_card) {
 		Variant value = materials->material_get_param(p_material, p_name);
 		return value.get_type() == Variant::NIL ? shader->get_default_parameter(p_name) : value;
 	};
-	const Variant albedo = param(SNAME("albedo"));
-	const Variant emission = param(SNAME("emission"));
+	// Match the material UBO conversion: source colors are sRGB, plain vec3/vec4
+	// ShaderMaterial uniforms are already linear. Texture detail lives in the cache.
+	auto store_rgb = [&](const StringName &p_name, float *r_rgb, float p_scale) {
+		const Variant value = param(p_name);
+		if (value.get_type() != Variant::COLOR && value.get_type() != Variant::VECTOR3 && value.get_type() != Variant::VECTOR4) {
+			return;
+		}
+		const bool linearize = shader->uniforms[p_name].hint != ShaderLanguage::ShaderNode::Uniform::HINT_COLOR_CONVERSION_DISABLED;
+		const Vector4 color = convert_to_vector<Vector4>(value, linearize);
+		for (int i = 0; i < 3; ++i) {
+			r_rgb[i] = color[i] * p_scale;
+		}
+	};
+	const Variant energy = param(SNAME("emission_energy"));
+	store_rgb(SNAME("albedo"), r_card.albedo_roughness, 1.0f);
+	store_rgb(SNAME("emission"), r_card.emission_metallic, energy.is_num() ? float(energy) : 1.0f);
 	const Variant roughness = param(SNAME("roughness"));
 	const Variant metallic = param(SNAME("metallic"));
-	if (albedo.get_type() == Variant::COLOR) {
-		const Color color = Color(albedo).srgb_to_linear();
-		for (int i = 0; i < 3; ++i) {
-			r_card.albedo_roughness[i] = color[i];
-		}
-	}
-	if (emission.get_type() == Variant::COLOR) {
-		const Variant energy = param(SNAME("emission_energy"));
-		const Color color = Color(emission).srgb_to_linear() * (energy.get_type() == Variant::FLOAT ? float(energy) : 1.0f);
-		for (int i = 0; i < 3; ++i) {
-			r_card.emission_metallic[i] = color[i];
-		}
-	}
-	if (roughness.get_type() == Variant::FLOAT) {
+	if (roughness.is_num()) {
 		r_card.albedo_roughness[3] = roughness;
 	}
-	if (metallic.get_type() == Variant::FLOAT) {
+	if (metallic.is_num()) {
 		r_card.emission_metallic[3] = metallic;
 	}
 	return true;
@@ -124,10 +125,10 @@ void gather_surfaces(RID p_mesh, const RenderGeometryInstanceBase::Data &p_data,
 } // namespace
 
 HybridRTScene::~HybridRTScene() {
-	_clear();
+	clear();
 }
 
-void HybridRTScene::_clear() {
+void HybridRTScene::clear() {
 	if (tlas.is_valid()) {
 		RD::get_singleton()->free_rid(tlas);
 		tlas = RID();
@@ -150,32 +151,31 @@ bool HybridRTScene::is_valid() const {
 	return instance_count != 0 && blas_invalidation == MeshStorage::get_singleton()->get_blas_invalidation();
 }
 
-void HybridRTScene::update(const RenderDataRD &p_render_data, float p_max_distance) {
+void HybridRTScene::update(const LocalVector<RendererSceneRender::WorldRegionGeometry> &p_geometry, const Vector3 &p_camera, float p_max_distance) {
 	instance_count = 0;
-	if (!is_supported() || !p_render_data.instances || !p_render_data.scene_data || p_max_distance <= 0.0f) {
-		_clear();
+	if (p_geometry.is_empty() || !is_supported() || p_max_distance <= 0.0f) {
+		clear();
 		return;
 	}
 
 	MeshStorage *meshes = MeshStorage::get_singleton();
-	const Vector3 camera = p_render_data.scene_data->cam_transform.origin;
 	const real_t radius_squared = real_t(p_max_distance) * p_max_distance;
 	auto nearby = [&](const AABB &p_bounds) {
-		return camera.distance_squared_to(camera.clamp(p_bounds.position, p_bounds.get_end())) <= radius_squared;
+		return p_camera.distance_squared_to(p_camera.clamp(p_bounds.position, p_bounds.get_end())) <= radius_squared;
 	};
 	LocalVector<RD::AccelerationStructureInstance> instances;
 	LocalVector<RTInstanceData> cards;
 	LocalVector<RTSurface> surfaces;
-	for (uint32_t i = 0; i < p_render_data.instances->size(); ++i) {
-		const auto *geometry = static_cast<const RenderGeometryInstanceBase *>((*p_render_data.instances)[i]);
+	for (const auto &entry : p_geometry) {
+		const auto *geometry = static_cast<const RenderGeometryInstanceBase *>(entry.geometry);
 		const RenderGeometryInstanceBase::Data &data = *geometry->data;
 		const bool multi = data.base_type == RSE::INSTANCE_MULTIMESH;
 		if ((!multi && data.base_type != RSE::INSTANCE_MESH) || geometry->mesh_instance.is_valid() || data.skeleton.is_valid() ||
-				geometry->force_alpha < 1.0f || geometry->parent_fade_alpha < 1.0f || !nearby(geometry->transformed_aabb)) {
+				geometry->force_alpha < 1.0f || geometry->parent_fade_alpha < 1.0f || !nearby(entry.bounds)) {
 			continue;
 		}
 		if (geometry->fade_near || geometry->fade_far) {
-			const real_t distance = camera.distance_to(geometry->transformed_aabb.get_center());
+			const real_t distance = p_camera.distance_to(entry.bounds.get_center());
 			if ((geometry->fade_near && distance < geometry->fade_near_end) || (geometry->fade_far && distance > geometry->fade_far_begin)) {
 				continue;
 			}
@@ -225,18 +225,18 @@ void HybridRTScene::update(const RenderDataRD &p_render_data, float p_max_distan
 	}
 
 	if (instances.is_empty()) {
-		_clear();
+		clear();
 		return;
 	}
 	RD *rd = RD::get_singleton();
 	if (instances.size() > capacity) {
-		_clear();
+		clear();
 		const uint32_t new_capacity = Math::next_power_of_2(instances.size());
 		tlas = rd->tlas_create(new_capacity, RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT);
 		ERR_FAIL_COND(tlas.is_null());
 		instance_data_buffer = rd->storage_buffer_create(new_capacity * sizeof(RTInstanceData));
 		if (instance_data_buffer.is_null()) {
-			_clear();
+			clear();
 			ERR_FAIL_MSG("Could not allocate RT instance data.");
 		}
 		capacity = new_capacity;

@@ -65,16 +65,23 @@ struct RadianceGI::Kernels {
 		PLACE,
 		TRACE_16,
 		TRACE_32,
+		TRACE_RT_16,
+		TRACE_RT_32,
 		FILTER,
 		INTEGRATE_LINEAR,
 		INTEGRATE_SPLINE,
 		RECOVER,
+		RECOVER_RT,
 		CLASSIFY,
 		COMPOSE_REFLECTIONS,
 		REFLECT,
 		REFLECT_MSAA,
 		REFLECT_STEREO,
 		REFLECT_STEREO_MSAA,
+		REFLECT_RT,
+		REFLECT_RT_MSAA,
+		REFLECT_RT_STEREO,
+		REFLECT_RT_STEREO_MSAA,
 		TEMPORAL_DIFFUSE,
 		TEMPORAL_SPECULAR,
 		ATROUS_DIFFUSE,
@@ -183,18 +190,34 @@ void RadianceGI::init(bool p_sky_array) {
 	const String specular = "\n#define MODE_SPECULAR\n";
 	k.hiz.initialize(Vector<String>{ "", ms, vr, vr + ms, "\n#define MIP_COUNT 1\n", "\n#define MIP_COUNT 2\n", "\n#define MIP_COUNT 3\n", "\n#define MIP_COUNT 4\n", "\n#define MODE_CAPTURE\n" });
 	k.place.initialize(Vector<String>{ "" });
-	k.trace.initialize(Vector<String>{ "\n#define PROBE_RAY_COUNT 16u\n", "\n#define PROBE_RAY_COUNT 32u\n" }, sky + "\n#define PROBE_BATCHES " + itos(HybridBuffers::PROBE_BATCHES) + "\n");
+	Vector<String> trace_variants = { "\n#define PROBE_RAY_COUNT 16u\n", "\n#define PROBE_RAY_COUNT 32u\n" };
+	Vector<String> integrate_variants = { "\n#define LINEAR_GATHER\n", "", "\n#define RECOVER_RECEIVERS\n" };
+	Vector<String> reflect_variants = { "", ms, vr, vr + ms };
+	// ShaderRD compiles a whole group at version creation. Never even register
+	// ray-query variants on a device without ray queries and buffer addresses.
+	if (HybridRTScene::is_supported()) {
+		const String rt = "\n#define USE_HARDWARE_RAY_TRACING\n";
+		for (int i = 0; i < 2; i++) {
+			trace_variants.push_back(trace_variants[i] + rt);
+		}
+		integrate_variants.push_back(integrate_variants[2] + rt);
+		for (int i = 0; i < 4; i++) {
+			reflect_variants.push_back(reflect_variants[i] + rt);
+		}
+	}
+	k.trace.initialize(trace_variants, sky + "\n#define PROBE_BATCHES " + itos(HybridBuffers::PROBE_BATCHES) + "\n");
 	k.filter.initialize(Vector<String>{ "" });
-	k.integrate.initialize(Vector<String>{ "\n#define LINEAR_GATHER\n", "", "\n#define RECOVER_RECEIVERS\n" }, sky);
+	k.integrate.initialize(integrate_variants, sky);
 	k.classify.initialize(Vector<String>{ "", "\n#define COMPOSE_GLOSSY\n" });
-	k.reflect.initialize(Vector<String>{ "", ms, vr, vr + ms }, sky);
+	k.reflect.initialize(reflect_variants, sky);
 	k.temporal.initialize(Vector<String>{ "", specular });
 	k.atrous.initialize(Vector<String>{ "", specular });
-	const int variant_counts[] = { 9, 1, 2, 1, 3, 2, 4, 2, 2 };
-	uint32_t slot = 0;
+	const Kernels::Pass first_pass[] = { Kernels::HIZ_BASE, Kernels::PLACE, Kernels::TRACE_16, Kernels::FILTER, Kernels::INTEGRATE_LINEAR,
+		Kernels::CLASSIFY, Kernels::REFLECT, Kernels::TEMPORAL_DIFFUSE, Kernels::ATROUS_DIFFUSE };
 	for (uint32_t i = 0; i < 9; ++i) {
 		k.versions[i] = k.programs[i]->version_create();
-		for (int variant = 0; variant < variant_counts[i]; ++variant, ++slot) {
+		for (int variant = 0; variant < k.programs[i]->get_variant_count(); ++variant) {
+			const uint32_t slot = first_pass[i] + variant;
 			k.shaders[slot] = k.programs[i]->version_get_shader(k.versions[i], variant);
 			if (k.shaders[slot].is_valid()) {
 				k.pipelines[slot] = RD::get_singleton()->compute_pipeline_create(k.shaders[slot]);
@@ -261,7 +284,9 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const bool same_camera = current_camera && previous_camera && current_camera != previous_camera &&
 			current_camera->camera == previous_camera->camera && current_camera->scenario == previous_camera->scenario &&
 			current_camera->view_count == previous_camera->view_count && current_camera->temporal_history_version == previous_camera->temporal_history_version;
-	const bool history_valid = same_camera && eye.history_valid && cache->accepts_history_from(eye.last_frame) &&
+	const HybridRTScene &rt_scene = cache->get_rt_scene();
+	const bool hwrt = rt_scene.is_valid();
+	const bool history_valid = same_camera && eye.history_valid && eye.previous_hwrt == hwrt && cache->accepts_history_from(eye.last_frame) &&
 			eye.last_frame + 1 == frame && eye.previous_region == region && same_projection &&
 			camera.origin.distance_to(eye.previous_camera.origin) < MIN(max_distance * 0.25f, 3.0f) && camera.basis.get_column(2).dot(eye.previous_camera.basis.get_column(2)) > 0.85f &&
 			camera.basis.get_column(1).dot(eye.previous_camera.basis.get_column(1)) > 0.85f;
@@ -328,11 +353,17 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const RD::Uniform velocity = texture(3, motion);
 	const RD::Uniform previous_geometry = texture(4, previous.geometry);
 	const RD::Uniform previous_radiance = texture(5, previous.radiance);
+	const auto storage = [](uint32_t p_binding, RID p_rid) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid); };
+	RD::Uniform sky(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, cache->get_sky_sampler());
+	sky.append_id(cache->get_sky_texture());
+	LocalVector<RD::Uniform> cache_uniforms = { RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, cache->get_frame_buffer()),
+		texture(1, cache->get_surface()), texture(2, cache->get_occupancy()), texture(3, cache->get_radiance()), sky };
+	if (hwrt) {
+		cache_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 5, rt_scene.get_tlas()));
+		cache_uniforms.push_back(storage(6, rt_scene.get_instance_data_buffer()));
+	}
 	const auto cache_set = [&](uint32_t p_pass) {
-		RD::Uniform sky(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, cache->get_sky_sampler());
-		sky.append_id(cache->get_sky_texture());
-		return UniformSetCacheRD::get_singleton()->get_cache(k.shaders[p_pass], 1,
-				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, cache->get_frame_buffer()), texture(1, cache->get_surface()), texture(2, cache->get_occupancy()), texture(3, cache->get_radiance()), sky);
+		return UniformSetCacheRD::get_singleton()->get_cache_vec(k.shaders[p_pass], 1, cache_uniforms);
 	};
 	const uint32_t zero_indirect[4] = { 0, 1, 1, 0 };
 	if (RD::get_singleton()->buffer_update(eye.probe_indirect, 0, sizeof(zero_indirect), zero_indirect) != OK ||
@@ -343,10 +374,11 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	const Size2i probe_groups((eye.probe_tiles.x + 7) / 8, (eye.probe_tiles.y + 3) / 4);
 	const uint32_t level = quality();
 	// Low and Medium share the ray budget; Medium retains the spline gather.
-	const uint32_t trace_pass = level == 2 ? Kernels::TRACE_32 : Kernels::TRACE_16;
+	const uint32_t trace_pass = (hwrt ? Kernels::TRACE_RT_16 : Kernels::TRACE_16) + (level == 2);
+	const uint32_t reflection_pass = (hwrt ? Kernels::REFLECT_RT : Kernels::REFLECT) + source_variant;
+	const uint32_t recover_pass = hwrt ? Kernels::RECOVER_RT : Kernels::RECOVER;
 	const RID trace_set = cache_set(trace_pass);
-	const RID reflection_set = cache_set(Kernels::REFLECT + source_variant);
-	const auto storage = [](uint32_t p_binding, RID p_rid) { return RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid); };
+	const RID reflection_set = cache_set(reflection_pass);
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Place+Trace");
 	if (trace_set.is_null() || reflection_set.is_null() ||
 			!k.dispatch(Kernels::PLACE, eye.probe_tiles, { ubo, texture(1, current.geometry), image(2, current.placement), storage(3, eye.probe_list), storage(4, eye.probe_indirect) }) ||
@@ -357,10 +389,10 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	}
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Probe Filter+Integrate");
 	const uint32_t integrate_pass = level == 0 ? Kernels::INTEGRATE_LINEAR : Kernels::INTEGRATE_SPLINE;
-	const RID receivers = cache_set(Kernels::RECOVER);
+	const RID receivers = cache_set(recover_pass);
 	if (receivers.is_null() || !k.dispatch(Kernels::FILTER, probe_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, current.probe_batches), image(4, eye.filtered_probes), texture(5, eye.hiz) }) ||
 			!k.dispatch(integrate_pass, signal_groups, { ubo, texture(1, current.geometry), texture(2, current.placement), texture(3, eye.filtered_probes), texture(4, eye.hiz), image(5, eye.raw[0]), image(6, eye.raw[1]) }) ||
-			!k.dispatch(Kernels::RECOVER, signal_groups, { ubo, texture(1, current.geometry), image(5, eye.raw[0]), image(6, eye.raw[1]) }, nullptr, 0, receivers)) {
+			!k.dispatch(recover_pass, signal_groups, { ubo, texture(1, current.geometry), image(5, eye.raw[0]), image(6, eye.raw[1]) }, nullptr, 0, receivers)) {
 		return false;
 	}
 	const int passes = CLAMP(int(GLOBAL_GET("rendering/hybrid_deferred/radiance_gi/denoiser_passes")), 0, 5);
@@ -392,7 +424,7 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	RSG::viewport->capture_pass_timestamp("Hybrid GI Reflections");
 	const RD::Uniform active_tiles = storage(10, eye.reflection_tiles);
 	if (!k.dispatch(Kernels::CLASSIFY, signal_groups, { ubo, g, texture(2, broad), image(3, eye.reflection), image(4, current.moments[1]), storage(5, eye.reflection_tiles), storage(6, eye.reflection_indirect), texture(7, current.moments[0]) }) ||
-			!k.dispatch_indirect(Kernels::REFLECT + source_variant, eye.reflection_indirect,
+			!k.dispatch_indirect(reflection_pass, eye.reflection_indirect,
 					{ ubo, depth, geometry, velocity, previous_geometry, previous_radiance, texture(6, mrt(HybridBuffers::NORMALS)), image(7, eye.wavelet), image(8, eye.hit_distance), texture(9, broad), active_tiles },
 					multiview ? source_push : nullptr, multiview ? sizeof(source_push) : 0, reflection_set)) {
 		return false;
@@ -422,6 +454,7 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	eye.previous_region = region;
 	eye.previous_jitter = scene.taa_jitter;
 	eye.previous_exposure = exposure;
+	eye.previous_hwrt = hwrt;
 	return true;
 }
 

@@ -95,7 +95,11 @@ void recover_receiver(vec3 world, vec3 n, float max_distance, bool trace_missing
 		// Quadrant centers of the cosine disk, with mean squared radius 1/2.
 		vec3 disk = ((i & 1) == 0 ? tangent : -tangent) + (i < 2 ? bitangent : -bitangent);
 		vec3 dir = n * sqrt(0.5) + disk * 0.5;
+#ifdef USE_HARDWARE_RAY_TRACING
+		CacheHit hit = rt_trace(world, n, dir, max_distance);
+#else
 		CacheHit hit = cache_trace(world, n, dir, max_distance, 0);
+#endif
 		covered += hit.opacity;
 		measured += hit.measured;
 		local += hit.radiance;

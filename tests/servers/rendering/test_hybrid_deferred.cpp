@@ -172,6 +172,27 @@ TEST_CASE("[HybridDeferred] Lighting history detects accumulated source drift an
 	CHECK_EQ(cache->get_frame().exposure_ratio, 1.0f);
 }
 
+TEST_CASE("[HybridDeferred] Empty world gathers expose no ray query resources") {
+	Ref<RadianceCache> cache;
+	cache.instantiate();
+	LocalVector<AABB> regions;
+	// A camera can move within a stationary cache brick. TLAS distance
+	// culling must use the current position, not the snapped clipmap origin.
+	for (const Vector3 &camera : { Vector3(), Vector3(0.75, 0, -0.5) }) {
+		regions.clear();
+		cache->prepare_world_region_query(RID::from_uint64(1), camera, regions);
+		cache->submit(RendererSceneRender::WorldRegionResult(), 1);
+		RadianceCacheTestAccess::schedule(*cache.ptr());
+		CHECK_EQ(cache->get_camera_position(), camera);
+		HybridRTScene &scene = cache->get_rt_scene();
+		scene.update(cache->get_geometry(), cache->get_camera_position(), 48.0f);
+		CHECK_FALSE(scene.is_valid());
+		CHECK_EQ(scene.get_instance_count(), 0u);
+		CHECK(scene.get_tlas().is_null());
+		CHECK(scene.get_instance_data_buffer().is_null());
+	}
+}
+
 TEST_CASE("[HybridDeferred] A shader swap cannot cancel the cache material revision") {
 	Ref<RadianceCache> cache;
 	cache.instantiate();
@@ -240,6 +261,8 @@ TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	CHECK_EQ(offsetof(RadianceGIUniforms, settings), 352);
 	CHECK_EQ(offsetof(RadianceGIUniforms, state), 368);
 	CHECK_EQ(offsetof(RadianceGIUniforms, eye_offset), 384);
+	CHECK_EQ(sizeof(HybridRTScene::RTInstanceData), 32);
+	CHECK_EQ(offsetof(HybridRTScene::RTInstanceData, emission_metallic), 16);
 	CHECK_EQ(sizeof(CacheVoxelHeader), 8);
 	CHECK_EQ(offsetof(CacheVoxelHeader, count), 0);
 	CHECK_EQ(offsetof(CacheVoxelHeader, spill_head), 4);

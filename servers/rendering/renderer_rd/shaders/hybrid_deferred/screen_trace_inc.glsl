@@ -9,6 +9,14 @@ layout(set = 0, binding = 5) uniform texture2D previous_radiance;
 #define CACHE_SET 1
 #include "cache_trace_inc.glsl"
 
+float trace_bias() {
+#ifdef USE_HARDWARE_RAY_TRACING
+	return RT_ORIGIN_BIAS;
+#else
+	return cache_bias(0);
+#endif
+}
+
 struct ScreenHit {
 	vec3 radiance;
 	float distance;
@@ -64,12 +72,12 @@ ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 wor
 		bool diffuse, out float clear_until) {
 	// History supplies radiance, not visibility. Even on a cut the current
 	// depth pyramid can establish that an opaque crossing blocks the sky.
-	// Keep the same ray origin and distance parameter as the cache DDA.
+	// Keep the same ray origin and distance parameter as the world trace.
 	// The prefix proven empty by reverse-Z can then reject a voxel plane
 	// extending past the silhouette of a cap, stair or moving limb.
 	clear_until = 0.0;
 	bool clear_prefix = true;
-	float offset = cache_bias(0);
+	float offset = trace_bias();
 	mat3 view_rotation = transpose(mat3(gi.inverse_view));
 	vec3 direction = view_rotation * world_ray;
 	vec3 start = position + (view_rotation * world_normal) * offset;
@@ -81,7 +89,13 @@ ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 wor
 	int level = min(max_level, 3);
 	ivec2 base_size = textureSize(hiz, 0);
 	float t = 0.0;
+#ifdef USE_HARDWARE_RAY_TRACING
+	// Keep nearby, fully reprojectable hits (including deforming geometry).
+	// Don't walk the entire pyramid before launching a hardware query.
+	int max_steps = diffuse ? 8 : 12;
+#else
 	int max_steps = diffuse ? 24 : 44;
+#endif
 	for (int step_index = 0; step_index < max_steps && t < gi.settings.x; ++step_index) {
 		vec4 clip = origin + t * slope;
 		if (clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w) {
@@ -167,36 +181,6 @@ ScreenHit screen_trace(ivec2 source_pixel, uvec4 source, vec3 position, vec3 wor
 	return ScreenHit(vec3(0.0), gi.settings.x, 0.0);
 }
 
-// A screen crossing is a point measurement, even when it has no velocity
-// or usable history. A nearly tangent ray may miss the snapped cache plane.
-// Recover only outgoing radiance on the visible side at the contact itself.
-vec4 screen_contact_radiance(vec3 contact, vec3 ray) {
-	ivec3 cell;
-	vec3 local;
-	int c = cache_resident_cell(contact, cell, local);
-	if (c < 0) {
-		return vec4(0.0);
-	}
-	ivec3 base = cache_address(cell, c);
-	for (int side = 0; side < 2; ++side) {
-		ivec3 addr = base + ivec3(side * 64, 0, 0);
-		uvec4 record = texelFetch(cache_surface, addr, 0);
-		uint plane = record.w >> 16u;
-		if (plane == 0u || (record.y >> 24u) != 255u) {
-			continue;
-		}
-		vec3 n = cache_plane_normal(plane);
-		float gap = dot(n, local) - cache_plane_offset(plane);
-		if (dot(n, ray) < 0.0 && abs(gap) <= 0.5 / 32.0) {
-			vec4 value = texelFetch(cache_radiance, addr, 0);
-			if (value.a > 0.0) {
-				return value;
-			}
-		}
-	}
-	return vec4(0.0);
-}
-
 // RGB is local, premultiplied outgoing radiance. Alpha is geometric coverage.
 // The unmeasured part of that coverage needs a local estimate, never sky.
 vec4 hybrid_trace(ivec2 pixel, uvec4 source, vec3 position, vec3 world_normal, vec3 world_direction, bool diffuse,
@@ -210,9 +194,18 @@ vec4 hybrid_trace(ivec2 pixel, uvec4 source, vec3 position, vec3 world_normal, v
 	}
 	vec3 world = (gi.inverse_view * vec4(position, 1.0)).xyz;
 	bool blocked = screen.distance < gi.settings.x;
+#ifdef USE_HARDWARE_RAY_TRACING
+	CacheHit hit = rt_trace(world, world_normal, world_direction, screen.distance);
+	// Blend reprojected light only at the same contact. A nearer triangle
+	// must never inherit radiance from the far side of a thin wall.
+	if (hit.opacity > 0.0 && hit.distance + 0.0001 < screen.distance) {
+		screen.confidence = 0.0;
+	}
+#else
 	// Do not borrow light behind an opaque crossing. Allow half an offset quantum.
 	float trace_end = min(gi.settings.x, screen.distance + cache_pitch(0) * (0.5 / 32.0));
 	CacheHit hit = cache_trace(world, world_normal, world_direction, trace_end, 0, clear_until);
+#endif
 	missing = max(hit.opacity - hit.measured, 0.0);
 	if (hit.opacity > 0.0) {
 		hit_distance = hit.distance;
@@ -223,14 +216,17 @@ vec4 hybrid_trace(ivec2 pixel, uvec4 source, vec3 position, vec3 world_normal, v
 	float uncovered = 1.0 - hit.opacity;
 	vec4 contact = vec4(0.0);
 	if (uncovered > 0.0) {
-		vec3 point = world + world_normal * cache_bias(0) + world_direction * screen.distance;
-		contact = screen_contact_radiance(point, world_direction);
+		vec3 point = world + world_normal * trace_bias() + world_direction * screen.distance;
+		vec3 emission;
+		contact = cache_contact_radiance(point, point, world_direction, emission);
 	}
 	// Treat the screen and cache as alternative measurements of this path.
 	// The fallback composites contact behind any nearer cache layer using
 	// only its remaining transmittance. Fade the entire fallback out as the
 	// screen becomes reliable, including at both confidence endpoints.
+#ifndef USE_HARDWARE_RAY_TRACING
 	hit_distance = mix(hit_distance, screen.distance, screen.confidence);
+#endif
 	missing = (missing + uncovered * (1.0 - contact.a)) * (1.0 - screen.confidence);
 	return vec4(mix(hit.radiance + uncovered * contact.rgb, screen.radiance, screen.confidence), 1.0);
 }

@@ -31,6 +31,7 @@
 #pragma once
 
 #include "hybrid_gpu_layout.h"
+#include "hybrid_rt_scene.h"
 
 #include "servers/rendering/renderer_scene_render.h"
 #include "servers/rendering/rendering_device.h"
@@ -92,6 +93,8 @@ private:
 	HashMap<RID, Snapshot> previous;
 	bool rebuild_occupancy = true;
 	RendererSceneRender::WorldRegionResult pending;
+	Vector3 camera_position;
+	HybridRTScene rt_scene;
 	RID scenario;
 	uint64_t query_pass = 0;
 	uint64_t frame = 0;
@@ -136,6 +139,8 @@ public:
 	void update_and_relight(Kernels *p_kernels, RID p_records, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
 	const LocalVector<Capture> &get_captures() const { return captures; }
 	const auto &get_geometry() const { return pending.geometry; }
+	const Vector3 &get_camera_position() const { return camera_position; }
+	HybridRTScene &get_rt_scene() { return rt_scene; }
 	RID get_surface() const { return surface; }
 	RID get_layers() const { return layers; }
 	RID get_occupancy() const { return occupancy; }

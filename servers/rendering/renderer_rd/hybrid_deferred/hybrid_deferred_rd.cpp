@@ -34,6 +34,7 @@
 #include "hybrid_device_preflight.h"
 
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/deferred_direct.glsl.gen.h"
@@ -50,6 +51,8 @@
 #include <iterator>
 
 namespace RendererRD {
+
+static constexpr const char *HWRT_SETTING = "rendering/hybrid_deferred/radiance_gi/use_hardware_ray_tracing";
 
 String HybridDeferredRD::get_unsupported_reason(const RenderingDevice &p_rd) {
 	return get_hybrid_device_unsupported_reason(p_rd);
@@ -122,6 +125,7 @@ struct HybridDeferredRD::Pipelines {
 
 void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	rd = &p_rd;
+	GLOBAL_DEF(HWRT_SETTING, true);
 	const bool sky_array = r_scene_defines.contains("USE_RADIANCE_OCTMAP_ARRAY");
 	if (RadianceGI::is_enabled()) {
 		cache_kernels = RadianceCache::init(sky_array);
@@ -252,6 +256,14 @@ RID HybridDeferredRD::begin_cache_capture(RadianceCache &p_cache, uint64_t p_pas
 }
 
 void HybridDeferredRD::update_and_relight(RadianceCache &p_cache, RID p_environment, RID p_sky, const Color &p_background, float p_exposure) {
+	// Consume the viewport's unculled world gather once, before relighting
+	// releases it. Both eyes must see the same off-screen blockers and emitters.
+	HybridRTScene &rt_scene = p_cache.get_rt_scene();
+	if (RadianceGI::is_enabled() && HybridRTScene::is_supported() && bool(GLOBAL_GET(HWRT_SETTING))) {
+		rt_scene.update(p_cache.get_geometry(), p_cache.get_camera_position(), RadianceGI::max_trace_distance());
+	} else {
+		rt_scene.clear();
+	}
 	p_cache.update_and_relight(cache_kernels, cache_capture_records, p_environment, p_sky, p_background, p_exposure);
 }
 

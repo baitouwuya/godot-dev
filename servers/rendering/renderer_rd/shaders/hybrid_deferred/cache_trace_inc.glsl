@@ -98,6 +98,40 @@ vec4 cache_outgoing(ivec3 address, uvec4 surface) {
 	return value;
 }
 
+// A screen or triangle crossing is a point measurement. Accept only the
+// facing side at that contact, within half a plane-offset quantum.
+vec4 cache_contact_radiance(vec3 lookup, vec3 contact, vec3 direction, out vec3 emission) {
+	emission = vec3(0.0);
+	ivec3 cell;
+	vec3 local;
+	int c = cache_resident_cell(lookup, cell, local);
+	if (c < 0) {
+		return vec4(0.0);
+	}
+	// Bias cell selection only. Testing the biased point against the plane
+	// would reject true hits near the edge of the quantization interval.
+	local += (contact - lookup) / cache_pitch(c);
+	ivec3 base = cache_address(cell, c);
+	for (int side = 0; side < 2; ++side) {
+		ivec3 addr = base + ivec3(side * 64, 0, 0);
+		uvec4 record = texelFetch(cache_surface, addr, 0);
+		uint plane = record.w >> 16u;
+		if (plane == 0u || (record.y >> 24u) != 255u) {
+			continue;
+		}
+		vec3 n = cache_plane_normal(plane);
+		float gap = dot(n, local) - cache_plane_offset(plane);
+		if (dot(n, direction) < 0.0 && abs(gap) <= 0.5 / 32.0) {
+			vec4 value = texelFetch(cache_radiance, addr, 0);
+			if (value.a > 0.0) {
+				emission = vec3(unpackHalf2x16(record.z), unpackHalf2x16(record.w & 65535u).x);
+				return value;
+			}
+		}
+	}
+	return vec4(0.0);
+}
+
 vec3 cache_sky_miss(vec3 direction) {
 	vec3 ambient = cache_frame.ambient.rgb;
 	if (cache_frame.ambient.w <= 0.0) {
@@ -123,6 +157,9 @@ struct CacheHit {
 	float measured; // Subset with a valid lighting sample, including measured black.
 };
 
+#ifdef USE_HARDWARE_RAY_TRACING
+#include "rt_trace_inc.glsl"
+#else
 // Intersect a half-open clipmap without dividing by zero on axis-aligned rays.
 vec2 cache_interval(vec3 start, vec3 inv_ray, bvec3 parallel, int cascade) {
 	float pitch = cache_pitch(cascade);
@@ -374,3 +411,4 @@ CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance
 CacheHit cache_trace(vec3 world, vec3 normal, vec3 direction, float max_distance, int first) {
 	return cache_trace(world, normal, direction, max_distance, first, 0.0);
 }
+#endif // USE_HARDWARE_RAY_TRACING
