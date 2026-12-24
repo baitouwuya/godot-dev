@@ -14,7 +14,7 @@
 | **嵌入式 MCP 模块** | 协议 `2025-11-25`（兼容 `2025-06-18`、`2025-03-26`）· 渐进发现扩展 `io.godot/tool-discovery v1` | 内置 113 个结构化工具；服务端上报 `VERSION_FULL_CONFIG`；SCons 选项 `mcp=auto\|yes\|no`（`template_release` 禁用） |
 | **WebGPU 渲染后端** | Emscripten `6.0.1+`（建议使用 `6.0.12+`，`dlink_enabled` + `threads` 必需，`--use-port=emdawnwebgpu`） | 使用 `WGP2` 着色器容器；SCons 选项 `webgpu=yes`、`webgpu_precompile_shaders=yes`、`dlink_enabled=yes\|no` |
 | **WGSL / SPIR-V 工具链** | SPIRV-Tools `v2026.2`（`3605cce5`）· Dawn Tint（`main` + 6 个自研补丁） | 内嵌于 `drivers/webgpu/` 与 `thirdparty/{tint,spirv-tools,spirv-headers}` |
-| **Hybrid Deferred、FSR 3 与 MetalFX** | `hybrid_deferred`（`RadianceGI`、`GL_EXT_ray_query` 硬件光追）· FidelityFX SDK `v1.1.4`（FSR `3.1.4`，MIT）· `amd-ffx-api` `v2.4.0`（MIT 头文件）· macOS MetalFX Temporal Reactive（14.4+）与超帧插值（26.0+） | 内置于桌面端 RD 构建（Vulkan + D3D12 + macOS Metal 3 BLAS/TLAS）；Windows 可选动态加载签名 `ffx_api` DLL |
+| **Hybrid Deferred、FSR 3 与 MetalFX** | `hybrid_deferred`（`RadianceGI`、`GL_EXT_ray_query` 硬件光追、双阶段 GPU Meshlet 剔除与可选 `R32U` VisBuffer 桥接）· FidelityFX SDK `v1.1.4`（FSR `3.1.4`，MIT）· `amd-ffx-api` `v2.4.0`（MIT 头文件）· macOS MetalFX Temporal Reactive（14.4+）与超帧插值（26.0+） | 内置于桌面端 RD 构建（Vulkan + D3D12 + macOS Metal 3 BLAS/TLAS）；Windows 可选动态加载签名 `ffx_api` DLL |
 
 ## 自定义模块概览
 
@@ -41,6 +41,7 @@
 
 ### 3. Hybrid Deferred（`RadianceGI`）、模块化 AMD FSR 3.1.4 / `ffx_api` 与 macOS MetalFX（`servers/rendering/renderer_rd/hybrid_deferred/`、`servers/rendering/renderer_rd/effects/{fsr3*,metal_fx*}`）
 - 受 Lumen 启发的 **`hybrid_deferred`** 渲染方式：5-MRT 紧凑 G-buffer 通道（`RG32UI` 打包自发光与元数据、共享 Viewport Velocity、Vulkan 原生 GI-off Subpass 及复杂材质自动回退 Forward+）、Hi-Z 深度金字塔、4 级联世界空间辐射缓存（Radiance Cache）、基于辐射度引导防御性 MIS 的屏幕空间探针 GI（`rendering/hybrid_deferred/radiance_gi/*`）、光泽反射及自适应时间/À-trous 降噪。
+- 跨后端 **双阶段 GPU Meshlet 遮挡剔除**（`rendering/hybrid_deferred/meshlet_culling/enabled`，默认开启）：基于 `MeshStorage` 按 `(surface, raster_lod)` 懒加载 `meshoptimizer` 簇缓存、保守反向 Z `min` 遮挡 Hi-Z 金字塔与紧凑索引 `DrawIndexedIndirect`，同时加速 Depth Pre-Pass 与 5-MRT G-Buffer；并提供按需开启的 **`R32_UINT` Visibility Buffer + 8×8 Tile Morton 材质分桶 Compute 桥接**（`rendering/hybrid_deferred/visbuffer_bridge/enabled`，默认关闭，面向高密度微三角形 PBR 场景），不支持材质自动逐绘制回退硬件 G-Buffer 或 Forward+。
 - 跨后端 **`GL_EXT_ray_query` 硬件光追** GI 与反射（`rendering/hybrid_deferred/radiance_gi/use_hardware_ray_tracing`，支持设备默认开启）：由 `MeshStorage` 按面懒加载 BLAS 缓存、`HybridRTScene` TLAS 构建器及 Metal 3 加速结构驱动（`drivers/metal/metal_acceleration_structure.*`）驱动，不支持的 GPU 自动回退软件体素 DDA 路径。
 - 跨后端 **`RenderingDeviceGraph`** 增量依赖分级调度与只读布局切换共享，配合 Metal 并发 Compute 编码器合并（`drivers/metal/metal3_objects.*`），显著降低多 Pass 帧的编码器拆建与冗余栅栏开销。
 - 模块化 `RendererRD::TemporalUpscaler` 抽象接口，提供 `VIEWPORT_SCALING_3D_MODE_FSR3`。
