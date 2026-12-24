@@ -39,7 +39,6 @@ void main() {
 #include "vis_geometry_inc.glsl"
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 1) uniform utexture2D visibility;
-layout(set = 0, binding = 2) uniform utexture2D hardware_owner;
 #ifdef SCATTER
 layout(set = 0, binding = 4, std430) restrict writeonly buffer Pixels {
 	uvec2 data[];
@@ -50,10 +49,15 @@ layout(set = 0, binding = 4, std430) restrict writeonly buffer Pixels {
 shared uint keys[64];
 shared uint masks[128];
 shared uint starts[64];
+#else
+layout(rgba8, set = 0, binding = 4) uniform restrict writeonly image2D normal_roughness;
 #endif
 layout(push_constant, std430) uniform Region {
 	ivec2 origin;
 	ivec2 size;
+#ifndef SCATTER
+	uint clear_background;
+#endif
 } region;
 
 uint compact_bits(uint v) {
@@ -66,13 +70,12 @@ void main() {
 	bool inside = all(lessThan(p, region.size));
 	p += region.origin;
 	uint vis = inside ? texelFetch(visibility, p, 0).r : 0u;
-	// Hardware owns exact depth ties. Both scans see the same immutable MRT.
-	if (vis != 0u && texelFetch(hardware_owner, p, 0).x != 0u) {
-		vis = 0u;
-	}
 #ifndef SCATTER
 	if (vis != 0u) {
 		atomicAdd(bins.data[pages.data[page_index(vis)].bin].x, 1u);
+	} else if (inside && region.clear_background != 0u) {
+		// All-visibility views have no hardware prepass to clear sky normals.
+		imageStore(normal_roughness, p, vec4(0.0));
 	}
 #else
 	keys[lane] = 0u;

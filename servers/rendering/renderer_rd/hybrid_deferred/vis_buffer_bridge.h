@@ -54,7 +54,7 @@ class VisBufferBridge {
 	};
 	static_assert(sizeof(RasterPush) == 12);
 	struct Draw {
-		RID pipeline;
+		RID pipeline[2]; // Pulled corners, indexed primitives.
 		RID vertex_array;
 		uint32_t slot;
 		RasterPush push;
@@ -79,8 +79,10 @@ class VisBufferBridge {
 
 	RID framebuffer;
 	RID visibility;
+	RID depth;
 	Rect2i region;
-	RID raster_set;
+	RID raster_sets[2];
+	RID late_depth_framebuffer;
 	enum Stage {
 		COUNT,
 		PREFIX,
@@ -95,9 +97,13 @@ public:
 	~VisBufferBridge();
 	bool begin(const RenderDataRD &p_data, const HybridBuffers &p_buffers, uint32_t p_elements);
 	void add(const MeshletCulling &p_meshlets, uint32_t p_owner, uint32_t p_repeat, void *p_surface, const MaterialStorage::MaterialData &p_material, const MaterialStorage::Samplers &p_samplers, RD::PolygonCullMode p_cull, bool p_flip_back);
-	bool prepare(const MeshletCulling &p_meshlets, const HybridBuffers &p_buffers, RID p_scene, RID p_instances);
+	bool prepare(const MeshletCulling &p_meshlets, const HybridBuffers &p_buffers, RID p_scene, RID p_instances, RID p_normal_roughness, RID p_best_fit, RID p_nearest);
 	bool owns(uint32_t p_element) const { return routed[p_element]; }
-	void render(const MeshletCulling &p_meshlets) const;
+	bool has_hardware_depth() const { return draws.size() < routed.size(); }
+	uint32_t get_draw_count() const { return draws.size(); }
+	RID get_late_depth_framebuffer() const { return late_depth_framebuffer; }
+	void raster(const MeshletCulling &p_meshlets, bool p_late, RD::DrawFlags p_flags) const;
+	void shade(bool p_limit_roughness) const;
 };
 
 } // namespace RendererRD

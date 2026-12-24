@@ -608,13 +608,14 @@ bool RenderForwardClustered::_prepare_meshlet_culling(const RenderDataRD &p_data
 			}
 		}
 	}
-	return culling.cull_early(p_buffers);
+	return culling.get_slot_count() != 0;
 }
 #endif
 
-void RenderForwardClustered::_prepare_visbuffer_bridge(RenderListParameters &r_geometry, const RenderDataRD &p_data, const RendererRD::HybridBuffers &p_buffers, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_scene_index) {
+void RenderForwardClustered::_prepare_visbuffer_bridge(RenderListParameters &r_geometry, const RenderDataRD &p_data, const RendererRD::HybridBuffers &p_buffers, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_scene_index, RID p_normal_roughness) {
 	RendererRD::VisBufferBridge &bridge = hybrid_deferred->bridge;
-	if (!current_cluster_builder || current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_DECAL) != 0 ||
+	// The cluster builder is populated later in _pre_opaque_render().
+	if (!current_cluster_builder || p_data.decals->size() != 0 ||
 			!bridge.begin(p_data, p_buffers, r_geometry.element_count)) {
 		return;
 	}
@@ -627,9 +628,13 @@ void RenderForwardClustered::_prepare_visbuffer_bridge(RenderListParameters &r_g
 		using ShaderData = SceneShaderForwardClustered::ShaderData;
 		const RD::PolygonCullMode cull = surface.shader->get_cull_mode_from_cull_variant(
 				surface.owner->mirror != r_geometry.reverse_cull ? ShaderData::CULL_VARIANT_REVERSED : ShaderData::CULL_VARIANT_NORMAL);
+		// Bridged materials no longer visit either hardware list.
+		surface.material->set_as_used();
 		bridge.add(meshlets, i, r_geometry.element_info[i].repeat, surface.surface, *surface.material, p_samplers, cull, surface.shader->cull_mode != RSE::CULL_MODE_BACK);
 	}
-	if (bridge.prepare(meshlets, p_buffers, scene_state.uniform_buffers[p_scene_index], scene_state.instance_buffer[RENDER_LIST_OPAQUE]._get(0u))) {
+	const RID nearest = p_samplers.get_sampler(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	if (bridge.prepare(meshlets, p_buffers, scene_state.uniform_buffers[p_scene_index], scene_state.instance_buffer[RENDER_LIST_OPAQUE]._get(0u),
+				p_normal_roughness, best_fit_normal.texture, nearest)) {
 		r_geometry.bridge = &bridge;
 	}
 }
@@ -677,7 +682,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		if constexpr (p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || p_pass_mode == PASS_MODE_GBUFFER) {
 			if (p_params->meshlets) {
 				meshlet_slot = p_params->meshlets->get_slot(i);
-				if (p_params->late_depth && meshlet_slot == UINT32_MAX) {
+				if ((p_params->late_depth && meshlet_slot == UINT32_MAX) || (p_params->bridge && p_params->bridge->owns(i))) {
 					i += element_info.repeat - 1;
 					continue;
 				}
@@ -685,7 +690,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		}
 
 		if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
-			if (!surf->is_deferred_eligible() || (p_params->bridge && p_params->bridge->owns(i))) {
+			if (!surf->is_deferred_eligible()) {
 				i += element_info.repeat - 1;
 				continue;
 			}
@@ -832,7 +837,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_DP;
 			} break;
 			case PASS_MODE_DEPTH_NORMAL_ROUGHNESS: {
-				pipeline_key.version = p_params->view_count > 1 ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS;
+				if (p_params->bridge) {
+					pipeline_key.version = p_params->late_depth ? SceneShaderForwardClustered::PIPELINE_VERSION_VISBUFFER_LATE_DEPTH : SceneShaderForwardClustered::PIPELINE_VERSION_VISBUFFER_EARLY_DEPTH;
+				} else {
+					pipeline_key.version = p_params->view_count > 1 ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS;
+				}
 			} break;
 			case PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI: {
 				pipeline_key.version = p_params->view_count > 1 ? SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW : SceneShaderForwardClustered::PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI;
@@ -970,7 +979,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			if (meshlet_slot != UINT32_MAX) {
 				// Each command has firstInstance=0. Preserve the sorted InstanceData
 				// and Metadata owner (including holes) in both depth passes and MRT.
-				const bool secondary = p_params->late_depth || (p_pass_mode == PASS_MODE_GBUFFER && !p_params->meshlets->uses_history());
+				const bool secondary = p_params->late_depth || (p_pass_mode == PASS_MODE_GBUFFER && !p_params->bridge && !p_params->meshlets->uses_history());
 				for (uint32_t r = 0; r < element_info.repeat; ++r) {
 					push_constant.base_index = i + p_params->element_offset + r;
 					RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
@@ -1519,15 +1528,15 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			surf->uses_lightmap_specular = false;
 
 			// LOD
+			uint32_t indices = 0;
 			if (p_render_data->scene_data->screen_mesh_lod_threshold > 0.0 && mesh_storage->mesh_surface_has_lod(surf->surface)) {
-				uint32_t indices = 0;
 				surf->sort.lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, indices);
 				if (p_render_data->render_info) {
-					indices = _indices_to_primitives(surf->primitive, indices);
+					const uint32_t primitives = _indices_to_primitives(surf->primitive, indices);
 					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
-						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += indices;
+						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += primitives;
 					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
-						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += indices;
+						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += primitives;
 					}
 				}
 			} else {
@@ -1573,6 +1582,13 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 						reasons |= ShaderData::REJECT_VOXEL_GI;
 					}
 					surf->deferred_rejections = reasons;
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+					// Cheap upper bound before lazy meshlet builds. Each repeated
+					// instance still has its own entry at this point.
+					if (surf->is_deferred_eligible() && surf->primitive == RSE::PRIMITIVE_TRIANGLES && inst->data->base_type == RSE::INSTANCE_MESH) {
+						rl->deferred_triangles += (surf->sort.lod_index ? indices : mesh_storage->mesh_surface_get_vertices_drawn_count(surf->surface)) / 3;
+					}
+#endif
 				}
 
 				if (!force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
@@ -2475,6 +2491,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 	bool run_hybrid_lighting = false;
 	bool has_forward_opaque = false;
+	uint32_t deferred_count = 0;
 	if (hybrid_buffers.is_valid() && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_LIGHTING && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW &&
 			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_PSSM_SPLITS && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME &&
 			get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
@@ -2489,13 +2506,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					entries[i] = {};
 					continue;
 				}
-				run_hybrid_lighting = true;
+				++deferred_count;
 				const GeometryInstanceForwardClustered *owner = opaque[i]->owner;
 				const uint64_t id = owner->temporal_instance_id;
 				entries[i] = { owner->layer_mask, uint32_t(id), uint32_t(id >> 32), owner->flags_cache };
 			}
 			// Even an all-forward opaque view needs a cleared ID attachment and receiver GI.
-			run_hybrid_lighting |= has_forward_opaque && radiance_owner;
+			run_hybrid_lighting = deferred_count != 0 || (has_forward_opaque && radiance_owner);
 			run_hybrid_lighting = run_hybrid_lighting && hybrid_buffers->upload_metadata();
 		}
 	}
@@ -2719,13 +2736,33 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 
+	// Sky motion uses the upscaler/interpolation sentinel only on these paths.
+	const bool reconstruct_sky_motion = (hybrid_view && using_upscaling) || (interpolate && !using_motion_pass && !using_taa);
+	const Color velocity_clear = reconstruct_sky_motion ? Color(-1, -1, 0, 0) : Color(0, 0, 0, 0);
+	Vector<Color> gbuffer_clear;
+	if (run_hybrid_lighting) {
+		gbuffer_clear.resize(RendererRD::HybridBuffers::MRT_COUNT);
+		gbuffer_clear.fill(Color(0, 0, 0, 0)); // RT3.x zero is never a valid instance.
+		gbuffer_clear.write[RendererRD::HybridBuffers::VELOCITY] = velocity_clear;
+	}
+
 	RendererRD::MeshletCulling *meshlets = nullptr;
+	const RendererRD::VisBufferBridge *bridge = nullptr;
+	RID bridge_gbuffer;
+	bool use_visbuffer = false;
 #ifdef MODULE_MESHOPTIMIZER_ENABLED
 	if (run_hybrid_lighting && depth_pre_pass && depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS &&
 			p_render_data->scene_data->view_count == 1 && bool(GLOBAL_GET("rendering/hybrid_deferred/meshlet_culling/enabled"))) {
-		pass_timestamp("Hybrid Meshlet Cull");
-		if (_prepare_meshlet_culling(*p_render_data, *hybrid_buffers.ptr(), reverse_cull)) {
-			meshlets = &hybrid_deferred->meshlets;
+		use_visbuffer = GLOBAL_GET("rendering/hybrid_deferred/visbuffer_bridge/enabled");
+		const int64_t min_triangles = use_visbuffer ? 0 : MAX(int64_t(GLOBAL_GET("rendering/hybrid_deferred/meshlet_culling/min_triangles")), int64_t(0));
+		// Check the exact selected LOD/repeat total after all eligibility and build-budget exclusions.
+		RendererRD::MeshletCulling &culling = hybrid_deferred->meshlets;
+		if (render_list[RENDER_LIST_OPAQUE].deferred_triangles >= uint64_t(min_triangles) &&
+				_prepare_meshlet_culling(*p_render_data, *hybrid_buffers.ptr(), reverse_cull) && culling.get_triangle_count() >= min_triangles) {
+			pass_timestamp("Hybrid Meshlet Cull");
+			if (culling.cull_early(*hybrid_buffers.ptr())) {
+				meshlets = &culling;
+			}
 		}
 	}
 #endif
@@ -2752,23 +2789,57 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe && RenderSceneBuffersRD::is_material_feedback_enabled());
 		render_list_params.meshlets = meshlets;
-		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
-
+		if (meshlets && use_visbuffer && !hybrid_buffers->uses_direct_subpass()) {
+			bridge_gbuffer = hybrid_buffers->get_framebuffer(RID());
+			if (bridge_gbuffer.is_valid()) {
+				_prepare_visbuffer_bridge(render_list_params, *p_render_data, *hybrid_buffers.ptr(), samplers, depth_prepass_uniform_buffer_index, rb_data->get_normal_roughness());
+				bridge = render_list_params.bridge;
+			}
+		}
+		const bool hardware_depth = !bridge || bridge->has_hardware_depth();
+		if (hardware_depth) {
+			_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+		}
+		if (bridge) {
+			pass_timestamp("Hybrid VisBuffer Early Depth");
+			bridge->raster(*meshlets, false, hardware_depth || needs_pre_resolve ? RD::DRAW_CLEAR_COLOR_0 : RD::DRAW_CLEAR_ALL);
+		}
 		RD::get_singleton()->draw_command_end_label();
 
 		if (meshlets) {
 			pass_timestamp("Hybrid Occlusion Hi-Z");
 			const RID hiz = hybrid_deferred->build_occlusion_hiz(*p_render_data, 0);
-			pass_timestamp("Hybrid Meshlet Retest");
-			meshlets->cull_remaining(hiz.is_valid());
+			// Cold repacking would invalidate the primitive IDs before shading.
+			if (meshlets->uses_history() || !bridge) {
+				pass_timestamp("Hybrid Meshlet Retest");
+				meshlets->cull_remaining(hiz.is_valid());
+			}
 			if (meshlets->uses_history()) {
 				pass_timestamp("Hybrid Late Depth Pre-Pass");
-				render_list_params.late_depth = true;
-				// DRAW_DEFAULT_ALL loads the existing depth and normal/roughness.
-				_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, {}, 0.0f, 0u, p_render_data->render_region);
+				if (!bridge || bridge->get_late_depth_framebuffer().is_valid()) {
+					render_list_params.late_depth = true;
+					if (bridge) {
+						scene_shader.gbuffer_shader.enable_group(SceneShaderForwardClustered::GBUFFER_GROUP_LATE_DEPTH);
+					}
+					// Load depth, normal/roughness and (in mixed views) the early IDs.
+					const RID late_fb = bridge ? bridge->get_late_depth_framebuffer() : depth_framebuffer;
+					_render_list_with_draw_list(&render_list_params, late_fb, RD::DRAW_DEFAULT_ALL, {}, 0.0f, 0u, p_render_data->render_region);
+				}
+				if (bridge) {
+					bridge->raster(*meshlets, true, RD::DRAW_DEFAULT_ALL);
+				}
 				pass_timestamp("Hybrid Refresh Occlusion Hi-Z");
-				hybrid_deferred->build_occlusion_hiz(*p_render_data, 0);
+				hybrid_deferred->build_occlusion_hiz(*p_render_data, 0, meshlets->get_refresh_dispatches());
 			}
+		}
+		if (bridge) {
+			// Keep final depth. Publish prepass normals before compositor effects,
+			// SSAO, SSIL and SSR, along with the five material attachments.
+			pass_timestamp("Hybrid VisBuffer Bridge");
+			RD::get_singleton()->draw_list_begin(bridge_gbuffer, RD::DRAW_CLEAR_COLOR_ALL, gbuffer_clear, 0.0f, 0u, p_render_data->render_region);
+			RD::get_singleton()->draw_list_end();
+			bridge->shade(screen_space_roughness_limiter_is_active());
+			pass_timestamp("Hybrid VisBuffer Bridge End");
 		}
 
 		if (use_msaa) {
@@ -2873,9 +2944,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				c.resize(using_separate_specular ? 3 : 2);
 				c.fill(Color(0, 0, 0, 0));
 			}
-			if ((hybrid_view && using_upscaling) || (interpolate && !using_motion_pass && !using_taa)) {
-				// The sky has no geometry pass. Reconstruct its camera motion from the sentinel.
-				c.write[using_separate_specular ? 2 : 1] = Color(-1, -1, 0, 0);
+			if (reconstruct_sky_motion) {
+				c.write[using_separate_specular ? 2 : 1] = velocity_clear;
 			}
 
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
@@ -2913,17 +2983,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					}
 				}
 				const bool subpass = hybrid_buffers->uses_direct_subpass();
-				const RID gbuffer = hybrid_buffers->get_framebuffer(frame.views[0].specular_target);
+				const RID gbuffer = bridge ? bridge_gbuffer : hybrid_buffers->get_framebuffer(frame.views[0].specular_target);
 				if (gbuffer.is_valid()) {
 					pass_timestamp("Hybrid G-Buffer");
 					RenderListParameters geometry = render_list_params;
 					geometry.pass_mode = PASS_MODE_GBUFFER;
 					geometry.meshlets = meshlets;
 					geometry.color_pass_flags = 0;
-					Vector<Color> clear;
-					clear.resize(RendererRD::HybridBuffers::MRT_COUNT);
-					clear.fill(Color(0, 0, 0, 0)); // RT3.x zero is never a valid instance.
-					clear.write[RendererRD::HybridBuffers::VELOCITY] = c[using_separate_specular ? 2 : 1];
+					geometry.bridge = bridge;
 					RD::DrawListID direct_list = RD::INVALID_ID;
 					if (subpass) {
 						// RD numbers clears across the entire framebuffer, not per pass.
@@ -2931,23 +2998,22 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						if (load_color) {
 							flags.clear_flag(RD::DRAW_CLEAR_COLOR_5);
 						}
-						clear.push_back(c[0]);
+						gbuffer_clear.push_back(c[0]);
 						if (using_separate_specular) {
-							clear.push_back(c[1]);
+							gbuffer_clear.push_back(c[1]);
 						}
 						RD *rd = RD::get_singleton();
 						geometry.framebuffer_format = rd->framebuffer_get_format(gbuffer);
-						RD::DrawListID list = rd->draw_list_begin(gbuffer, flags, clear, 0.0f, 0u, p_render_data->render_region);
+						RD::DrawListID list = rd->draw_list_begin(gbuffer, flags, gbuffer_clear, 0.0f, 0u, p_render_data->render_region);
 						_render_list(list, geometry.framebuffer_format, &geometry, 0, geometry.element_count);
 						direct_list = rd->draw_list_switch_to_next_pass();
 					} else {
-						if (meshlets && bool(GLOBAL_GET("rendering/hybrid_deferred/visbuffer_bridge/enabled"))) {
-							_prepare_visbuffer_bridge(geometry, *p_render_data, *hybrid_buffers.ptr(), samplers, opaque_pass_uniform_buffer_index);
-						}
-						_render_list_with_draw_list(&geometry, gbuffer, RD::DRAW_CLEAR_COLOR_ALL, clear, 0.0f, 0u, p_render_data->render_region);
-						if (geometry.bridge && !geometry.gbuffer_failed) {
-							pass_timestamp("Hybrid VisBuffer Bridge");
-							geometry.bridge->render(*meshlets);
+						if (!bridge) {
+							_render_list_with_draw_list(&geometry, gbuffer, RD::DRAW_CLEAR_COLOR_ALL, gbuffer_clear, 0.0f, 0u, p_render_data->render_region);
+						} else if (deferred_count > bridge->get_draw_count()) {
+							// Load all five shaded targets. EQUAL gives hardware materials
+							// ownership of final depth ties without touching closer visibility.
+							_render_list_with_draw_list(&geometry, gbuffer, RD::DRAW_DEFAULT_ALL, {}, 0.0f, 0u, p_render_data->render_region);
 						}
 						pass_timestamp("Hybrid G-Buffer End");
 					}

@@ -6,8 +6,9 @@
 
 #extension GL_EXT_samplerless_texture_functions : require
 
-// One workgroup owns one (instance, meshlet). Cooperate on contiguous index writes.
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Consecutive pairs can straddle instance boundaries. Retest keeps the
+// original lanes so the same dense slot range works in both passes.
+layout(local_size_x = 64) in;
 
 struct Meshlet {
 	vec4 sphere;
@@ -47,15 +48,11 @@ layout(set = 0, binding = 3, std430) writeonly restrict buffer Indices {
 } indices;
 layout(set = 0, binding = 4) uniform texture2D hiz;
 
-#ifdef RETEST
-// The dispatch buffer is exclusively INDIRECT_BUFFER_READ in this list.
-layout(set = 0, binding = 5, std430) readonly restrict buffer Pending {
+layout(set = 0, binding = 5, std430) restrict buffer Pending {
 	uint data[];
 } pending;
-#else
-layout(set = 0, binding = 5, std430) writeonly restrict buffer Pending {
-	uint data[];
-} pending;
+#ifndef RETEST
+// Retest uses this buffer exclusively as an indirect dispatch input.
 layout(set = 0, binding = 6, std430) restrict buffer Dispatches {
 	uint data[];
 } dispatches;
@@ -72,6 +69,7 @@ layout(push_constant, std430) uniform Params {
 	uint first_slot;
 	uint meshlets;
 	uint first_pair;
+	uint count;
 	uint pending_offset;
 	uint batch;
 	uint history;
@@ -114,8 +112,9 @@ bool occluded(vec3 center, float radius, mat4 projection) {
 	vec2 span = frame.viewport.zw;
 	ivec2 first = ivec2(floor(origin + clamp(lo * 0.5 + 0.5, 0.0, 1.0) * span)) - 1;
 	ivec2 last = ivec2(floor(origin + clamp(hi * 0.5 + 0.5, 0.0, 1.0) * span)) + 1;
-	first = clamp(first, ivec2(0), size - 1);
-	last = clamp(last, first, size - 1);
+	// Pad in full-resolution viewport pixels before mapping to mip zero.
+	first = clamp(first >> 1, ivec2(0), size - 1);
+	last = clamp(last >> 1, first, size - 1);
 
 	// Inclusive integer bounds. 2^m >= length, so the endpoints differ by at most
 	// one cell. Floor-sized odd mips fold their tail into the final cell.
@@ -130,73 +129,137 @@ bool occluded(vec3 center, float radius, mat4 projection) {
 	return nearest.z / nearest.w < z - 0.00001;
 }
 
-shared uint src;
-shared uint dst;
-shared uint count;
+shared uint counts[64];
+shared uint starts[64];
+shared uvec4 spans[64];
 
-void classify() {
-	uint pair = params.first_pair + gl_WorkGroupID.x;
 #ifdef RETEST
-	if (params.history != 0u) {
-		pair = pending.data[params.pending_offset + gl_WorkGroupID.x];
+// Only the first disocclusion arms the refresh. Empty late draws leave
+// every mip at zero workgroups without a GPU-to-CPU readback.
+void enable_refresh() {
+	uvec2 size = uvec2(textureSize(hiz, 0));
+	if (atomicCompSwap(pending.data[0], 0u, (size.x + 7u) / 8u) != 0u) {
+		return;
 	}
+	uint offset = 0u;
+	for (;;) {
+		pending.data[offset + 1u] = (size.y + 7u) / 8u;
+		pending.data[offset + 2u] = 1u;
+		if (max(size.x, size.y) == 1u) {
+			break;
+		}
+		size = max(size >> 1u, uvec2(1u));
+		offset += 3u;
+		pending.data[offset] = (size.x + 7u) / 8u;
+	}
+}
+#else
+shared uint masks[2];
 #endif
-	uint slot = params.first_slot + pair / params.meshlets;
+
+uint classify(uint slot, Meshlet meshlet) {
 	Instance inst = instances.data[slot];
-	Meshlet meshlet = descriptors.data[pair % params.meshlets];
 	vec4 point = vec4(meshlet.sphere.xyz, 1.0);
 	vec3 center = point * inst.model_view;
 	float radius = meshlet.sphere.w * inst.scale.x + 0.00001;
 #ifdef RETEST
-	// The warm queue already passed these tests. Cold frames replay the same
-	// predicate directly, without populating or dispatching a pending list.
+	// A warm queue already passed frustum and cone tests.
 	if (params.history == 0u)
 #endif
 	{
 		if (outside_frustum(center, radius) || back_facing(meshlet, inst.eye_cone)) {
-			return;
+			return 0u;
 		}
 	}
-
-	uint primary = 2u * slot;
-	uint secondary = primary + 1u;
-	uint n = 3u * meshlet.data.z;
 #ifdef RETEST
 	if (params.test_depth != 0u && occluded(center, radius, frame.projection)) {
-		return;
-	}
-	if (params.history == 0u) {
-		// Early depth has consumed the slice. Repack it for the cold G-buffer.
-		primary = secondary;
-	} else {
-		atomicAdd(commands.data[secondary].index_count, n);
+		return 0u;
 	}
 #else
 	if (params.history != 0u) {
 		vec3 prev = point * inst.previous_model_view;
 		if (occluded(prev, meshlet.sphere.w * inst.scale.y + 0.00001, frame.previous_projection)) {
-			uint index = atomicAdd(dispatches.data[3u * params.batch], 1u);
-			pending.data[params.pending_offset + index] = pair;
-			return;
+			uint lane = gl_LocalInvocationIndex;
+			atomicOr(masks[lane >> 5u], 1u << (lane & 31u));
+			return 0u;
 		}
-		// Every early corner moves the late slice's start forward by one.
-		atomicAdd(commands.data[secondary].first_index, n);
 	}
 #endif
-	// Early and pending partition the meshlets. Appending disocclusions grows
-	// the same command into the complete G-buffer draw, within the source size.
-	dst = commands.data[primary].first_index + atomicAdd(commands.data[primary].index_count, n);
-	src = meshlet.data.y;
-	count = n;
+	return 3u * meshlet.data.z;
+}
+
+uint reserve_indices(uint slot, uint count) {
+	uint primary = 2u * slot;
+	uint secondary = primary + 1u;
+#ifdef RETEST
+	if (params.history == 0u) {
+		// Cold hardware G-buffer draws can reuse the consumed depth stream.
+		primary = secondary;
+	} else if (atomicAdd(commands.data[secondary].index_count, count) == 0u) {
+		enable_refresh();
+	}
+#else
+	if (params.history != 0u) {
+		atomicAdd(commands.data[secondary].first_index, count);
+	}
+#endif
+	// Warm late draws append to the early slice, growing the combined command.
+	return commands.data[primary].first_index + atomicAdd(commands.data[primary].index_count, count);
 }
 
 void main() {
-	if (gl_LocalInvocationIndex == 0u) {
-		count = 0u;
-		classify();
+	uint lane = gl_LocalInvocationIndex;
+	uint first = params.first_pair + gl_WorkGroupID.x * 64u;
+	bool valid = gl_GlobalInvocationID.x < params.count;
+#ifdef RETEST
+	if (params.history != 0u) {
+		uint offset = params.pending_offset + 3u * gl_WorkGroupID.x;
+		first = pending.data[offset];
+		valid = (pending.data[offset + 1u + (lane >> 5u)] & (1u << (lane & 31u))) != 0u;
+	}
+#else
+	if (lane < 2u) {
+		masks[lane] = 0u;
+	}
+#endif
+	counts[lane] = 0u;
+	barrier();
+
+	uint first_slot = params.first_slot + first / params.meshlets;
+	uvec4 span = uvec4(0u);
+	if (valid) {
+		uint slot = params.first_slot + (first + lane) / params.meshlets;
+		Meshlet meshlet = descriptors.data[(first + lane) % params.meshlets];
+		span.z = classify(slot, meshlet);
+		if (span.z != 0u) {
+			span.x = meshlet.data.y;
+			span.w = slot - first_slot;
+			span.y = atomicAdd(counts[span.w], span.z);
+		}
+	}
+	spans[lane] = span;
+	barrier();
+
+#ifndef RETEST
+	if (lane == 0u && (masks[0] | masks[1]) != 0u) {
+		uint group = atomicAdd(dispatches.data[3u * params.batch], 1u);
+		uint offset = params.pending_offset + 3u * group;
+		pending.data[offset] = first;
+		pending.data[offset + 1u] = masks[0];
+		pending.data[offset + 2u] = masks[1];
+	}
+#endif
+	if (counts[lane] != 0u) {
+		starts[lane] = reserve_indices(first_slot + lane, counts[lane]);
 	}
 	barrier();
-	for (uint i = gl_LocalInvocationIndex; i < count; i += gl_WorkGroupSize.x) {
-		indices.data[dst + i] = source_indices.data[src + i];
+
+	// Copy contiguous runs in teams of eight instead of striding across
+	// 64 different meshlets in each memory transaction.
+	for (uint i = lane >> 3u; i < 64u; i += 8u) {
+		uvec4 job = spans[i];
+		for (uint j = lane & 7u; j < job.z; j += 8u) {
+			indices.data[starts[job.w] + job.y + j] = source_indices.data[job.x + j];
+		}
 	}
 }

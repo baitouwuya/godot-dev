@@ -88,8 +88,7 @@ void MeshletCulling::begin(const RenderDataRD &p_data, const HybridBuffers &p_bu
 		slot = UINT32_MAX;
 	}
 	index_count = 0;
-	pair_count = 0;
-	group_limit = RD::get_singleton()->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X);
+	pair_limit = MIN(uint64_t(UINT32_MAX / GROUP_SIZE), RD::get_singleton()->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)) * GROUP_SIZE;
 
 	const RenderSceneDataRD &scene = *p_data.scene_data;
 	const HybridBuffers::View &eye = p_buffers.get_view(0);
@@ -158,19 +157,18 @@ bool MeshletCulling::add(uint32_t p_element, const MeshStorage::MeshletBuffers &
 	uint32_t first = 0;
 	while (first < p_meshlets.meshlet_count) {
 		const Batch *last = batches.is_empty() ? nullptr : &batches[batches.size() - 1];
-		if (!last || last->descriptors != p_meshlets.descriptors || last->count == group_limit) {
+		if (!last || last->descriptors != p_meshlets.descriptors || last->push.count == pair_limit) {
 			Batch batch;
 			batch.descriptors = p_meshlets.descriptors;
 			batch.source = p_meshlets.vertex_indices;
-			batch.push = { slot, p_meshlets.meshlet_count, first, pair_count, batches.size(), uint32_t(history), 0 };
+			batch.push = { slot, p_meshlets.meshlet_count, first, 0, 0, batches.size(), uint32_t(history), 0 };
 			batches.push_back(batch);
 			dispatches.push_back(Dispatch());
 		}
 		Batch &batch = batches[batches.size() - 1];
-		const uint32_t count = MIN(group_limit - batch.count, p_meshlets.meshlet_count - first);
-		batch.count += count;
+		const uint32_t count = MIN(pair_limit - batch.push.count, p_meshlets.meshlet_count - first);
+		batch.push.count += count;
 		first += count;
-		pair_count += count;
 	}
 	return true;
 }
@@ -195,7 +193,7 @@ bool MeshletCulling::reserve(Buffer &r_buffer, uint32_t p_count, uint32_t p_stri
 		}
 		index_array = array;
 	} else {
-		const bool indirect = &r_buffer == &command_buffer || &r_buffer == &dispatch_buffer;
+		const bool indirect = &r_buffer == &command_buffer || &r_buffer == &dispatch_buffer || &r_buffer == &pending_buffer;
 		replacement = rd->storage_buffer_create(capacity * p_stride, {}, indirect ? RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT : 0);
 		ERR_FAIL_COND_V(replacement.is_null(), false);
 	}
@@ -207,9 +205,6 @@ bool MeshletCulling::reserve(Buffer &r_buffer, uint32_t p_count, uint32_t p_stri
 }
 
 bool MeshletCulling::cull_early(HybridBuffers &p_buffers) {
-	if (instances.is_empty()) {
-		return false;
-	}
 	const RID pyramid = p_buffers.get_or_create_occlusion_hiz(0);
 	if (pyramid.is_null()) {
 		return false;
@@ -219,13 +214,22 @@ bool MeshletCulling::cull_early(HybridBuffers &p_buffers) {
 		pipelines = memnew(Pipelines);
 		frame_buffer = rd->uniform_buffer_create(sizeof(Frame));
 	}
+	// One indirect refresh command per mip, followed by packed groups of
+	// {first pair, pending mask low, pending mask high} for each batch.
+	const uint32_t refresh_words = 3 * p_buffers.get_view(0).occlusion_mips.size();
+	uint32_t pending_words = refresh_words;
+	for (Batch &batch : batches) {
+		batch.push.pending_offset = pending_words;
+		pending_words += 3 * Math::division_round_up(batch.push.count, GROUP_SIZE);
+	}
 	if (frame_buffer.is_null() || pipelines->pipelines[0].is_null() || pipelines->pipelines[1].is_null() ||
-			!reserve(index_buffer, index_count, sizeof(uint32_t)) || !reserve(pending_buffer, pair_count, sizeof(uint32_t)) ||
+			!reserve(index_buffer, index_count, sizeof(uint32_t)) || !reserve(pending_buffer, pending_words, sizeof(uint32_t)) ||
 			!reserve(instance_buffer, instances.size(), sizeof(Instance)) || !reserve(command_buffer, draws.size(), sizeof(Draw)) ||
 			!reserve(dispatch_buffer, dispatches.size(), sizeof(Dispatch))) {
 		return false;
 	}
-	if (rd->buffer_update(frame_buffer, 0, sizeof(Frame), &frame) != OK ||
+	if ((history && rd->buffer_clear(pending_buffer.rid, 0, refresh_words * sizeof(uint32_t)) != OK) ||
+			rd->buffer_update(frame_buffer, 0, sizeof(Frame), &frame) != OK ||
 			rd->buffer_update(instance_buffer.rid, 0, instances.size() * sizeof(Instance), instances.ptr()) != OK ||
 			rd->buffer_update(command_buffer.rid, 0, draws.size() * sizeof(Draw), draws.ptr()) != OK ||
 			rd->buffer_update(dispatch_buffer.rid, 0, dispatches.size() * sizeof(Dispatch), dispatches.ptr()) != OK) {
@@ -273,7 +277,7 @@ void MeshletCulling::dispatch(bool p_retest, bool p_test_depth) {
 		if (p_retest && history) {
 			rd->compute_list_dispatch_indirect(list, dispatch_buffer.rid, batch.push.batch * sizeof(Dispatch));
 		} else {
-			rd->compute_list_dispatch(list, batch.count, 1, 1);
+			rd->compute_list_dispatch(list, Math::division_round_up(batch.push.count, GROUP_SIZE), 1, 1);
 		}
 	}
 	rd->compute_list_end();

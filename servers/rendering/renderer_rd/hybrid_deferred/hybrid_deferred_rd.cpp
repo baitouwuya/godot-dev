@@ -294,7 +294,7 @@ void HybridDeferredRD::configure_render_buffers(RenderSceneBuffersRD &p_buffers)
 	}
 }
 
-RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uint32_t p_view) {
+RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uint32_t p_view, RID p_refresh) {
 	RenderSceneBuffersRD &rb = *p_render_data.render_buffers.ptr();
 	Ref<HybridBuffers> buffers = rb.get_custom_data(RB_SCOPE_HYBRID_DEFERRED);
 	if (buffers.is_null() || !buffers->is_configured() || p_view >= rb.get_view_count()) {
@@ -347,10 +347,15 @@ RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uin
 		if (mip == 0) {
 			rd->compute_list_set_push_constant(list, bounds, sizeof(bounds));
 		}
-		rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
+		size = (size / 2).maxi(1);
+		if (p_refresh.is_valid()) {
+			// Retest enables these groups only if it emitted late geometry.
+			rd->compute_list_dispatch_indirect(list, p_refresh, mip * 3 * sizeof(uint32_t));
+		} else {
+			rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
+		}
 		rd->compute_list_end();
 		source = mips[mip];
-		size = (size / 2).maxi(1);
 	}
 	eye.occlusion_frame = Engine::get_singleton()->get_frames_drawn();
 	eye.occlusion_region = region;

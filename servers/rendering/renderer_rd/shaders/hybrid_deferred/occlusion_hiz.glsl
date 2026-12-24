@@ -28,29 +28,33 @@ void main() {
 		return;
 	}
 
-#ifdef MODE_REDUCE
-	// Floor-sized mips: the final cell owns the entire tail on each axis
-	// (one, two or three texels). A base pixel maps to min(pixel >> mip, size - 1).
+	// Mip zero also reduces 2x2. The last cell owns the entire odd tail,
+	// including axes already reduced to a single texel.
+#ifdef MULTISAMPLED
+	ivec2 source_size = textureSize(source_depth);
+#else
+	ivec2 source_size = textureSize(source_depth, 0);
+#endif
 	ivec2 first = pixel * 2;
-	ivec2 end = mix(first + 2, textureSize(source_depth, 0), equal(pixel + 1, size));
+	ivec2 end = mix(first + 2, source_size, equal(pixel + 1, size));
+#ifndef MODE_REDUCE
+	// Even one stale pixel outside the render region defeats occlusion.
+	if (any(lessThan(first, params.region.xy)) || any(greaterThan(end, params.region.zw))) {
+		imageStore(target_depth, pixel, vec4(0.0));
+		return;
+	}
+#endif
 	float farthest = 1.0;
 	for (int y = first.y; y < end.y; ++y) {
 		for (int x = first.x; x < end.x; ++x) {
-			farthest = min(farthest, texelFetch(source_depth, ivec2(x, y), 0).r);
-		}
-	}
-#else
-	// Outside this frame's render region, stale depth must never occlude.
-	float farthest = 0.0;
-	if (all(greaterThanEqual(pixel, params.region.xy)) && all(lessThan(pixel, params.region.zw))) {
-		farthest = texelFetch(source_depth, pixel, 0).r;
 #ifdef MULTISAMPLED
-		// Reverse Z: any uncovered sample (clear = 0) defeats occlusion.
-		for (int i = 1; i < textureSamples(source_depth); ++i) {
-			farthest = min(farthest, texelFetch(source_depth, pixel, i).r);
+			for (int i = 0; i < textureSamples(source_depth); ++i) {
+				farthest = min(farthest, texelFetch(source_depth, ivec2(x, y), i).r);
+			}
+#else
+			farthest = min(farthest, texelFetch(source_depth, ivec2(x, y), 0).r);
+#endif
 		}
-#endif
 	}
-#endif
 	imageStore(target_depth, pixel, vec4(farthest));
 }

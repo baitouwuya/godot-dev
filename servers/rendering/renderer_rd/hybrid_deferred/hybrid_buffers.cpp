@@ -175,10 +175,9 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 	}
 }
 
-RID HybridBuffers::allocate_hiz(const StringName &p_name, LocalVector<RID> &r_mips) {
-	const Size2i size = buffers->get_internal_size();
-	const uint32_t mip_count = Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RF) + 1;
-	const RID texture = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, RD::DATA_FORMAT_R32_SFLOAT, HISTORY_USAGE, RD::TEXTURE_SAMPLES_1, size, 1, mip_count);
+RID HybridBuffers::allocate_hiz(const StringName &p_name, Size2i p_size, LocalVector<RID> &r_mips) {
+	const uint32_t mip_count = Image::get_image_required_mipmaps(p_size.x, p_size.y, Image::FORMAT_RF) + 1;
+	const RID texture = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, RD::DATA_FORMAT_R32_SFLOAT, HISTORY_USAGE, RD::TEXTURE_SAMPLES_1, p_size, 1, mip_count);
 	if (texture.is_null()) {
 		return RID();
 	}
@@ -195,7 +194,7 @@ RID HybridBuffers::allocate_hiz(const StringName &p_name, LocalVector<RID> &r_mi
 RID HybridBuffers::get_or_create_occlusion_hiz(uint32_t p_view) {
 	View &view = views[p_view];
 	if (view.occlusion_hiz.is_null()) {
-		view.occlusion_hiz = allocate_hiz("occlusion_hiz_eye_" + itos(p_view), view.occlusion_mips);
+		view.occlusion_hiz = allocate_hiz("occlusion_hiz_eye_" + itos(p_view), (buffers->get_internal_size() / 2).maxi(1), view.occlusion_mips);
 	}
 	return view.occlusion_hiz;
 }
@@ -218,7 +217,7 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 				buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, name, p_format, p_usage, RD::TEXTURE_SAMPLES_1, p_size, p_layers, p_mips);
 	};
 	if (!view.allocated) {
-		view.hiz = allocate_hiz(prefix + "hiz", view.hiz_mips);
+		view.hiz = allocate_hiz(prefix + "hiz", size, view.hiz_mips);
 		if (view.hiz.is_null()) {
 			return false;
 		}

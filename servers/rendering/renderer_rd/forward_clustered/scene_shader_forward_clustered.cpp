@@ -374,6 +374,9 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 			return ShaderVersion::SHADER_VERSION_DEPTH_PASS + ubershader_base;
 		case PIPELINE_VERSION_DEPTH_PASS_DP:
 			return ShaderVersion::SHADER_VERSION_DEPTH_PASS_DP + ubershader_base;
+		case PIPELINE_VERSION_VISBUFFER_LATE_DEPTH:
+			return LATE_DEPTH_BASE + uint16_t(p_ubershader);
+		case PIPELINE_VERSION_VISBUFFER_EARLY_DEPTH:
 		case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS:
 			return ShaderVersion::SHADER_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS + ubershader_base;
 		case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI:
@@ -565,10 +568,16 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 		}
 	} else {
 		switch (p_pipeline_key.version) {
+			case PIPELINE_VERSION_VISBUFFER_EARLY_DEPTH:
+				depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_GREATER;
+				[[fallthrough]];
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS:
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW:
 				blend_state = blend_state_depth_normal_roughness;
 				break;
+			// Late hardware must also claim exact ties with early visibility,
+			// matching the subsequent depth-equal material pass.
+			case PIPELINE_VERSION_VISBUFFER_LATE_DEPTH:
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI:
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW:
 				blend_state = blend_state_depth_normal_roughness_giprobe;
@@ -843,6 +852,9 @@ void SceneShaderForwardClustered::init(const String &p_defines, bool p_hybrid_en
 				}
 				variants.push_back(ShaderRD::VariantDefine(multiview ? GBUFFER_GROUP_MULTIVIEW : GBUFFER_GROUP_BASE, defines, !multiview));
 			}
+			const String late_depth = "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_CLEAR_VISIBILITY\n";
+			variants.push_back(ShaderRD::VariantDefine(GBUFFER_GROUP_LATE_DEPTH, late_depth, false));
+			variants.push_back(ShaderRD::VariantDefine(GBUFFER_GROUP_LATE_DEPTH, late_depth + "#define UBERSHADER\n", false));
 			gbuffer_shader.initialize(variants, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 		}
 

@@ -49,8 +49,8 @@ struct VisBufferBridge::Pipelines {
 	RID raster_version;
 	RID bin_version;
 	RID shade_version;
-	RID raster_shader;
-	PipelineCacheRD raster_cache[RD::POLYGON_CULL_MAX];
+	RID raster_shaders[2];
+	PipelineCacheRD raster_cache[2][RD::POLYGON_CULL_MAX];
 	RID shaders[STAGES];
 	RID compute[STAGES];
 	bool indexed = false;
@@ -66,24 +66,30 @@ struct VisBufferBridge::Pipelines {
 		defines = "\n#define USE_DOUBLE_PRECISION\n";
 #endif
 		const Vector<uint64_t> dynamic = { ShaderRD::DynamicBuffer::encode(0, 2) };
-		raster.initialize(Vector<String>{ indexed ? "" : "\n#define PULL_CORNERS\n" }, defines, {}, dynamic);
+		Vector<String> variants = { "\n#define PULL_CORNERS\n" };
+		if (indexed) {
+			variants.push_back("");
+		}
+		raster.initialize(variants, defines, {}, dynamic);
 		shade.initialize(Vector<String>{ "" }, defines, {}, dynamic);
 		bin.initialize(Vector<String>{ "", "\n#define PREFIX\n", "\n#define SCATTER\n" });
 		raster_version = raster.version_create();
 		bin_version = bin.version_create();
 		shade_version = shade.version_create();
-		raster_shader = raster.version_get_shader(raster_version, 0);
-		if (raster_shader.is_null()) {
-			return;
-		}
 		RD::PipelineDepthStencilState depth;
 		depth.enable_depth_test = true;
-		depth.enable_depth_write = false;
-		depth.depth_compare_operator = RD::COMPARE_OP_EQUAL;
-		for (uint32_t mode = 0; mode < RD::POLYGON_CULL_MAX; ++mode) {
-			RD::PipelineRasterizationState state;
-			state.cull_mode = RD::PolygonCullMode(mode);
-			raster_cache[mode].setup(raster_shader, RD::RENDER_PRIMITIVE_TRIANGLES, state, {}, depth, RD::PipelineColorBlendState::create_disabled(1));
+		depth.enable_depth_write = true;
+		depth.depth_compare_operator = RD::COMPARE_OP_GREATER;
+		for (int i = 0; i < variants.size(); ++i) {
+			raster_shaders[i] = raster.version_get_shader(raster_version, i);
+			if (raster_shaders[i].is_null()) {
+				return;
+			}
+			for (uint32_t mode = 0; mode < RD::POLYGON_CULL_MAX; ++mode) {
+				RD::PipelineRasterizationState state;
+				state.cull_mode = RD::PolygonCullMode(mode);
+				raster_cache[i][mode].setup(raster_shaders[i], RD::RENDER_PRIMITIVE_TRIANGLES, state, {}, depth, RD::PipelineColorBlendState::create_disabled(1));
+			}
 		}
 		for (uint32_t i = 0; i < STAGES; ++i) {
 			shaders[i] = i == SHADE ? shade.version_get_shader(shade_version, 0) : bin.version_get_shader(bin_version, i);
@@ -94,8 +100,10 @@ struct VisBufferBridge::Pipelines {
 	}
 
 	~Pipelines() {
-		for (PipelineCacheRD &cache : raster_cache) {
-			cache.clear();
+		for (auto &variant : raster_cache) {
+			for (PipelineCacheRD &cache : variant) {
+				cache.clear();
+			}
 		}
 		for (RID id : compute) {
 			if (id.is_valid()) {
@@ -139,7 +147,7 @@ bool VisBufferBridge::Buffer::reserve(uint32_t p_bytes, bool p_indirect) {
 
 bool VisBufferBridge::begin(const RenderDataRD &p_data, const HybridBuffers &p_buffers, uint32_t p_elements) {
 	RenderSceneBuffersRD &rb = *p_data.render_buffers.ptr();
-	if (!supported || p_buffers.uses_direct_subpass() || rb.get_view_count() != 1 || rb.get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+	if (!supported || !rb.get_can_be_storage() || p_buffers.uses_direct_subpass() || rb.get_view_count() != 1 || rb.get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
 		return false;
 	}
 	const Size2i size = rb.get_internal_size();
@@ -165,7 +173,7 @@ bool VisBufferBridge::begin(const RenderDataRD &p_data, const HybridBuffers &p_b
 		}
 	}
 
-	const RID depth = HybridBuffers::get_sampled_depth(rb);
+	depth = HybridBuffers::get_sampled_depth(rb);
 	if (depth.is_null()) {
 		return false;
 	}
@@ -225,8 +233,10 @@ void VisBufferBridge::add(const MeshletCulling &p_meshlets, uint32_t p_owner, ui
 			return;
 		}
 	}
-	const RID pipeline = pipelines->raster_cache[p_cull].get_render_pipeline(format, RD::get_singleton()->framebuffer_get_format(framebuffer));
-	if (pipeline.is_null()) {
+	const RD::FramebufferFormatID fb_format = RD::get_singleton()->framebuffer_get_format(framebuffer);
+	const RID pulled = pipelines->raster_cache[0][p_cull].get_render_pipeline(RD::INVALID_ID, fb_format);
+	const RID indexed = pipelines->indexed ? pipelines->raster_cache[1][p_cull].get_render_pipeline(format, fb_format) : RID();
+	if (pulled.is_null() || (pipelines->indexed && indexed.is_null())) {
 		return;
 	}
 	if (!cached) {
@@ -240,7 +250,7 @@ void VisBufferBridge::add(const MeshletCulling &p_meshlets, uint32_t p_owner, ui
 	for (uint32_t r = 0; r < p_repeat; ++r) {
 		const uint32_t owner = p_owner + r;
 		const RasterPush push = { owner, (pages.size() + 1u) << 16, uint32_t(p_flip_back) };
-		draws.push_back({ pipeline, vertex_array, slot + r, push });
+		draws.push_back({ { pulled, indexed }, vertex_array, slot + r, push });
 		for (uint32_t j = 0; j < page_count; ++j) {
 			pages.push_back({ owner, bin, p_meshlets.get_first_index(slot + r) + j * 3u * 65536u, 0, surface });
 		}
@@ -248,9 +258,16 @@ void VisBufferBridge::add(const MeshletCulling &p_meshlets, uint32_t p_owner, ui
 	}
 }
 
-bool VisBufferBridge::prepare(const MeshletCulling &p_meshlets, const HybridBuffers &p_buffers, RID p_scene, RID p_instances) {
+bool VisBufferBridge::prepare(const MeshletCulling &p_meshlets, const HybridBuffers &p_buffers, RID p_scene, RID p_instances, RID p_normal_roughness, RID p_best_fit, RID p_nearest) {
 	if (draws.is_empty()) {
 		return false;
+	}
+	late_depth_framebuffer = RID();
+	if (p_meshlets.uses_history() && draws.size() < p_meshlets.get_slot_count()) {
+		late_depth_framebuffer = FramebufferCacheRD::get_singleton()->get_cache(p_normal_roughness, visibility, depth);
+		if (late_depth_framebuffer.is_null()) {
+			return false;
+		}
 	}
 	const uint32_t page_bytes = pages.size() * sizeof(Page);
 	const uint32_t material_bytes = materials.size() * sizeof(VisMaterial);
@@ -270,12 +287,12 @@ bool VisBufferBridge::prepare(const MeshletCulling &p_meshlets, const HybridBuff
 	LocalVector<RD::Uniform> scan = {
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, bin_buffer.rid),
 		RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, visibility),
-		RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_buffers.get_mrt(HybridBuffers::INDEX_EMISSION)),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, page_buffer.rid),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, p_normal_roughness),
 	};
 	sets[COUNT] = cache->get_cache_vec(shaders[COUNT], 0, scan);
 	sets[PREFIX] = cache->get_cache(shaders[PREFIX], 0, scan[0], RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, dispatch_buffer.rid));
-	scan.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, pixel_buffer.rid));
+	scan[3] = RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, pixel_buffer.rid);
 	sets[SCATTER] = cache->get_cache_vec(shaders[SCATTER], 0, scan);
 
 	LocalVector<RD::Uniform> geometry = {
@@ -283,61 +300,73 @@ bool VisBufferBridge::prepare(const MeshletCulling &p_meshlets, const HybridBuff
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 2, p_instances),
 	};
 	if (pipelines->indexed) {
-		raster_set = cache->get_cache_vec(pipelines->raster_shader, 0, geometry);
+		raster_sets[1] = cache->get_cache_vec(pipelines->raster_shaders[1], 0, geometry);
 	}
 	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, page_buffer.rid));
 	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_meshlets.get_index_buffer()));
 	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, MeshStorage::get_singleton()->get_visibility_buffer()));
-	if (!pipelines->indexed) {
-		raster_set = cache->get_cache_vec(pipelines->raster_shader, 0, geometry);
-	}
+	raster_sets[0] = cache->get_cache_vec(pipelines->raster_shaders[0], 0, geometry);
 	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, material_buffer.rid));
 	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, bin_buffer.rid));
 	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, pixel_buffer.rid));
 	for (uint32_t i = 0; i < HybridBuffers::MRT_COUNT; ++i) {
 		geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9 + i, p_buffers.get_mrt(HybridBuffers::Attachment(i))));
 	}
+	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, p_normal_roughness));
+	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 15, p_best_fit));
+	geometry.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 16, p_nearest));
 	sets[SHADE] = cache->get_cache_vec(shaders[SHADE], 0, geometry);
 	for (RID set : sets) {
 		if (set.is_null()) {
 			return false;
 		}
 	}
-	return raster_set.is_valid();
+	return raster_sets[0].is_valid() && (!pipelines->indexed || raster_sets[1].is_valid());
 }
 
-void VisBufferBridge::render(const MeshletCulling &p_meshlets) const {
+void VisBufferBridge::raster(const MeshletCulling &p_meshlets, bool p_late, RD::DrawFlags p_flags) const {
 	RD *rd = RD::get_singleton();
-	// DRAW_DEFAULT on depth preserves the early and late prepass. Only color clears.
-	const RD::DrawListID raster = rd->draw_list_begin(framebuffer, RD::DRAW_CLEAR_COLOR_0, { Color(0, 0, 0, 0) }, 0, 0, region);
-	rd->draw_list_bind_uniform_set(raster, raster_set, 0);
-	if (pipelines->indexed) {
+	// PrimitiveID restarts at zero on the late draw. Pull its absolute
+	// firstVertex even on Metal so page IDs address the appended triangles.
+	const bool indexed = pipelines->indexed && !p_late;
+	const RD::DrawListID raster = rd->draw_list_begin(framebuffer, p_flags, { Color(0, 0, 0, 0) }, 0, 0, region);
+	rd->draw_list_bind_uniform_set(raster, raster_sets[indexed], 0);
+	if (indexed) {
 		rd->draw_list_bind_index_array(raster, p_meshlets.get_index_array());
 	}
 	RID previous_pipeline;
 	RID previous_vertices;
 	for (const Draw &draw : draws) {
-		if (previous_pipeline != draw.pipeline) {
-			rd->draw_list_bind_render_pipeline(raster, draw.pipeline);
-			previous_pipeline = draw.pipeline;
+		if (previous_pipeline != draw.pipeline[indexed]) {
+			rd->draw_list_bind_render_pipeline(raster, draw.pipeline[indexed]);
+			previous_pipeline = draw.pipeline[indexed];
 		}
-		if (previous_vertices != draw.vertex_array) {
+		if (indexed && previous_vertices != draw.vertex_array) {
 			rd->draw_list_bind_vertex_array(raster, draw.vertex_array);
 			previous_vertices = draw.vertex_array;
 		}
 		rd->draw_list_set_push_constant(raster, &draw.push, sizeof(RasterPush));
-		p_meshlets.draw(raster, draw.slot, !p_meshlets.uses_history(), pipelines->indexed);
+		p_meshlets.draw(raster, draw.slot, p_late, indexed);
 	}
 	rd->draw_list_end();
+}
 
-	// Distinct lists let the graph transition owner SRV -> image, bins from
-	// read/write to read, and the dispatch buffer from storage to indirect.
+void VisBufferBridge::shade(bool p_limit_roughness) const {
+	RD *rd = RD::get_singleton();
+	// Separate lists transition bins from read/write to read and dispatch
+	// arguments from storage to indirect without aliasing a tracker.
 	const uint32_t prefix[] = { materials.size(), uint32_t(rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X)) };
+	struct BinPush {
+		Rect2i viewport;
+		uint32_t clear_background;
+	} scan = { region, uint32_t(!has_hardware_depth()) };
+	static_assert(sizeof(BinPush) == 20);
 	struct ShadePush {
 		Rect2i viewport;
 		uint32_t bin;
-	} shade = { region, 0 };
-	static_assert(sizeof(ShadePush) == 20);
+		uint32_t limit_roughness;
+	} shade = { region, 0, uint32_t(p_limit_roughness) };
+	static_assert(sizeof(ShadePush) == 24);
 	for (uint32_t stage = 0; stage < STAGES; ++stage) {
 		const RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, pipelines->compute[stage]);
@@ -353,7 +382,7 @@ void VisBufferBridge::render(const MeshletCulling &p_meshlets) const {
 				rd->compute_list_dispatch_indirect(list, dispatch_buffer.rid, i * 16);
 			}
 		} else {
-			rd->compute_list_set_push_constant(list, &region, sizeof(region));
+			rd->compute_list_set_push_constant(list, &scan, stage == COUNT ? sizeof(scan) : sizeof(region));
 			rd->compute_list_dispatch(list, (region.size.x + 7) / 8, (region.size.y + 7) / 8, 1);
 		}
 		rd->compute_list_end();

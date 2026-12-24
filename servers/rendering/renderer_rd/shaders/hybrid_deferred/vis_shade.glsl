@@ -46,6 +46,10 @@ layout(rgba16, set = 0, binding = 10) uniform restrict writeonly image2D normals
 layout(rgba8, set = 0, binding = 11) uniform restrict writeonly image2D surface_params;
 layout(rg32ui, set = 0, binding = 12) uniform restrict writeonly uimage2D index_emission;
 layout(rg16f, set = 0, binding = 13) uniform restrict writeonly image2D velocity;
+layout(rgba8, set = 0, binding = 14) uniform restrict writeonly image2D normal_roughness;
+layout(set = 0, binding = 15) uniform texture2D best_fit_normal_texture;
+layout(set = 0, binding = 16) uniform sampler SAMPLER_NEAREST_CLAMP;
+#include "../forward_clustered/normal_roughness_inc.glsl"
 
 layout(set = 1, binding = 0) uniform sampler material_sampler;
 layout(set = 1, binding = 1) uniform texture2D tex_albedo;
@@ -59,6 +63,7 @@ layout(push_constant, std430) uniform Shade {
 	ivec2 origin;
 	ivec2 size;
 	uint bin;
+	uint limit_roughness;
 } params;
 
 struct Triangle {
@@ -184,7 +189,8 @@ void main() {
 	}
 	vec3 geometric = normalize((tri.n * center) * side);
 	vec3 normal = shading_normal(tri, center, uv, dx, dy, side, material);
-	if (bool(scene.current.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
+	imageStore(normal_roughness, p, pack_normal_roughness(normal, roughness, instances.data[page.owner].flags));
+	if (params.limit_roughness != 0u) {
 		vec3 dndu = shading_normal(tri, right, tri.uv * right, dx, dy, side, material) - normal;
 		vec3 dndv = shading_normal(tri, down, tri.uv * down, dx, dy, side, material) - normal;
 		roughness = limit_normal_roughness(roughness, dndu, dndv, scene.current.roughness_limiter_amount, scene.current.roughness_limiter_limit);

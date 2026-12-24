@@ -135,7 +135,7 @@ private:
 
 	static RD::AttachmentFormat get_material_format(uint32_t p_index, RD::TextureSamples p_samples, bool p_subpass);
 	static Vector<RD::FramebufferPass> get_direct_passes(bool p_split);
-	RID allocate_hiz(const StringName &p_name, LocalVector<RID> &r_mips);
+	RID allocate_hiz(const StringName &p_name, Size2i p_size, LocalVector<RID> &r_mips);
 	bool allocate_radiance(uint32_t p_view, bool p_half_resolution);
 
 public:

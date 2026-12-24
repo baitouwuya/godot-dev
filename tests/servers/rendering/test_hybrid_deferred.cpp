@@ -478,18 +478,23 @@ TEST_CASE("[HybridDeferred] Clockwise meshlet cones account for raster reversal 
 	CHECK_EQ(MeshletCulling::cone_sign(RD::POLYGON_CULL_BACK, 0), 0.0f);
 }
 
-TEST_CASE("[HybridDeferred] Four Hi-Z taps cover inclusive pixel footprints and odd mip tails") {
+TEST_CASE("[HybridDeferred] Four half-resolution Hi-Z taps cover padded screen footprints and odd tails") {
 	// Sweep every interval on each axis independently. The Cartesian product of
 	// its two endpoint cells must include any interior uncovered sample.
 	for (int size : { 1, 2, 3, 7, 16, 31, 64, 127, 256, 721, 1281 }) {
+		const int base = MAX(1, size >> 1);
 		for (int first = 0; first < size; ++first) {
 			for (int last = first; last < size; ++last) {
-				// get_num_bits(delta) == findMSB(delta) + 1, including delta == 0.
-				const int mip = MIN(Math::get_num_bits(last - first), Math::get_num_bits(size) - 1);
-				const int limit = (size >> mip) - 1;
-				const int a = MIN(first >> mip, limit);
-				const int b = MIN(last >> mip, limit);
-				if (b > a + 1 || a < 0 || b > limit) {
+				// The shader pads in scene pixels, then folds the orphan into
+				// the final floor-sized cell before selecting a mip.
+				const int lo = CLAMP((first - 1) >> 1, 0, base - 1);
+				const int hi = MIN((last + 1) >> 1, base - 1);
+				const int mip = MIN(Math::get_num_bits(hi - lo), Math::get_num_bits(base) - 1);
+				const int limit = (base >> mip) - 1;
+				const int a = MIN(lo >> mip, limit);
+				const int b = MIN(hi >> mip, limit);
+				const int covered_end = b == limit ? size : ((b + 1) << (mip + 1));
+				if (b > a + 1 || (a << (mip + 1)) > MAX(first - 1, 0) || covered_end <= MIN(last + 1, size - 1)) {
 					FAIL("Uncovered Hi-Z interval", size, first, last, mip);
 				}
 			}
@@ -498,6 +503,78 @@ TEST_CASE("[HybridDeferred] Four Hi-Z taps cover inclusive pixel footprints and 
 	// A four-pixel footprint straddling a cell corner needs all four taps.
 	const float taps[] = { 0.9f, 0.0f, 0.8f, 0.9f };
 	CHECK_EQ(MIN(MIN(taps[0], taps[1]), MIN(taps[2], taps[3])), 0.0f);
+}
+
+TEST_CASE("[HybridDeferred] Meshlet groups aggregate per slot and replay only pending lanes") {
+	// Include a split first instance, adjacent slots, a partial group and
+	// both halves of the queue mask. Vary the simulated atomic arrival order.
+	for (uint32_t meshlets : { 2u, 7u, 137u }) {
+		constexpr uint32_t pairs = 139;
+		const uint32_t first = meshlets - 1;
+		uint32_t commands[71] = {};
+		uint32_t expected[71] = {};
+		uint32_t pending_groups = 0;
+		uint32_t reservations = 0;
+		for (uint32_t base = 0; base < pairs; base += 64) {
+			const uint32_t first_slot = (first + base) / meshlets;
+			uint32_t masks[2] = {};
+			for (uint32_t pass = 0; pass < 2; ++pass) {
+				uint32_t counts[64] = {};
+				uint32_t offsets[64] = {};
+				uint32_t lengths[64] = {};
+				for (uint32_t i = 0; i < 64; ++i) {
+					const uint32_t lane = (i * 17 + pass) & 63;
+					const uint32_t pair = base + lane;
+					const uint32_t slot = (first + pair) / meshlets;
+					const uint32_t bit = 1u << (lane & 31);
+					const uint32_t n = 3 * (1 + pair % 124);
+					if (pass == 0) {
+						if (pair >= pairs || pair % 11 == 0) {
+							continue;
+						}
+						if (pair % 3 != 0 || pair % 5 != 0) {
+							expected[slot] += n;
+						}
+						if (pair % 3 == 0) {
+							masks[lane >> 5] |= bit;
+							continue;
+						}
+					} else if (!(masks[lane >> 5] & bit) || pair % 5 == 0) {
+						continue;
+					}
+					lengths[lane] = n;
+					offsets[lane] = counts[slot - first_slot];
+					counts[slot - first_slot] += n;
+				}
+				for (uint32_t i = 0; i < 64; ++i) {
+					if (counts[i]) {
+						commands[first_slot + i] += counts[i];
+						++reservations;
+					}
+					if (!lengths[i]) {
+						continue;
+					}
+					const uint32_t slot = (first + base + i) / meshlets;
+					CHECK_LE(offsets[i] + lengths[i], counts[slot - first_slot]);
+					for (uint32_t j = 0; j < i; ++j) {
+						if (lengths[j] && (first + base + j) / meshlets == slot) {
+							CHECK((offsets[i] + lengths[i] <= offsets[j] || offsets[j] + lengths[j] <= offsets[i]));
+						}
+					}
+				}
+				if (pass == 0 && (masks[0] | masks[1])) {
+					++pending_groups;
+				}
+			}
+		}
+		CHECK_EQ(pending_groups, 3u);
+		for (uint32_t i = 0; i < 71; ++i) {
+			CHECK_EQ(commands[i], expected[i]);
+		}
+		if (meshlets == 137) {
+			CHECK_EQ(reservations, 7u);
+		}
+	}
 }
 
 TEST_CASE("[HybridDeferred] Indexed indirect commands have a 20-byte stride and absolute firstIndex") {
@@ -559,7 +636,7 @@ TEST_CASE("[HybridDeferred] Reverse-Z minimum preserves uncovered samples and od
 	depth[size.x - 1] = 0.25f;
 	depth[(size.y - 1) * size.x] = 0.5f;
 	depth[depth.size() - 1] = farthest;
-	uint32_t levels = 1;
+	uint32_t levels = 0;
 	while (size.x > 1 || size.y > 1) {
 		const Size2i dst = (size / 2).maxi(1);
 		uint32_t visited = 0;
@@ -578,6 +655,9 @@ TEST_CASE("[HybridDeferred] Reverse-Z minimum preserves uncovered samples and od
 				depth[y * dst.x + x] = z;
 			}
 		}
+		if (levels == 0) {
+			CHECK_EQ(dst, Size2i(640, 360));
+		}
 		CHECK_EQ(visited, uint32_t(size.x * size.y));
 		CHECK_EQ(depth[dst.x * dst.y - 1], 0.0f);
 		if (dst.y > 1) {
@@ -589,7 +669,7 @@ TEST_CASE("[HybridDeferred] Reverse-Z minimum preserves uncovered samples and od
 		size = dst;
 		++levels;
 	}
-	CHECK_EQ(levels, 11u);
+	CHECK_EQ(levels, 10u);
 	CHECK_EQ(depth[0], 0.0f);
 }
 
@@ -656,6 +736,47 @@ struct TestDevice {
 	bool get_driver_trait(RDD::ApiTrait p_trait) const { return p_trait != RDD::API_TRAIT_SUPPORTS_STORAGE_TEXTURE_BARRIERS || storage_barriers; }
 	bool texture_is_format_supported_for_usage(RD::DataFormat p_format, BitField<RD::TextureUsageBits> p_usage) const { return p_format != unsupported_format || !p_usage.has_flag(unsupported_usage); }
 };
+
+TEST_CASE("[HybridDeferred] Mixed early and late visibility preserves final normals and material ownership") {
+	// Exhaust reverse-Z wins, ties, and empty draws. Late hardware writes a
+	// zero visibility ID on equality so shading cannot replace its normal.
+	for (int early_hw = 0; early_hw <= 2; ++early_hw) {
+		for (int early_vis = 0; early_vis <= 2; ++early_vis) {
+			for (int late_hw = 0; late_hw <= 2; ++late_hw) {
+				for (int late_vis = 0; late_vis <= 2; ++late_vis) {
+					int depth = early_hw;
+					int vis = 0;
+					if (early_vis > depth) {
+						vis = 1;
+						depth = early_vis;
+					}
+					if (late_hw && late_hw >= depth) {
+						vis = 0;
+						depth = late_hw;
+					}
+					if (late_vis > depth) {
+						vis = 2;
+						depth = late_vis;
+					}
+					const int hardware = MAX(early_hw, late_hw);
+					const int visible = MAX(early_vis, late_vis);
+					CHECK_EQ(depth, MAX(hardware, visible));
+					CHECK_EQ(vis != 0, visible > hardware);
+					if (vis) {
+						CHECK_EQ(vis, late_vis > early_vis ? 2 : 1);
+					}
+				}
+			}
+		}
+	}
+	// Indirect firstVertex for the late pull includes all early corners.
+	const uint32_t first_index = 300;
+	const uint32_t late_first = first_index + 3u * 65535u;
+	for (uint32_t i = 0; i < 6; ++i) {
+		const uint32_t triangle = (late_first + i - first_index) / 3u;
+		CHECK_EQ(triangle, 65535u + i / 3u);
+	}
+}
 
 TEST_CASE("[HybridDeferred] VisBuffer homogeneous weights and UV gradients follow one projective plane") {
 	// Screen vertices (2, 3), (10, 3), (2, 11) with different clip W.
@@ -769,7 +890,7 @@ TEST_CASE("[HybridDeferred] VisBuffer Morton tiles scatter once into disjoint in
 				const uint32_t x = (tile % 2) * 8 + compact(lane);
 				const uint32_t y = (tile / 2) * 8 + compact(lane >> 1);
 				if (x >= 13 || y >= 11 || x == 0 || y == 0) {
-					continue; // Partial tiles, background and hardware-owned ties.
+					continue; // Partial tiles and zero visibility IDs.
 				}
 				const uint32_t bin = x < 9 ? 0 : (y & 1u) + 2;
 				if (pass == 0) {
@@ -818,10 +939,11 @@ TEST_CASE("[HybridDeferred] VisBuffer preflight is optional and checks each writ
 	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes();
 	CHECK(supports_visbuffer_bridge(device));
 	for (auto limit : { RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE, RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET }) {
-		device.limits[limit] = 4;
+		device.limits[limit] = HybridBuffers::MRT_COUNT;
 		CHECK_FALSE(supports_visbuffer_bridge(device));
 		CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
-		device.limits[limit] = 5;
+		device.limits[limit] = HybridBuffers::MRT_COUNT + 1; // Plus prepass normal/roughness.
+		CHECK(supports_visbuffer_bridge(device));
 	}
 	device.unsupported_usage = RD::TEXTURE_USAGE_STORAGE_BIT;
 	for (RD::DataFormat format : HybridBuffers::FORMATS) {
