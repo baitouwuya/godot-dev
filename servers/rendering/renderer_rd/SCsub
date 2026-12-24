@@ -3,6 +3,9 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
+if env["module_meshoptimizer_enabled"]:
+    env.Prepend(CPPPATH=["#thirdparty/meshoptimizer"])
+
 env.add_source_files(env.servers_sources, "*.cpp")
 
 SConscript("effects/SCsub")

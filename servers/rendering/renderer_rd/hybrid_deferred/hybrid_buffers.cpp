@@ -161,6 +161,31 @@ void HybridBuffers::configure(RenderSceneBuffersRD *p_buffers) {
 	}
 }
 
+RID HybridBuffers::allocate_hiz(const StringName &p_name, LocalVector<RID> &r_mips) {
+	const Size2i size = buffers->get_internal_size();
+	const uint32_t mip_count = Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RF) + 1;
+	const RID texture = buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, p_name, RD::DATA_FORMAT_R32_SFLOAT, HISTORY_USAGE, RD::TEXTURE_SAMPLES_1, size, 1, mip_count);
+	if (texture.is_null()) {
+		return RID();
+	}
+	r_mips.resize(mip_count);
+	for (uint32_t mip = 0; mip < mip_count; ++mip) {
+		r_mips[mip] = buffers->get_texture_slice(RB_SCOPE_HYBRID_DEFERRED, p_name, 0, mip);
+		if (r_mips[mip].is_null()) {
+			return RID();
+		}
+	}
+	return texture;
+}
+
+RID HybridBuffers::get_or_create_occlusion_hiz(uint32_t p_view) {
+	View &view = views[p_view];
+	if (view.occlusion_hiz.is_null()) {
+		view.occlusion_hiz = allocate_hiz("occlusion_hiz_eye_" + itos(p_view), view.occlusion_mips);
+	}
+	return view.occlusion_hiz;
+}
+
 bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 	View &view = views[p_view];
 	const Size2i size = buffers->get_internal_size();
@@ -179,17 +204,9 @@ bool HybridBuffers::allocate_radiance(uint32_t p_view, bool p_half_resolution) {
 				buffers->create_texture(RB_SCOPE_HYBRID_DEFERRED, name, p_format, p_usage, RD::TEXTURE_SAMPLES_1, p_size, p_layers, p_mips);
 	};
 	if (!view.allocated) {
-		const uint32_t mip_count = Image::get_image_required_mipmaps(size.x, size.y, Image::FORMAT_RF) + 1;
-		view.hiz = texture(prefix, "hiz", RD::DATA_FORMAT_R32_SFLOAT, size, 1, mip_count);
+		view.hiz = allocate_hiz(prefix + "hiz", view.hiz_mips);
 		if (view.hiz.is_null()) {
 			return false;
-		}
-		view.hiz_mips.resize(mip_count);
-		for (uint32_t mip = 0; mip < mip_count; ++mip) {
-			view.hiz_mips[mip] = buffers->get_texture_slice(RB_SCOPE_HYBRID_DEFERRED, StringName(prefix + "hiz"), 0, mip);
-			if (view.hiz_mips[mip].is_null()) {
-				return false;
-			}
 		}
 		const bool msaa = buffers->get_texture_samples() != RD::TEXTURE_SAMPLES_1;
 		if (msaa && msaa_radiance.is_null()) {

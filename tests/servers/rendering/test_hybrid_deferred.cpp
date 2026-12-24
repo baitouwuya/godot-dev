@@ -41,6 +41,7 @@ TEST_FORCE_LINK(test_hybrid_deferred)
 #include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_device_preflight.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/radiance_gi.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/meshlet_builder.h"
 
 #include <iterator>
 
@@ -290,6 +291,188 @@ TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	CHECK_EQ(int(Viewport::DEBUG_DRAW_HYBRID_GBUFFER_ALBEDO), 29);
 	CHECK_EQ(int(RSE::VIEWPORT_DEBUG_DRAW_HYBRID_HISTORY_CONFIDENCE), 36);
 	CHECK_EQ(int(Viewport::DEBUG_DRAW_HYBRID_HISTORY_CONFIDENCE), 36);
+}
+
+TEST_CASE("[HybridDeferred] Meshlet descriptors match the std430 sphere and four uints") {
+	CHECK_EQ(sizeof(MeshletGPU), 32);
+	CHECK_EQ(alignof(MeshletGPU), 16);
+	CHECK_EQ(offsetof(MeshletGPU, center), 0);
+	CHECK_EQ(offsetof(MeshletGPU, radius), 12);
+	CHECK_EQ(offsetof(MeshletGPU, packed_cone), 16);
+	CHECK_EQ(offsetof(MeshletGPU, tri_vertex_offset), 20);
+	CHECK_EQ(offsetof(MeshletGPU, triangle_count), 24);
+	CHECK_EQ(offsetof(MeshletGPU, vertex_count), 28);
+}
+
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+TEST_CASE("[HybridDeferred] Meshlets preserve indexed and implicit triangle corners across descriptor boundaries") {
+	// Disjoint triangles force a second meshlet even when the triangle limit is not reached.
+	constexpr uint32_t triangles = 22;
+	constexpr uint32_t corners = 3 * triangles;
+	float positions[corners * 3] = {};
+	uint16_t indices[corners];
+	for (uint32_t t = 0; t < triangles; ++t) {
+		positions[9 * t] = positions[9 * t + 6] = 2 * t;
+		positions[9 * t + 3] = 2 * t + 1;
+		positions[9 * t + 7] = 1;
+		for (uint32_t k = 0; k < 3; ++k) {
+			indices[3 * t + k] = 3 * t + 2 - k; // Reverse winding relative to the implicit stream.
+		}
+	}
+	for (bool indexed : { false, true }) {
+		MeshletData data;
+		const Span<uint8_t> input = indexed ? Span<uint16_t>(indices).reinterpret<uint8_t>() : Span<uint8_t>();
+		REQUIRE(data.build(Span<float>(positions).reinterpret<uint8_t>(), corners, nullptr, input, indexed ? corners : 0));
+		REQUIRE_GT(data.descriptors.size(), 1u);
+		REQUIRE_EQ(data.vertex_indices.size(), corners);
+		bool seen[triangles] = {};
+		uint32_t offset = 0;
+		for (const MeshletGPU &m : data.descriptors) {
+			REQUIRE_EQ(m.tri_vertex_offset, offset);
+			CHECK_LE(m.vertex_count, 64u);
+			CHECK_LE(m.triangle_count, 124u);
+			CHECK_EQ(int8_t(m.packed_cone >> 16), indexed ? -127 : 127);
+			CHECK_EQ(m.packed_cone >> 24, 1u); // Planar cone includes the SNORM error allowance.
+			offset += 3 * m.triangle_count;
+			REQUIRE_LE(offset, corners);
+			for (uint32_t t = 0; t < m.triangle_count; ++t) {
+				const uint32_t first = m.tri_vertex_offset + 3 * t;
+				const uint32_t original = data.vertex_indices[first] / 3;
+				REQUIRE_LT(original, triangles);
+				CHECK_FALSE(seen[original]);
+				seen[original] = true;
+				for (uint32_t k = 0; k < 3; ++k) {
+					CHECK_EQ(data.vertex_indices[first + k], indexed ? indices[original * 3 + k] : original * 3 + k);
+				}
+			}
+		}
+		CHECK_EQ(offset, corners);
+	}
+}
+
+TEST_CASE("[HybridDeferred] UNORM16 AABB positions match float3 meshlet bounds and resolved indices") {
+	const AABB aabb(Vector3(-7, 3, -5), Vector3(12, 6, 9));
+	// The fourth component is unrelated to position. Include interior values on all axes.
+	const uint16_t packed[] = { 0, 0, 21845, 65535, 65535, 0, 21845, 0, 0, 65535, 43690, 17, 43690, 21845, 43690, 99 };
+	const float uncompressed[] = { -7, 3, -2, 5, 3, -2, -7, 9, 1, 1, 5, 1 };
+	const uint16_t indices[] = { 0, 1, 2, 2, 1, 3 };
+	const Span<uint8_t> input = Span<uint16_t>(indices).reinterpret<uint8_t>();
+	MeshletData reference;
+	MeshletData compressed;
+	REQUIRE(reference.build(Span<float>(uncompressed).reinterpret<uint8_t>(), 4, nullptr, input, 6));
+	REQUIRE(compressed.build(Span<uint16_t>(packed).reinterpret<uint8_t>(), 4, &aabb, input, 6));
+	REQUIRE_EQ(reference.descriptors.size(), 1u);
+	REQUIRE_EQ(compressed.descriptors.size(), 1u);
+	const MeshletGPU &a = reference.descriptors[0];
+	const MeshletGPU &b = compressed.descriptors[0];
+	for (uint32_t i = 0; i < 3; ++i) {
+		CHECK(Math::is_equal_approx(a.center[i], b.center[i]));
+	}
+	CHECK(Math::is_equal_approx(a.radius, b.radius));
+	CHECK_EQ(a.packed_cone, b.packed_cone);
+	CHECK_EQ(b.vertex_count, 4u);
+	CHECK_EQ(b.triangle_count, 2u);
+	const Vector3 center(b.center[0], b.center[1], b.center[2]);
+	for (uint32_t i = 0; i < 4; ++i) {
+		const Vector3 vertex(uncompressed[3 * i], uncompressed[3 * i + 1], uncompressed[3 * i + 2]);
+		CHECK_LE(vertex.distance_to(center), b.radius + 0.00001f);
+	}
+	REQUIRE_EQ(b.tri_vertex_offset, 0u);
+	REQUIRE_EQ(compressed.vertex_indices.size(), 6u);
+	for (uint32_t i = 0; i < 6; ++i) {
+		CHECK_EQ(compressed.vertex_indices[b.tri_vertex_offset + i], reference.vertex_indices[a.tri_vertex_offset + i]);
+	}
+}
+
+TEST_CASE("[HybridDeferred] Meshlets use the raster index width at the 65536 vertex boundary") {
+	LocalVector<float> positions;
+	positions.resize_initialized(65537 * 3);
+	positions[3] = 1;
+	positions[65535 * 3 + 1] = 1;
+	positions[65536 * 3 + 1] = 1;
+	const uint16_t narrow[] = { 65535, 0, 1 };
+	const uint32_t wide[] = { 65536, 0, 1 };
+	const auto check = [&](uint32_t p_count, Span<uint8_t> p_indices) {
+		MeshletData data;
+		REQUIRE(data.build(positions.span().reinterpret<uint8_t>(), p_count, nullptr, p_indices, 3));
+		REQUIRE_EQ(data.vertex_indices.size(), 3u);
+		CHECK_EQ(data.vertex_indices[0], p_count - 1);
+		CHECK_EQ(data.vertex_indices[1], 0u);
+		CHECK_EQ(data.vertex_indices[2], 1u);
+	};
+	check(65536, Span<uint16_t>(narrow).reinterpret<uint8_t>());
+	check(65537, Span<uint32_t>(wide).reinterpret<uint8_t>());
+}
+#endif
+
+TEST_CASE("[HybridDeferred] Perspective cone rejection includes the object-space sphere radius") {
+	// Multiply the normalized test by length(d) to avoid division at the sphere center.
+	const auto reject = [](const Vector3 &p_eye, const Vector3 &p_axis, real_t p_cutoff) {
+		const Vector3 d = Vector3(3, 2, 1) - p_eye;
+		return p_cutoff < 1 && d.dot(p_axis) >= p_cutoff * d.length() + 2;
+	};
+	const Vector3 axis(0, 0, 1);
+	CHECK(reject(Vector3(3, 2, -4), axis, 0.5));
+	CHECK_FALSE(reject(Vector3(3, 2, 6), axis, 0.5));
+	CHECK_FALSE(reject(Vector3(3, 2, 1), axis, 0.5));
+	CHECK_FALSE(reject(Vector3(3, 2, -2), axis, 0.5)); // Center alone would reject.
+	// Rounding a diagonal to SNORM8 can yield an axis longer than one. A
+	// saturated cutoff no longer bounds quantization error and must disable rejection.
+	CHECK_FALSE(reject(Vector3(-997, 2, -999), Vector3(90, 0, 90) / 127, 1));
+	const Transform3D model(Basis::from_scale(Vector3(0.25, 2, 4)), Vector3(9, -3, 7));
+	CHECK_FALSE(reject(model.affine_inverse().xform(Vector3(9.75, 1, -1)), axis, 0.5));
+	CHECK(reject(model.affine_inverse().xform(Vector3(9.75, 1, -9)), axis, 0.5));
+}
+
+TEST_CASE("[HybridDeferred] Reverse-Z minimum preserves uncovered samples and odd Hi-Z edges to 1x1") {
+	const float samples[] = { 0.95f, 0.95f, 0.95f, 0.0f };
+	float farthest = 1.0f;
+	for (float z : samples) {
+		farthest = MIN(farthest, z);
+	}
+	CHECK_EQ(farthest, 0.0f);
+
+	Size2i size(1281, 721);
+	LocalVector<float> depth;
+	depth.resize(size.x * size.y);
+	for (float &z : depth) {
+		z = 0.95f;
+	}
+	depth[size.x - 1] = 0.25f;
+	depth[(size.y - 1) * size.x] = 0.5f;
+	depth[depth.size() - 1] = farthest;
+	uint32_t levels = 1;
+	while (size.x > 1 || size.y > 1) {
+		const Size2i dst = (size / 2).maxi(1);
+		uint32_t visited = 0;
+		// Mirror occlusion_hiz.glsl. Row-major writes only overwrite already reduced children.
+		for (int y = 0; y < dst.y; ++y) {
+			const int end_y = y + 1 == dst.y ? size.y : 2 * y + 2;
+			for (int x = 0; x < dst.x; ++x) {
+				const int end_x = x + 1 == dst.x ? size.x : 2 * x + 2;
+				float z = 1.0f;
+				for (int sy = 2 * y; sy < end_y; ++sy) {
+					for (int sx = 2 * x; sx < end_x; ++sx) {
+						z = MIN(z, depth[sy * size.x + sx]);
+						++visited;
+					}
+				}
+				depth[y * dst.x + x] = z;
+			}
+		}
+		CHECK_EQ(visited, uint32_t(size.x * size.y));
+		CHECK_EQ(depth[dst.x * dst.y - 1], 0.0f);
+		if (dst.y > 1) {
+			CHECK_EQ(depth[dst.x - 1], 0.25f);
+		}
+		if (dst.x > 1) {
+			CHECK_EQ(depth[(dst.y - 1) * dst.x], 0.5f);
+		}
+		size = dst;
+		++levels;
+	}
+	CHECK_EQ(levels, 11u);
+	CHECK_EQ(depth[0], 0.0f);
 }
 
 TEST_CASE("[HybridDeferred] Octahedral normals survive G-Buffer UNORM16 storage") {

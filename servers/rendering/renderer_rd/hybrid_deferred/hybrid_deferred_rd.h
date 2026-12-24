@@ -76,6 +76,9 @@ public:
 	RID begin_cache_capture(RadianceCache &p_cache, uint64_t p_pass);
 	void update_and_relight(RadianceCache &p_cache, RID p_environment, RID p_sky, const Color &p_background, float p_exposure = 1.0f);
 	void configure_render_buffers(RenderSceneBuffersRD &p_buffers);
+	// Call after the current depth prepass, outside draw lists. Only the returned
+	// RID is valid for occlusion this frame. Null means skip the occlusion test.
+	RID build_occlusion_hiz(const RenderDataRD &p_render_data, uint32_t p_view);
 	bool supports_samples(RD::TextureSamples p_samples) const { return supported_sample_mask & (1u << p_samples); }
 	bool prewarm_direct_subpass() const { return direct_subpass_supported && !cache_kernels; }
 	bool render_lighting(const FrameInput &p_frame, BitField<RD::DrawFlags> p_flags, const Vector<Color> &p_clear, RID p_subpass_framebuffer, RD::DrawListID p_subpass_draw);

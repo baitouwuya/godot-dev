@@ -63,6 +63,13 @@ public:
 		INDIRECT_MULTIMESH_COMMAND_STRIDE = 5
 	};
 
+	struct MeshletBuffers {
+		RID descriptors; // MeshletGPU[], see meshlet_builder.h.
+		RID vertex_indices; // Resolved uint32_t surface indices.
+		uint32_t meshlet_count = 0;
+		uint32_t index_count = 0;
+	};
+
 private:
 	static MeshStorage *singleton;
 
@@ -131,9 +138,11 @@ private:
 			RID blas;
 			RID blas_positions; // Float3 expansion of compressed positions only.
 			bool blas_use_base_indices = false;
+			bool meshlet_input = false;
+			LocalVector<MeshletBuffers> meshlets; // Indexed by raster LOD, allocated on first build.
 
 			// Retained on API_TRAIT_ASYNC_GPU_COMPLETION drivers (e.g. WebGPU) where synchronous buffer_get_data() is unavailable.
-			// Also retain compressed RT vertex data for lazy expansion without a GPU readback.
+			// Also retain compressed RT positions and meshlet inputs to avoid GPU readbacks.
 			Vector<uint8_t> vertex_data_cache;
 			Vector<uint8_t> attribute_data_cache;
 			Vector<uint8_t> skin_data_cache;
@@ -195,9 +204,13 @@ private:
 	mutable RID_Owner<Mesh, true> mesh_owner;
 
 	static constexpr uint32_t BLAS_BUILD_BUDGET = 16;
-	uint64_t blas_build_frame = 0;
+	static constexpr uint32_t MESHLET_BUILD_BUDGET = 16;
+	uint64_t build_frame = 0;
 	uint32_t blas_builds = 0;
+	uint32_t meshlet_builds = 0;
 	uint64_t blas_invalidation = 0;
+	void _reset_build_budgets();
+	void _mesh_surface_free_geometry_cache(Mesh::Surface &p_surface);
 	void _mesh_surface_free_blas(Mesh::Surface &p_surface);
 
 	/* Mesh Instance API */
@@ -425,6 +438,8 @@ public:
 	// Render thread, outside command lists. Null for ineligible or not-yet-budgeted surfaces.
 	RID mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface);
 	uint64_t get_blas_invalidation() const { return blas_invalidation; }
+	// Render thread, before opening a draw list. Null RIDs mean draw the original raster slice.
+	MeshletBuffers mesh_surface_get_or_build_meshlets(void *p_surface, uint32_t p_lod);
 
 	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override;
 	virtual AABB mesh_get_custom_aabb(RID p_mesh) const override;

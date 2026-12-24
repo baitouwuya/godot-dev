@@ -41,6 +41,7 @@
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/gbuffer_resolve.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/hybrid_debug.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/hybrid_deferred/msaa_classify.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/hybrid_deferred/occlusion_hiz.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -83,6 +84,17 @@ struct HybridDebugPush {
 static_assert(sizeof(HybridDebugPush) == 32);
 
 struct HybridDeferredRD::Pipelines {
+	enum OcclusionPass {
+		OCCLUSION_BASE,
+		OCCLUSION_MSAA,
+		OCCLUSION_REDUCE,
+		OCCLUSION_PASS_COUNT,
+	};
+	OcclusionHizShaderRD occlusion;
+	RID occlusion_version;
+	RID occlusion_shaders[OCCLUSION_PASS_COUNT];
+	RID occlusion_pipelines[OCCLUSION_PASS_COUNT];
+
 	DeferredDirectShaderRD direct;
 	MsaaClassifyShaderRD classify;
 	GbufferResolveShaderRD resolve;
@@ -103,6 +115,14 @@ struct HybridDeferredRD::Pipelines {
 	RID debug_shaders[DEBUG_VARIANT_COUNT * 2];
 
 	~Pipelines() {
+		if (occlusion_version.is_valid()) {
+			for (RID pipeline : occlusion_pipelines) {
+				if (pipeline.is_valid()) {
+					RD::get_singleton()->free_rid(pipeline);
+				}
+			}
+			occlusion.version_free(occlusion_version);
+		}
 		for (PipelineCacheRD &cache : lighting) {
 			cache.clear();
 		}
@@ -271,6 +291,65 @@ void HybridDeferredRD::configure_render_buffers(RenderSceneBuffersRD &p_buffers)
 	if (p_buffers.get_render_target().is_valid()) {
 		p_buffers.ensure_velocity();
 	}
+}
+
+RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uint32_t p_view) {
+	RenderSceneBuffersRD &rb = *p_render_data.render_buffers.ptr();
+	Ref<HybridBuffers> buffers = rb.get_custom_data(RB_SCOPE_HYBRID_DEFERRED);
+	if (buffers.is_null() || !buffers->is_configured() || p_view >= rb.get_view_count()) {
+		return RID();
+	}
+	// Neither the depth average nor the GI representative sample preserves holes.
+	const bool msaa = rb.get_texture_samples() != RD::TEXTURE_SAMPLES_1;
+	RID source = HybridBuffers::get_sampled_depth(rb);
+	if (source.is_null()) {
+		return RID();
+	}
+	if (rb.get_view_count() > 1) {
+		source = msaa ? rb.get_depth_msaa(p_view) : rb.get_depth_texture(p_view);
+		ERR_FAIL_COND_V(source.is_null(), RID());
+	}
+	const RID pyramid = buffers->get_or_create_occlusion_hiz(p_view);
+	if (pyramid.is_null()) {
+		return RID();
+	}
+
+	Pipelines &p = *pipelines;
+	if (p.occlusion_version.is_null()) {
+		p.occlusion.initialize(Vector<String>{ "", "\n#define MULTISAMPLED\n", "\n#define MODE_REDUCE\n" });
+		p.occlusion_version = p.occlusion.version_create();
+		for (uint32_t i = 0; i < Pipelines::OCCLUSION_PASS_COUNT; ++i) {
+			p.occlusion_shaders[i] = p.occlusion.version_get_shader(p.occlusion_version, i);
+			if (p.occlusion_shaders[i].is_valid()) {
+				p.occlusion_pipelines[i] = rd->compute_pipeline_create(p.occlusion_shaders[i]);
+			}
+		}
+	}
+
+	Size2i size = rb.get_internal_size();
+	const Rect2i region = p_render_data.render_region == Rect2i() ? Rect2i(Point2i(), size) : p_render_data.render_region;
+	const int32_t bounds[4] = { region.position.x, region.position.y, region.get_end().x, region.get_end().y };
+	const LocalVector<RID> &mips = buffers->get_view(p_view).occlusion_mips;
+	for (uint32_t mip = 0; mip < mips.size(); ++mip) {
+		const auto pass = mip ? Pipelines::OCCLUSION_REDUCE : (msaa ? Pipelines::OCCLUSION_MSAA : Pipelines::OCCLUSION_BASE);
+		ERR_FAIL_COND_V(p.occlusion_pipelines[pass].is_null(), RID());
+		const RID set = UniformSetCacheRD::get_singleton()->get_cache(p.occlusion_shaders[pass], 0,
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, source),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, mips[mip]));
+		ERR_FAIL_COND_V(set.is_null(), RID());
+		// End the producer list before sampling its single-mip view in the next list.
+		const RD::ComputeListID list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(list, p.occlusion_pipelines[pass]);
+		rd->compute_list_bind_uniform_set(list, set, 0);
+		if (mip == 0) {
+			rd->compute_list_set_push_constant(list, bounds, sizeof(bounds));
+		}
+		rd->compute_list_dispatch_threads(list, size.x, size.y, 1);
+		rd->compute_list_end();
+		source = mips[mip];
+		size = (size / 2).maxi(1);
+	}
+	return pyramid;
 }
 
 bool HybridDeferredRD::render_lighting(const FrameInput &p_frame, BitField<RD::DrawFlags> p_flags, const Vector<Color> &p_clear, RID p_subpass_framebuffer, RD::DrawListID p_subpass_draw) {

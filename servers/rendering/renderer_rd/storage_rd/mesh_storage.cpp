@@ -30,6 +30,9 @@
 
 #include "mesh_storage.h"
 
+#include "meshlet_builder.h"
+
+#include "core/os/os.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -262,7 +265,7 @@ void MeshStorage::mesh_set_blend_shape_count(RID p_mesh, int p_blend_shape_count
 static constexpr BitField<RD::BufferCreationBits> BLAS_INPUT_FLAGS = RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT | RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT;
 
 // Storage-writable geometry can change on the GPU without a mesh region update.
-static bool _is_blas_surface(RSE::PrimitiveType p_primitive, uint64_t p_format, uint32_t p_blend_shapes) {
+static bool _is_rigid_triangle_surface(RSE::PrimitiveType p_primitive, uint64_t p_format, uint32_t p_blend_shapes) {
 	return p_primitive == RSE::PRIMITIVE_TRIANGLES && (p_format & RSE::ARRAY_FORMAT_VERTEX) && !p_blend_shapes &&
 			!(p_format & (RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FORMAT_BONES | RSE::ARRAY_FORMAT_WEIGHTS | RSE::ARRAY_FLAG_USE_STORAGE_BUFFER));
 }
@@ -388,12 +391,16 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
 	const bool compressed = new_surface.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
-	const bool rt_input = _is_blas_surface(s->primitive, s->format, mesh->blend_shape_count) && supports_ray_query();
+	const bool rigid = _is_rigid_triangle_surface(s->primitive, s->format, mesh->blend_shape_count);
+	const bool rt_input = rigid && supports_ray_query();
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+	s->meshlet_input = rigid && !use_as_storage && !(s->format & RSE::ARRAY_FLAG_USE_DYNAMIC_UPDATE) && OS::get_singleton()->is_hybrid_deferred();
+#endif
 	const BitField<RD::BufferCreationBits> vertex_flags = rt_input && !compressed ? BLAS_INPUT_FLAGS : as_storage_flag;
 	const BitField<RD::BufferCreationBits> index_flags = rt_input ? BLAS_INPUT_FLAGS : requested_storage_flag;
 
 	if (new_surface.vertex_data.size()) {
-		if (async_gpu || (rt_input && compressed)) {
+		if (async_gpu || s->meshlet_input || (rt_input && compressed)) {
 			s->vertex_data_cache = new_surface.vertex_data;
 		}
 		// If we have an uncompressed surface that contains normals, but not tangents, we need to differentiate the array
@@ -437,10 +444,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	}
 
 	if (new_surface.index_count) {
-		if (async_gpu) {
+		if (async_gpu || s->meshlet_input) {
 			s->index_data_cache = new_surface.index_data;
 		}
-		const bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
+		const bool is_index_16 = surface_uses_16_bit_indices(new_surface.vertex_count);
 		const RD::IndexBufferFormat index_format = is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32;
 
 		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, index_format, new_surface.index_data, false, index_flags);
@@ -459,7 +466,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 				s->lods[i].index_array = RD::get_singleton()->index_array_create(s->lods[i].index_buffer, 0, indices);
 				s->lods[i].edge_length = new_surface.lods[i].edge_length;
 				s->lods[i].index_count = indices;
-				if (async_gpu) {
+				if (async_gpu || s->meshlet_input) {
 					s->lods[i].index_data_cache = new_surface.lods[i].index_data;
 				}
 			}
@@ -554,6 +561,65 @@ bool MeshStorage::supports_ray_query() {
 	return rd && rd->has_feature(RD::SUPPORTS_RAY_QUERY) && rd->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
 }
 
+void MeshStorage::_reset_build_budgets() {
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	if (frame != build_frame) {
+		build_frame = frame;
+		blas_builds = 0;
+		meshlet_builds = 0;
+	}
+}
+
+MeshStorage::MeshletBuffers MeshStorage::mesh_surface_get_or_build_meshlets(void *p_surface, uint32_t p_lod) {
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+	Mesh::Surface &s = *static_cast<Mesh::Surface *>(p_surface);
+	if (!s.meshlet_input || p_lod > s.lod_count) {
+		return {};
+	}
+	if (!s.meshlets.is_empty() && s.meshlets[p_lod].descriptors.is_valid()) {
+		return s.meshlets[p_lod];
+	}
+
+	// Unlike the BLAS proxy, always use the exact slice selected by the raster draw.
+	const Mesh::Surface::LOD *lod = p_lod ? &s.lods[p_lod - 1] : nullptr;
+	const uint32_t index_count = lod ? lod->index_count : s.index_count;
+	const uint32_t corners = lod ? lod->index_count : mesh_surface_get_vertices_drawn_count(p_surface);
+	if (!corners || corners % 3 != 0) {
+		return {};
+	}
+	_reset_build_budgets();
+	if (meshlet_builds >= MESHLET_BUILD_BUDGET) {
+		return {};
+	}
+	meshlet_builds++;
+
+	MeshletData data;
+	const AABB *aabb = (s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) ? &s.aabb : nullptr;
+	if (!data.build(s.vertex_data_cache, s.vertex_count, aabb, lod ? lod->index_data_cache : s.index_data_cache, index_count)) {
+		return {};
+	}
+
+	RD *rd = RD::get_singleton();
+	const Span<uint8_t> descriptors = data.descriptors.span().reinterpret<uint8_t>();
+	const Span<uint8_t> indices = data.vertex_indices.span().reinterpret<uint8_t>();
+	const RID descriptor_buffer = rd->storage_buffer_create(descriptors.size(), descriptors);
+	ERR_FAIL_COND_V(descriptor_buffer.is_null(), MeshletBuffers());
+	const RID index_buffer = rd->storage_buffer_create(indices.size(), indices);
+	if (index_buffer.is_null()) {
+		rd->free_rid(descriptor_buffer);
+		ERR_FAIL_V(MeshletBuffers());
+	}
+
+	if (s.meshlets.is_empty()) {
+		s.meshlets.resize(s.lod_count + 1);
+	}
+	s.meshlets[p_lod] = { descriptor_buffer, index_buffer, data.descriptors.size(), corners };
+	return s.meshlets[p_lod];
+#else
+	return {};
+#endif
+}
+
 RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface) {
 	if (!supports_ray_query()) {
 		return RID();
@@ -565,7 +631,7 @@ RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface) 
 	if (s.blas.is_valid()) {
 		return s.blas;
 	}
-	if (!_is_blas_surface(s.primitive, s.format, mesh->blend_shape_count) || !s.vertex_count) {
+	if (!_is_rigid_triangle_surface(s.primitive, s.format, mesh->blend_shape_count) || !s.vertex_count) {
 		return RID();
 	}
 
@@ -590,11 +656,7 @@ RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface) 
 
 	// A missing RID is the pending state. Only visible requests consume the shared
 	// frame budget; no queue can retain a removed mesh or a shifted surface index.
-	const uint64_t frame = RSG::rasterizer->get_frame_number();
-	if (frame != blas_build_frame) {
-		blas_build_frame = frame;
-		blas_builds = 0;
-	}
+	_reset_build_budgets();
 	if (blas_builds >= BLAS_BUILD_BUDGET) {
 		return RID();
 	}
@@ -602,17 +664,9 @@ RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface) 
 
 	RD *rd = RD::get_singleton();
 	if (s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
-		// R16G16B16A16_UNORM: xyz are relative to the surface AABB, w encodes
-		// tangent rotation. Normals follow the entire position stream, not each vertex.
 		ERR_FAIL_COND_V(s.vertex_count > UINT32_MAX / geometry.vertex_stride || s.vertex_data_cache.size() < s.vertex_count * 4 * sizeof(uint16_t), RID());
-		const uint16_t *packed = reinterpret_cast<const uint16_t *>(s.vertex_data_cache.ptr());
 		LocalVector<float> positions;
-		positions.resize(s.vertex_count * 3);
-		for (uint32_t i = 0; i < s.vertex_count; ++i) {
-			for (uint32_t axis = 0; axis < 3; ++axis) {
-				positions[3 * i + axis] = s.aabb.position[axis] + s.aabb.size[axis] * (packed[4 * i + axis] / 65535.0f);
-			}
-		}
+		decode_compressed_positions(s.vertex_data_cache, s.vertex_count, s.aabb, positions);
 		const uint32_t bytes = positions.size() * sizeof(float);
 		s.blas_positions = rd->vertex_buffer_create(bytes, Span<uint8_t>(reinterpret_cast<const uint8_t *>(positions.ptr()), bytes), BLAS_INPUT_FLAGS);
 		ERR_FAIL_COND_V(s.blas_positions.is_null(), RID());
@@ -641,9 +695,20 @@ void MeshStorage::_mesh_surface_free_blas(Mesh::Surface &p_surface) {
 	}
 }
 
+void MeshStorage::_mesh_surface_free_geometry_cache(Mesh::Surface &p_surface) {
+	_mesh_surface_free_blas(p_surface);
+	for (const MeshletBuffers &slice : p_surface.meshlets) {
+		if (slice.descriptors.is_valid()) {
+			RD::get_singleton()->free_rid(slice.descriptors);
+			RD::get_singleton()->free_rid(slice.vertex_indices);
+		}
+	}
+	p_surface.meshlets.clear();
+}
+
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
 	Mesh::Surface &s = *p_mesh->surfaces[p_surface];
-	_mesh_surface_free_blas(s);
+	_mesh_surface_free_geometry_cache(s);
 
 	if (s.vertex_buffer.is_valid()) {
 		RD::get_singleton()->free_rid(s.vertex_buffer); // Clears arrays as dependency automatically, including all versions.
@@ -712,7 +777,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 		memcpy(s.vertex_data_cache.ptrw() + p_offset, r, copy_bytes);
 	}
 
-	_mesh_surface_free_blas(s);
+	_mesh_surface_free_geometry_cache(s);
 	RD::get_singleton()->buffer_update(s.vertex_buffer, p_offset, data_size, r);
 }
 
@@ -770,7 +835,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 		memcpy(s.index_data_cache.ptrw() + p_offset, r, copy_bytes);
 	}
 
-	_mesh_surface_free_blas(s);
+	_mesh_surface_free_geometry_cache(s);
 	s.blas_use_base_indices = true;
 	RD::get_singleton()->buffer_update(s.index_buffer, p_offset, data_size, r);
 }

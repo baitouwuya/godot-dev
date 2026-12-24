@@ -84,6 +84,8 @@ public:
 		History history[2];
 		RID hiz;
 		LocalVector<RID> hiz_mips;
+		RID occlusion_hiz; // Reverse-Z minimum, independent of RadianceGI history.
+		LocalVector<RID> occlusion_mips;
 		RID frame_uniforms;
 		RID motion;
 		RID filtered_probes;
@@ -128,6 +130,7 @@ private:
 
 	static RD::AttachmentFormat get_material_format(uint32_t p_index, RD::TextureSamples p_samples, bool p_subpass);
 	static Vector<RD::FramebufferPass> get_direct_passes(bool p_split);
+	RID allocate_hiz(const StringName &p_name, LocalVector<RID> &r_mips);
 	bool allocate_radiance(uint32_t p_view, bool p_half_resolution);
 
 public:
@@ -145,6 +148,7 @@ public:
 	RID get_msaa_reuse_mask() const { return msaa_reuse_mask; }
 	RID get_msaa_radiance() const { return msaa_radiance; }
 	static RID get_sampled_depth(RenderSceneBuffersRD &p_buffers, bool p_require_d32 = false);
+	RID get_or_create_occlusion_hiz(uint32_t p_view);
 	const View &get_view(uint32_t p_view) const { return views[p_view]; }
 	RID get_radiance_diffuse(uint32_t p_view) const;
 	RID get_radiance_specular(uint32_t p_view) const;

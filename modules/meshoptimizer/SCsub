@@ -39,7 +39,9 @@ thirdparty_sources = [thirdparty_dir + file for file in thirdparty_sources]
 env_thirdparty = env_meshoptimizer.Clone()
 env_thirdparty.disable_warnings()
 env_thirdparty.add_source_files(thirdparty_obj, thirdparty_sources)
-env.modules_sources += thirdparty_obj
+# Both the module and libservers reference these objects. Link them after both
+# consumers so single-pass archive linkers also find the meshlet entry points.
+env.Append(LIBS=env_thirdparty.add_library("meshoptimizer_builtin", thirdparty_obj))
 
 # Godot source files
 
