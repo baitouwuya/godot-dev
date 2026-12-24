@@ -612,6 +612,28 @@ bool RenderForwardClustered::_prepare_meshlet_culling(const RenderDataRD &p_data
 }
 #endif
 
+void RenderForwardClustered::_prepare_visbuffer_bridge(RenderListParameters &r_geometry, const RenderDataRD &p_data, const RendererRD::HybridBuffers &p_buffers, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_scene_index) {
+	RendererRD::VisBufferBridge &bridge = hybrid_deferred->bridge;
+	if (!current_cluster_builder || current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_DECAL) != 0 ||
+			!bridge.begin(p_data, p_buffers, r_geometry.element_count)) {
+		return;
+	}
+	const RendererRD::MeshletCulling &meshlets = *r_geometry.meshlets;
+	for (int i = 0; i < r_geometry.element_count; i += r_geometry.element_info[i].repeat) {
+		if (meshlets.get_slot(i) == UINT32_MAX) {
+			continue;
+		}
+		const GeometryInstanceSurfaceDataCache &surface = *r_geometry.elements[i];
+		using ShaderData = SceneShaderForwardClustered::ShaderData;
+		const RD::PolygonCullMode cull = surface.shader->get_cull_mode_from_cull_variant(
+				surface.owner->mirror != r_geometry.reverse_cull ? ShaderData::CULL_VARIANT_REVERSED : ShaderData::CULL_VARIANT_NORMAL);
+		bridge.add(meshlets, i, r_geometry.element_info[i].repeat, surface.surface, *surface.material, p_samplers, cull, surface.shader->cull_mode != RSE::CULL_MODE_BACK);
+	}
+	if (bridge.prepare(meshlets, p_buffers, scene_state.uniform_buffers[p_scene_index], scene_state.instance_buffer[RENDER_LIST_OPAQUE]._get(0u))) {
+		r_geometry.bridge = &bridge;
+	}
+}
+
 template <RenderForwardClustered::PassMode p_pass_mode, uint32_t p_color_pass_flags>
 void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -663,7 +685,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		}
 
 		if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
-			if (!surf->is_deferred_eligible()) {
+			if (!surf->is_deferred_eligible() || (p_params->bridge && p_params->bridge->owns(i))) {
 				i += element_info.repeat - 1;
 				continue;
 			}
@@ -2919,7 +2941,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						_render_list(list, geometry.framebuffer_format, &geometry, 0, geometry.element_count);
 						direct_list = rd->draw_list_switch_to_next_pass();
 					} else {
+						if (meshlets && bool(GLOBAL_GET("rendering/hybrid_deferred/visbuffer_bridge/enabled"))) {
+							_prepare_visbuffer_bridge(geometry, *p_render_data, *hybrid_buffers.ptr(), samplers, opaque_pass_uniform_buffer_index);
+						}
 						_render_list_with_draw_list(&geometry, gbuffer, RD::DRAW_CLEAR_COLOR_ALL, clear, 0.0f, 0u, p_render_data->render_region);
+						if (geometry.bridge && !geometry.gbuffer_failed) {
+							pass_timestamp("Hybrid VisBuffer Bridge");
+							geometry.bridge->render(*meshlets);
+						}
 						pass_timestamp("Hybrid G-Buffer End");
 					}
 					hybrid_gbuffer_drawn = !geometry.gbuffer_failed && hybrid_deferred->render_lighting(frame, draw_flags, c, subpass ? gbuffer : RID(), direct_list);

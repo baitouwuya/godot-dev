@@ -168,6 +168,7 @@ void HybridDeferredRD::init(RenderingDevice &p_rd, String &r_scene_defines) {
 	const String history = "\n#define WRITE_RADIANCE\n";
 	Vector<String> lighting_variants;
 	direct_subpass_supported = HybridBuffers::supports_direct_subpass();
+	bridge.supported = supports_visbuffer_bridge(p_rd);
 	const uint32_t layouts = direct_subpass_supported ? std::size(p.lighting) : Pipelines::DIRECT_SUBPASS;
 	for (uint32_t i = 0; i < layouts; i++) {
 		lighting_variants.push_back((i & 1 ? split : "") + (i & 2 ? stereo : "") + (i & 4 ? ms : "") + (i & Pipelines::LIGHTING_LAYOUTS ? history : "") + (i >= Pipelines::DIRECT_SUBPASS ? "\n#define DIRECT_SUBPASS\n" : ""));

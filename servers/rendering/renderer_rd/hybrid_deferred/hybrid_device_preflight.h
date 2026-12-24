@@ -37,6 +37,24 @@
 
 namespace RendererRD {
 
+// Optional bridge limits must never disable the hardware G-buffer.
+template <typename Device>
+bool supports_visbuffer_bridge(const Device &p_rd) {
+	if (p_rd.limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE) < HybridBuffers::MRT_COUNT ||
+			p_rd.limit_get(RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET) < HybridBuffers::MRT_COUNT ||
+			p_rd.limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_SIZE_X) < 64 ||
+			!p_rd.get_driver_trait(RDD::API_TRAIT_SUPPORTS_EXTENDED_STORAGE_FORMATS_READ_WRITE) ||
+			!p_rd.texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_UINT, HybridBuffers::MRT_USAGE)) {
+		return false;
+	}
+	for (RD::DataFormat format : HybridBuffers::FORMATS) {
+		if (!p_rd.texture_is_format_supported_for_usage(format, HybridBuffers::MRT_USAGE | RD::TEXTURE_USAGE_STORAGE_BIT)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 // Keep device capability checks callable without constructing a GPU device.
 template <typename Device>
 String get_hybrid_device_unsupported_reason(const Device &p_rd) {

@@ -229,7 +229,6 @@ layout(constant_id = 2) const bool sc_emulate_point_size = false;
 layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 
 #define INSTANCE_FLAGS_DYNAMIC (1 << 3)
-#define INSTANCE_FLAGS_NON_UNIFORM_SCALE (1 << 4)
 #define INSTANCE_FLAGS_USE_GI_BUFFERS (1 << 5)
 #define INSTANCE_FLAGS_USE_SDFGI (1 << 6)
 #define INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE (1 << 7)
@@ -403,23 +402,7 @@ implementation_data_block;
 
 #define implementation_data implementation_data_block.data
 
-struct InstanceData {
-	mat3x4 transform;
-	vec4 compressed_aabb_position_pad; // Only .xyz is used. .w is padding.
-	vec3 compressed_aabb_size_pad; // The fourth word stores the feedback index.
-	uint material_feedback_index; // Index into the material feedback buffer.
-	vec4 uv_scale;
-	uint flags;
-	uint instance_uniforms_ofs; //base offset in global buffer for instance variables
-	uint gi_offset; //GI information when using lightmapping (VCT or lightmap index)
-	uint layer_mask;
-	mat3x4 prev_transform;
-	vec4 lightmap_uv_scale;
-#ifdef USE_DOUBLE_PRECISION
-	vec4 model_precision;
-	vec4 prev_model_precision;
-#endif
-};
+#include "instance_data_inc.glsl"
 
 layout(set = 1, binding = 2, std430) buffer restrict readonly InstanceDataBuffer {
 	InstanceData data[];

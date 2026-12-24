@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/local_vector.h"
+#include "core/templates/rb_map.h"
 #include "core/templates/rid_owner.h"
 #include "core/templates/self_list.h"
 #include "servers/rendering/renderer_compositor.h"
@@ -61,6 +62,17 @@ public:
 
 	enum IndirectMultiMesh : uint32_t {
 		INDIRECT_MULTIMESH_COMMAND_STRIDE = 5
+	};
+
+	// Word offsets in one shader-readable arena. A material bin can span
+	// multiple surfaces without descriptor indexing or a per-draw dispatch.
+	struct VisSurface {
+		uint32_t position = UINT32_MAX;
+		uint32_t normal = 0;
+		uint32_t attributes = 0;
+		uint32_t layout = 0; // Attribute stride in words << 4, compressed/tangent/color/UV bits.
+
+		bool has_tangent_frame() const { return layout & 3u; } // Axis-angle or explicit tangent.
 	};
 
 	struct MeshletBuffers {
@@ -139,6 +151,7 @@ private:
 			RID blas_positions; // Float3 expansion of compressed positions only.
 			bool blas_use_base_indices = false;
 			bool meshlet_input = false;
+			VisSurface visibility;
 			LocalVector<MeshletBuffers> meshlets; // Indexed by raster LOD, allocated on first build.
 
 			// Retained on API_TRAIT_ASYNC_GPU_COMPLETION drivers (e.g. WebGPU) where synchronous buffer_get_data() is unavailable.
@@ -208,6 +221,11 @@ private:
 	uint64_t build_frame = 0;
 	uint32_t blas_builds = 0;
 	uint32_t meshlet_builds = 0;
+	uint32_t visibility_builds = 0;
+	RID visibility_buffer;
+	uint32_t visibility_bytes = 0;
+	RBMap<uint32_t, uint32_t> visibility_ranges; // Resident byte offset -> end.
+	void _free_visibility(Mesh::Surface &p_surface);
 	uint64_t blas_invalidation = 0;
 	void _reset_build_budgets();
 	void _mesh_surface_free_geometry_cache(Mesh::Surface &p_surface);
@@ -439,6 +457,8 @@ public:
 	RID mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface);
 	uint64_t get_blas_invalidation() const { return blas_invalidation; }
 	// Render thread, before opening a draw list. Null RIDs mean draw the original raster slice.
+	VisSurface mesh_surface_get_or_build_visibility(void *p_surface);
+	RID get_visibility_buffer() const { return visibility_buffer; }
 	MeshletBuffers mesh_surface_get_or_build_meshlets(void *p_surface, uint32_t p_lod);
 
 	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb) override;

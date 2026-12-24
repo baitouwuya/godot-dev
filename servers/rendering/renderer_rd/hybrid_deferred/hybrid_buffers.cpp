@@ -74,6 +74,10 @@ RD::AttachmentFormat HybridBuffers::get_material_format(uint32_t p_index, RD::Te
 	attachment.samples = p_samples;
 	attachment.format = FORMATS[p_index];
 	attachment.usage_flags = MRT_USAGE;
+	if (!p_subpass && p_samples == RD::TEXTURE_SAMPLES_1 &&
+			RD::get_singleton()->texture_is_format_supported_for_usage(attachment.format, MRT_USAGE | RD::TEXTURE_USAGE_STORAGE_BIT)) {
+		attachment.usage_flags |= RD::TEXTURE_USAGE_STORAGE_BIT;
+	}
 	if (p_subpass) {
 		// RD also requires SAMPLING_BIT for input uniforms. Vulkan strips it
 		// on lazy allocations. Only surface has no debug-view consumer.

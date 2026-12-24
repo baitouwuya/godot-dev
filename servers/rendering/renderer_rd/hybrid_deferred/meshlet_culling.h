@@ -174,10 +174,17 @@ public:
 	void cull_remaining(bool p_has_depth) { dispatch(true, p_has_depth); }
 	bool uses_history() const { return history; }
 	uint32_t get_slot(uint32_t p_element) const { return slots[p_element]; }
+	uint32_t get_first_index(uint32_t p_slot) const { return draws[2 * p_slot].first_index; }
+	uint32_t get_index_count(uint32_t p_slot) const {
+		return (p_slot + 1 < instances.size() ? get_first_index(p_slot + 1) : index_count) - get_first_index(p_slot);
+	}
+	RID get_index_buffer() const { return index_buffer.rid; }
 	RID get_index_array() const { return index_array; }
-	void draw(RD::DrawListID p_list, uint32_t p_slot, bool p_secondary) const {
+	void draw(RD::DrawListID p_list, uint32_t p_slot, bool p_secondary, bool p_indexed = true) const {
 		const uint32_t offset = (2 * p_slot + uint32_t(p_secondary)) * sizeof(Draw);
-		RD::get_singleton()->draw_list_draw_indirect(p_list, true, command_buffer.rid, offset, 1, sizeof(Draw));
+		RD::get_singleton()->// Non-indexed corner pulling consumes the first four words as
+		// {vertexCount, instanceCount, firstVertex, firstInstance=0}.
+		RD::get_singleton()->draw_list_draw_indirect(p_list, p_indexed, command_buffer.rid, offset, 1, p_indexed ? sizeof(Draw) : 16);
 	}
 };
 

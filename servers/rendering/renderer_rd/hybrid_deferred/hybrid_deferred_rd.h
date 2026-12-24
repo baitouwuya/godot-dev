@@ -33,6 +33,7 @@
 #include "meshlet_culling.h"
 #include "radiance_cache.h"
 #include "radiance_gi.h"
+#include "vis_buffer_bridge.h"
 
 #include "core/string/ustring.h"
 #include "servers/rendering/rendering_device.h"
@@ -55,6 +56,7 @@ class HybridDeferredRD {
 
 public:
 	MeshletCulling meshlets;
+	VisBufferBridge bridge;
 
 	struct ViewInput {
 		RID specular_target;

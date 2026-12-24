@@ -683,12 +683,8 @@ void BaseMaterial3D::_update_shader() {
 
 		v = shader_map.getptr(mk);
 		if (v) {
-			shader_rid = v->shader;
 			v->users++;
-
-			if (_get_material().is_valid()) {
-				RS::get_singleton()->material_set_shader(_get_material(), shader_rid);
-			}
+			_set_generated_shader(v->shader);
 
 			return;
 		}
@@ -2105,12 +2101,33 @@ void fragment() {)";
 		v = &shader_map.insert(mk, shader_data)->value;
 	}
 
-	shader_rid = v->shader;
 	v->users++;
+	_set_generated_shader(v->shader);
+}
 
+void BaseMaterial3D::_set_generated_shader(RID p_shader) {
+	shader_rid = p_shader;
 	if (_get_material().is_valid()) {
 		RS::get_singleton()->material_set_shader(_get_material(), shader_rid);
 	}
+	if (!OS::get_singleton()->is_hybrid_deferred()) {
+		return;
+	}
+
+	// This private material parameter is never part of the shader source. A
+	// conversion to ShaderMaterial must not inherit the generated PBR contract.
+	constexpr uint32_t features_allowed = (1u << FEATURE_NORMAL_MAPPING) | (1u << FEATURE_AMBIENT_OCCLUSION) | (1u << FEATURE_EMISSION);
+	constexpr uint32_t flags_allowed = (1u << FLAG_ALBEDO_FROM_VERTEX_COLOR) | (1u << FLAG_SRGB_VERTEX_COLOR) | (1u << FLAG_USE_TEXTURE_REPEAT);
+	const MaterialKey &key = current_key;
+	const bool eligible = !(key.feature_mask & ~features_allowed) && !(key.flags & ~flags_allowed) &&
+			key.transparency == TRANSPARENCY_DISABLED && key.shading_mode == SHADING_MODE_PER_PIXEL &&
+			key.blend_mode == BLEND_MODE_MIX && key.depth_draw_mode == DEPTH_DRAW_OPAQUE_ONLY && key.depth_test == DEPTH_TEST_DEFAULT &&
+			key.stencil_mode == STENCIL_MODE_DISABLED && key.billboard_mode == BILLBOARD_DISABLED &&
+			!key.grow && !key.proximity_fade && key.distance_fade == DISTANCE_FADE_DISABLED && key.detail_uv == DETAIL_UV_1 &&
+			key.specular_mode == SPECULAR_SCHLICK_GGX && (key.diffuse_mode == DIFFUSE_LAMBERT || key.diffuse_mode == DIFFUSE_BURLEY);
+	// Shader RID, vertex tint, sRGB vertex conversion, emission operator.
+	const Vector4i signature(p_shader.get_local_index(), flags[FLAG_ALBEDO_FROM_VERTEX_COLOR], flags[FLAG_SRGB_VERTEX_COLOR], key.emission_op == EMISSION_OP_MULTIPLY);
+	_material_set_param(SNAME("_hybrid_base_material"), eligible ? Variant(signature) : Variant());
 }
 
 void BaseMaterial3D::_check_material_rid() {

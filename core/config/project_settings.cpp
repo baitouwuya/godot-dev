@@ -1863,6 +1863,7 @@ ProjectSettings::ProjectSettings() {
 
 	if (OS::is_hybrid_deferred_build_enabled()) {
 		GLOBAL_DEF("rendering/hybrid_deferred/meshlet_culling/enabled", true);
+		GLOBAL_DEF("rendering/hybrid_deferred/visbuffer_bridge/enabled", false);
 		GLOBAL_DEF_RST("rendering/hybrid_deferred/radiance_gi/enabled", true);
 		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/hybrid_deferred/radiance_gi/quality", PROPERTY_HINT_ENUM, "Low,Medium,High"), 1);
 		GLOBAL_DEF("rendering/hybrid_deferred/radiance_gi/half_resolution", true);

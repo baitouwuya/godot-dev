@@ -955,6 +955,10 @@ RD::DataFormat RenderSceneBuffersRD::get_velocity_format() {
 }
 
 uint32_t RenderSceneBuffersRD::get_velocity_usage_bits(bool p_resolve, bool p_msaa, bool p_storage) {
+	// Hybrid compute also writes the single-sample velocity attachment directly.
+	if (!p_msaa && !p_storage && OS::get_singleton()->is_hybrid_deferred()) {
+		p_storage = RD::get_singleton()->texture_is_format_supported_for_usage(get_velocity_format(), get_color_usage_bits(p_resolve, false, true));
+	}
 	return get_color_usage_bits(p_resolve, p_msaa, p_storage);
 }
 

@@ -567,6 +567,80 @@ void MeshStorage::_reset_build_budgets() {
 		build_frame = frame;
 		blas_builds = 0;
 		meshlet_builds = 0;
+		visibility_builds = 0;
+	}
+}
+
+MeshStorage::VisSurface MeshStorage::mesh_surface_get_or_build_visibility(void *p_surface) {
+	Mesh::Surface &s = *static_cast<Mesh::Surface *>(p_surface);
+	if (s.visibility.position != UINT32_MAX) {
+		return s.visibility;
+	}
+	if (!s.meshlet_input || !(s.format & RSE::ARRAY_FORMAT_NORMAL)) {
+		return {};
+	}
+
+	_reset_build_budgets();
+	if (visibility_builds >= MESHLET_BUILD_BUDGET) {
+		return {};
+	}
+	visibility_builds++;
+
+	// Copy the exact hardware streams once, including the trailing normal
+	// padding. No CPU readback, vertex expansion or per-frame re-upload.
+	const uint64_t bytes = uint64_t(s.vertex_buffer_size) + s.attribute_buffer_size;
+	uint32_t offset = 0;
+	for (const KeyValue<uint32_t, uint32_t> &range : visibility_ranges) {
+		if (offset + bytes <= range.key) {
+			break;
+		}
+		offset = range.value;
+	}
+	if (offset + bytes > UINT32_MAX) {
+		return {};
+	}
+	const uint32_t end = offset + bytes;
+	RD *rd = RD::get_singleton();
+	if (end > visibility_bytes) {
+		const uint32_t capacity = MAX(end, uint32_t(MIN(uint64_t(visibility_bytes) * 2, uint64_t(UINT32_MAX & ~3u))));
+		const RID replacement = rd->storage_buffer_create(capacity);
+		if (replacement.is_null()) {
+			return {};
+		}
+		if (visibility_buffer.is_valid()) {
+			if (rd->buffer_copy(visibility_buffer, replacement, 0, 0, visibility_bytes) != OK) {
+				rd->free_rid(replacement);
+				return {};
+			}
+			rd->free_rid(visibility_buffer);
+		}
+		visibility_buffer = replacement;
+		visibility_bytes = capacity;
+	}
+
+	if (rd->buffer_copy(s.vertex_buffer, visibility_buffer, 0, offset, s.vertex_buffer_size) != OK ||
+			(s.attribute_buffer_size && rd->buffer_copy(s.attribute_buffer, visibility_buffer, 0, offset + s.vertex_buffer_size, s.attribute_buffer_size) != OK)) {
+		return {};
+	}
+	visibility_ranges.insert(offset, end);
+	const bool compressed = s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+	const uint32_t stride = s.attribute_buffer_size / s.vertex_count / sizeof(uint32_t);
+	const uint32_t layout = (stride << 4) | uint32_t(compressed) | ((s.format & RSE::ARRAY_FORMAT_TANGENT) ? 2u : 0u) |
+			((s.format & RSE::ARRAY_FORMAT_COLOR) ? 4u : 0u) | ((s.format & RSE::ARRAY_FORMAT_TEX_UV) ? 8u : 0u);
+	s.visibility = { offset / 4, offset / 4 + s.vertex_count * (compressed ? 2u : 3u), (offset + s.vertex_buffer_size) / 4, layout };
+	return s.visibility;
+}
+
+void MeshStorage::_free_visibility(Mesh::Surface &p_surface) {
+	if (p_surface.visibility.position == UINT32_MAX) {
+		return;
+	}
+	visibility_ranges.erase(p_surface.visibility.position * 4);
+	p_surface.visibility = {};
+	if (visibility_ranges.is_empty()) {
+		RD::get_singleton()->free_rid(visibility_buffer);
+		visibility_buffer = RID();
+		visibility_bytes = 0;
 	}
 }
 
@@ -696,6 +770,7 @@ void MeshStorage::_mesh_surface_free_blas(Mesh::Surface &p_surface) {
 }
 
 void MeshStorage::_mesh_surface_free_geometry_cache(Mesh::Surface &p_surface) {
+	_free_visibility(p_surface);
 	_mesh_surface_free_blas(p_surface);
 	for (const MeshletBuffers &slice : p_surface.meshlets) {
 		if (slice.descriptors.is_valid()) {
@@ -797,6 +872,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 		memcpy(s.attribute_data_cache.ptrw() + p_offset, r, copy_bytes);
 	}
 
+	_free_visibility(s);
 	RD::get_singleton()->buffer_update(s.attribute_buffer, p_offset, data_size, r);
 }
 

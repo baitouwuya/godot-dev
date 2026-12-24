@@ -417,6 +417,7 @@ private:
 	static Mutex shader_map_mutex;
 
 	MaterialKey current_key;
+	void _set_generated_shader(RID p_shader);
 
 	_FORCE_INLINE_ MaterialKey _compute_key() const {
 		MaterialKey mk;

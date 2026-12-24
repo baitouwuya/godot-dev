@@ -657,6 +657,183 @@ struct TestDevice {
 	bool texture_is_format_supported_for_usage(RD::DataFormat p_format, BitField<RD::TextureUsageBits> p_usage) const { return p_format != unsupported_format || !p_usage.has_flag(unsupported_usage); }
 };
 
+TEST_CASE("[HybridDeferred] VisBuffer homogeneous weights and UV gradients follow one projective plane") {
+	// Screen vertices (2, 3), (10, 3), (2, 11) with different clip W.
+	const Vector3 w(1, 4, 2);
+	const Vector3 x(2, 40, 4);
+	const Vector3 y(3, 12, 22);
+	const Vector3 u(-1, 3, 0.25);
+	const Vector3 v(0.5, -2, 4);
+	const Vector2 scale(2, -3);
+	const Vector2 offset(-0.25, 1);
+	Vector2 values[3];
+	Vector2 reference[3];
+	int i = 0;
+	for (Vector2 pixel : { Vector2(6.5, 6.5), Vector2(7.5, 6.5), Vector2(6.5, 7.5) }) {
+		const Vector3 edges = (x - w * pixel.x).cross(y - w * pixel.y);
+		const Vector3 weights = edges / (edges.x + edges.y + edges.z);
+		const real_t b = (pixel.x - 2) / 8;
+		const real_t c = (pixel.y - 3) / 8;
+		const Vector3 projective = Vector3(1 - b - c, b, c) / w;
+		const real_t sum = projective.x + projective.y + projective.z;
+		CHECK(weights.is_equal_approx(projective / sum));
+		values[i] = Vector2(u.dot(weights), v.dot(weights)) * scale + offset;
+		reference[i] = Vector2(u.dot(projective), v.dot(projective)) / sum * scale + offset;
+		++i;
+	}
+	CHECK(values[0].is_equal_approx(reference[0]));
+	CHECK((values[1] - values[0]).is_equal_approx(reference[1] - reference[0]));
+	CHECK((values[2] - values[0]).is_equal_approx(reference[2] - reference[0]));
+}
+
+TEST_CASE("[HybridDeferred] VisBuffer dual-frame rigid motion removes independent jitter") {
+	const Vector3 vertices[] = { Vector3(-1, -1, -2), Vector3(2, -1, -4), Vector3(0, 1, -8) };
+	const Vector3 weights(0.25, 0.5, 0.25);
+	const Vector2 now(1.0 / 1024, -1.0 / 2048);
+	const Vector2 then(-1.0 / 512, 1.0 / 1024);
+	auto project = [](Vector3 p, Vector2 jitter) {
+		return Vector4(p.x - jitter.x * p.z, p.y - jitter.y * p.z, 1, -p.z);
+	};
+	auto divide = [](Vector4 p) { return Vector2(p.x, p.y) / p.w; };
+	for (const Vector3 &delta : { Vector3(), Vector3(0.5, -0.25, 1) }) {
+		Vector4 current, history;
+		Vector3 point;
+		for (int i = 0; i < 3; ++i) {
+			current += project(vertices[i], now) * weights[i];
+			history += project(vertices[i] + delta, then) * weights[i];
+			point += vertices[i] * weights[i];
+		}
+		const Vector2 velocity = ((divide(history) - then) - (divide(current) - now)) * 0.5;
+		const Vector2 reference = (divide(project(point + delta, Vector2())) - divide(project(point, Vector2()))) * 0.5;
+		CHECK(velocity.is_equal_approx(reference));
+		if (delta.is_zero_approx()) {
+			CHECK_EQ(velocity, Vector2());
+		} else {
+			CHECK_FALSE(velocity.is_zero_approx());
+		}
+	}
+}
+
+TEST_CASE("[HybridDeferred] VisBuffer packed AABB, UV and signed axis-angle match raster attributes") {
+	const AABB bounds(Vector3(-7, 3, -5), Vector3(12, 6, 9));
+	const uint32_t xy = 43690u | (21845u << 16);
+	const Vector2 unorm = Vector2(xy & 65535u, xy >> 16) / 65535;
+	const Vector2 uv = (unorm - Vector2(0.5, 0.5)) * Vector2(12, 6);
+	CHECK(uv.is_equal_approx(Vector2(2, -1)));
+	const Vector3 axis = Vector3::octahedron_decode(unorm);
+	for (uint32_t packed : { 0u, 12345u, 32767u, 32768u, 54321u, 65535u }) {
+		const uint32_t zw = 43690u | (packed << 16);
+		const Vector3 pos = Vector3(unorm.x, unorm.y, real_t(zw & 65535u) / 65535) * bounds.size + bounds.position;
+		CHECK(pos.is_equal_approx(Vector3(1, 5, 1)));
+		const real_t angle = real_t(zw >> 16) / 65535;
+		const real_t sign = angle > 0.5 ? 1 : -1;
+		const real_t radians = Math::abs(angle * 2 - 1) * Math::PI;
+		const Basis reference(axis, radians);
+		const real_t c = Math::cos(radians);
+		const Vector3 s = axis * Math::sin(radians);
+		const Vector3 omc = axis * (1 - c);
+		const Vector3 t = axis * omc.x + Vector3(c, -s.z, s.y);
+		const Vector3 b = (axis * omc.y + Vector3(s.z, c, -s.x)) * sign;
+		const Vector3 n = axis * omc.z + Vector3(-s.y, s.x, c);
+		CHECK(t.is_equal_approx(reference.rows[0]));
+		CHECK(n.is_equal_approx(reference.rows[2]));
+		CHECK(b.is_equal_approx(n.cross(t) * sign));
+	}
+}
+
+TEST_CASE("[HybridDeferred] VisBuffer uncompressed tangent sign and octahedral normal agree with MeshStorage") {
+	const Vector3 n = Vector3(2, -3, 4).normalized();
+	const Vector3 t = n.cross(Vector3(1, 0, 0)).normalized();
+	for (float sign : { -1.0f, 1.0f }) {
+		const Vector2 packed = (t.octahedron_tangent_encode(sign) * 65535).floor() / 65535;
+		const Vector2 signed_oct = packed * 2 - Vector2(1, 1);
+		const Vector3 tangent = Vector3::octahedron_decode(Vector2(packed.x, Math::abs(signed_oct.y)));
+		float reference_sign = 0;
+		const Vector3 reference = Vector3::octahedron_tangent_decode(packed, &reference_sign);
+		CHECK(tangent.is_equal_approx(reference));
+		CHECK_EQ(reference_sign, sign);
+		CHECK((n.cross(tangent) * SIGN(signed_oct.y)).normalized().is_equal_approx(n.cross(reference).normalized() * sign));
+	}
+}
+
+TEST_CASE("[HybridDeferred] VisBuffer Morton tiles scatter once into disjoint indirect bins") {
+	uint32_t counts[4] = {};
+	uint32_t bases[4] = {};
+	uint32_t cursor[4] = {};
+	uint32_t pixels[13 * 11] = {};
+	bool seen[13 * 11] = {};
+	auto compact = [](uint32_t v) { return (v & 1u) | ((v >> 1) & 2u) | ((v >> 2) & 4u); };
+	for (int pass = 0; pass < 2; ++pass) {
+		for (uint32_t tile = 0; tile < 4; ++tile) {
+			for (uint32_t lane = 0; lane < 64; ++lane) {
+				const uint32_t x = (tile % 2) * 8 + compact(lane);
+				const uint32_t y = (tile / 2) * 8 + compact(lane >> 1);
+				if (x >= 13 || y >= 11 || x == 0 || y == 0) {
+					continue; // Partial tiles, background and hardware-owned ties.
+				}
+				const uint32_t bin = x < 9 ? 0 : (y & 1u) + 2;
+				if (pass == 0) {
+					counts[bin]++;
+				} else {
+					pixels[bases[bin] + cursor[bin]++] = x | (y << 16);
+				}
+			}
+		}
+		if (pass == 0) {
+			for (int i = 1; i < 4; ++i) {
+				bases[i] = bases[i - 1] + counts[i - 1];
+			}
+		}
+	}
+	CHECK_EQ(bases[3] + counts[3], 120u);
+	for (uint32_t bin = 0; bin < 4; ++bin) {
+		CHECK_EQ(cursor[bin], counts[bin]);
+		CHECK_EQ((counts[bin] + 63) / 64, bin == 0 ? 2u : (bin == 1 ? 0u : 1u));
+		for (uint32_t i = 0; i < counts[bin]; ++i) {
+			const uint32_t p = pixels[bases[bin] + i];
+			const uint32_t x = p & 65535u;
+			const uint32_t y = p >> 16;
+			CHECK_EQ(x < 9 ? 0u : (y & 1u) + 2, bin);
+			CHECK_FALSE(seen[13 * y + x]);
+			seen[13 * y + x] = true;
+		}
+	}
+	// A full 4K bin needs two rows when the X dimension stops at 65535.
+	const uint32_t groups = (3840u * 2160u + 63u) / 64u;
+	const uint32_t rows = 1 + (groups - 1) / 65535;
+	const uint32_t columns = (groups + rows - 1) / rows;
+	CHECK_EQ(rows, 2u);
+	CHECK_LE(columns, 65535u);
+	CHECK_EQ(columns * rows, groups);
+	// Page carry retains the owner, even if the draw exceeds 16-bit triangle IDs.
+	for (uint32_t tri : { 0u, 65535u, 65536u, 960000u }) {
+		const uint32_t vis = 0x80000000u | ((4u << 16) + tri);
+		const uint32_t page = ((vis >> 16) & 32767u) - 1;
+		CHECK_EQ(300u + (page - 3) * 196608u + 3u * (vis & 65535u), 300u + 3u * tri);
+	}
+}
+
+TEST_CASE("[HybridDeferred] VisBuffer preflight is optional and checks each writable attachment") {
+	TestDevice device;
+	device.limits[RD::LIMIT_MAX_UNIFORM_BUFFER_SIZE] = RenderSceneDataRD::get_uniform_buffer_size_bytes();
+	CHECK(supports_visbuffer_bridge(device));
+	for (auto limit : { RD::LIMIT_MAX_STORAGE_IMAGES_PER_SHADER_STAGE, RD::LIMIT_MAX_STORAGE_IMAGES_PER_UNIFORM_SET }) {
+		device.limits[limit] = 4;
+		CHECK_FALSE(supports_visbuffer_bridge(device));
+		CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
+		device.limits[limit] = 5;
+	}
+	device.unsupported_usage = RD::TEXTURE_USAGE_STORAGE_BIT;
+	for (RD::DataFormat format : HybridBuffers::FORMATS) {
+		device.unsupported_format = format;
+		CHECK_FALSE(supports_visbuffer_bridge(device));
+	}
+	device.unsupported_format = RD::DATA_FORMAT_R32_UINT;
+	device.unsupported_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT;
+	CHECK_FALSE(supports_visbuffer_bridge(device));
+	CHECK(get_hybrid_device_unsupported_reason(device).is_empty());
+}
+
 TEST_CASE("[HybridDeferred] Clustered renderer capability and native device preflight") {
 	CHECK(OS::is_clustered_rendering_method("forward_plus"));
 	CHECK(OS::is_clustered_rendering_method(OS::RENDERING_METHOD_HYBRID_DEFERRED));
