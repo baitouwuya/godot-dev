@@ -313,7 +313,8 @@ public:
 		bool wireframe = false;
 
 		bool unshaded = false;
-		bool uses_vertex = false;
+		bool uses_vertex = false; // Writes to VERTEX, independent of ordinary reads.
+		bool uses_instance_id = false;
 		bool uses_position = false;
 		bool uses_sss = false;
 		bool uses_transmittance = false;
@@ -353,9 +354,11 @@ public:
 			return (uses_depth_prepass_alpha || uses_alpha_antialiasing) && !(no_depth_draw || no_depth_test);
 		}
 
+		bool writes_vertex_position() const { return uses_vertex || uses_position; }
+
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
-			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+			return !uses_particle_trails && !writes_modelview_or_projection && !writes_vertex_position() && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
 		}
 
 		void set_code(const String &p_code) override;

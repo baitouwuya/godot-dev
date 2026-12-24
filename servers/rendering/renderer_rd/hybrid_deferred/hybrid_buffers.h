@@ -39,6 +39,8 @@
 
 #define RB_SCOPE_HYBRID_DEFERRED SNAME("hybrid_deferred")
 
+class RenderDataRD;
+
 namespace RendererRD {
 
 class RadianceGI;
@@ -46,6 +48,7 @@ class RadianceGI;
 class HybridBuffers : public RenderBufferCustomDataRD {
 	GDCLASS(HybridBuffers, RenderBufferCustomDataRD);
 	friend class RadianceGI;
+	friend class HybridDeferredRD;
 
 	static constexpr int PROBE_BATCHES = 8;
 
@@ -86,6 +89,8 @@ public:
 		LocalVector<RID> hiz_mips;
 		RID occlusion_hiz; // Reverse-Z minimum, independent of RadianceGI history.
 		LocalVector<RID> occlusion_mips;
+		uint64_t occlusion_frame = UINT64_MAX;
+		Rect2i occlusion_region;
 		RID frame_uniforms;
 		RID motion;
 		RID filtered_probes;
@@ -139,6 +144,7 @@ public:
 	void free_data() override;
 	RadianceCache *get_world_cache() const { return world_cache.ptr(); }
 	bool is_configured() const { return buffers != nullptr; }
+	static bool same_camera(const RenderDataRD &p_data);
 	static bool supports_samples(RD::TextureSamples p_samples);
 	static bool supports_direct_subpass();
 	static RD::FramebufferFormatID get_pipeline_format(RD::TextureSamples p_samples, uint32_t p_views, bool p_storage, RD::DataFormat p_color, RD::DataFormat p_specular);

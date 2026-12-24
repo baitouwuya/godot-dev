@@ -299,6 +299,8 @@ RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uin
 	if (buffers.is_null() || !buffers->is_configured() || p_view >= rb.get_view_count()) {
 		return RID();
 	}
+	HybridBuffers::View &eye = buffers->views[p_view];
+	eye.occlusion_frame = UINT64_MAX;
 	// Neither the depth average nor the GI representative sample preserves holes.
 	const bool msaa = rb.get_texture_samples() != RD::TEXTURE_SAMPLES_1;
 	RID source = HybridBuffers::get_sampled_depth(rb);
@@ -329,7 +331,7 @@ RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uin
 	Size2i size = rb.get_internal_size();
 	const Rect2i region = p_render_data.render_region == Rect2i() ? Rect2i(Point2i(), size) : p_render_data.render_region;
 	const int32_t bounds[4] = { region.position.x, region.position.y, region.get_end().x, region.get_end().y };
-	const LocalVector<RID> &mips = buffers->get_view(p_view).occlusion_mips;
+	const LocalVector<RID> &mips = eye.occlusion_mips;
 	for (uint32_t mip = 0; mip < mips.size(); ++mip) {
 		const auto pass = mip ? Pipelines::OCCLUSION_REDUCE : (msaa ? Pipelines::OCCLUSION_MSAA : Pipelines::OCCLUSION_BASE);
 		ERR_FAIL_COND_V(p.occlusion_pipelines[pass].is_null(), RID());
@@ -349,6 +351,8 @@ RID HybridDeferredRD::build_occlusion_hiz(const RenderDataRD &p_render_data, uin
 		source = mips[mip];
 		size = (size / 2).maxi(1);
 	}
+	eye.occlusion_frame = Engine::get_singleton()->get_frames_drawn();
+	eye.occlusion_region = region;
 	return pyramid;
 }
 

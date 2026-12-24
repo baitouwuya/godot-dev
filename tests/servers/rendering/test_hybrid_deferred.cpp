@@ -34,11 +34,13 @@ TEST_FORCE_LINK(test_hybrid_deferred)
 
 #if defined(RD_ENABLED) && defined(FORWARD_RD_ENABLED)
 
+#include "core/math/math_funcs_binary.h"
 #include "core/os/os.h"
 #include "scene/main/viewport.h"
 #include "servers/rendering/renderer_rd/environment/sky.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_device_preflight.h"
+#include "servers/rendering/renderer_rd/hybrid_deferred/meshlet_culling.h"
 #include "servers/rendering/renderer_rd/hybrid_deferred/radiance_gi.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/meshlet_builder.h"
@@ -293,6 +295,32 @@ TEST_CASE("[HybridDeferred] GPU buffer ABI and debug enum values") {
 	CHECK_EQ(int(Viewport::DEBUG_DRAW_HYBRID_HISTORY_CONFIDENCE), 36);
 }
 
+TEST_CASE("[HybridDeferred] Meshlet eligibility distinguishes spatial position writes from reads") {
+	ShaderCompiler compiler;
+	compiler.initialize({});
+	const auto check = [&](const char *p_code, bool p_writes_vertex, bool p_writes_position) {
+		bool writes_vertex = false;
+		bool writes_position = false;
+		ShaderCompiler::IdentifierActions actions;
+		actions.entry_point_stages["vertex"] = ShaderCompiler::STAGE_VERTEX;
+		actions.write_flag_pointers["VERTEX"] = &writes_vertex;
+		actions.write_flag_pointers["POSITION"] = &writes_position;
+		ShaderCompiler::GeneratedCode generated;
+		const String shader = String("shader_type spatial; ") + p_code;
+		REQUIRE_EQ(compiler.compile(RSE::SHADER_SPATIAL, shader, &actions, String(), generated), OK);
+		CHECK_EQ(writes_vertex, p_writes_vertex);
+		CHECK_EQ(writes_position, p_writes_position);
+	};
+	check("void vertex() { UV = UV * vec2(2.0) + VERTEX.xz; }", false, false);
+	check("void vertex() { float a[2]; a = { VERTEX.x, VERTEX.z }; UV.x = a[0]; }", false, false);
+	check("void vertex() { float a[2]; a[int(abs(VERTEX.x))] = 1.0; }", false, false);
+	check("void vertex() { VERTEX[1] += 1.0; }", true, false);
+	check("void vertex() { VERTEX.y++; }", true, false);
+	check("void vertex() { ++VERTEX.y; }", true, false);
+	check("void move(inout vec3 p) { p.y += 1.0; } void vertex() { move(VERTEX); }", true, false);
+	check("void vertex() { POSITION = vec4(VERTEX, 1.0); }", false, true);
+}
+
 TEST_CASE("[HybridDeferred] Meshlet descriptors match the std430 sphere and four uints") {
 	CHECK_EQ(sizeof(MeshletGPU), 32);
 	CHECK_EQ(alignof(MeshletGPU), 16);
@@ -404,6 +432,96 @@ TEST_CASE("[HybridDeferred] Meshlets use the raster index width at the 65536 ver
 	check(65537, Span<uint32_t>(wide).reinterpret<uint8_t>());
 }
 #endif
+
+TEST_CASE("[HybridDeferred] Meshlet spheres conservatively intersect all six jittered reverse-Z planes") {
+	Projection camera;
+	camera.set_perspective(90, 1, 1, 100);
+	Projection correction;
+	correction.set_depth_correction(true);
+	correction.add_jitter_offset(Vector2(0.01, -0.01));
+	float planes[6][4];
+	MeshletCulling::get_frustum_planes(correction * camera, planes);
+	const auto outside = [&](const Vector3 &p_center, real_t p_radius) {
+		for (const auto &p : planes) {
+			if (Vector3(p[0], p[1], p[2]).dot(p_center) + p[3] < -p_radius) {
+				return true;
+			}
+		}
+		return false;
+	};
+	CHECK_FALSE(outside(Vector3(0, 0, -10), 1));
+	for (const Vector3 &center : { Vector3(-12, 0, -10), Vector3(12, 0, -10), Vector3(0, -12, -10), Vector3(0, 12, -10), Vector3(0, 0, 1), Vector3(0, 0, -102) }) {
+		CHECK(outside(center, 1));
+		CHECK_FALSE(outside(center, 3));
+	}
+	const Basis scaled = Basis(Vector3(0, 1, 0), 0.73) * Basis::from_scale(Vector3(-0.5, 4, 2));
+	CHECK(Math::is_equal_approx(MeshletCulling::sphere_scale(scaled), real_t(4)));
+	CHECK_FALSE(outside(Vector3(0, 14, -10), MeshletCulling::sphere_scale(scaled)));
+
+	// A longest-column bound alone misses this direction under shear.
+	Basis shear;
+	shear[0][1] = 1;
+	const Vector3 stretched = shear.xform(Vector3(1, 1, 0).normalized());
+	CHECK_GT(stretched.length(), shear.get_column(1).length());
+	CHECK_LE(stretched.length(), MeshletCulling::sphere_scale(shear));
+}
+
+TEST_CASE("[HybridDeferred] Clockwise meshlet cones account for raster reversal and mirrored transforms") {
+	const real_t mirrored = Basis::from_scale(Vector3(-2, 1, 3)).determinant();
+	const float back = MeshletCulling::cone_sign(RD::POLYGON_CULL_BACK, 1);
+	CHECK_EQ(back, -1.0f); // Clockwise front has a meshoptimizer cross product pointing away.
+	CHECK_EQ(MeshletCulling::cone_sign(RD::POLYGON_CULL_FRONT, 1), -back);
+	CHECK_EQ(MeshletCulling::cone_sign(RD::POLYGON_CULL_BACK, mirrored), -back);
+	// Clustered flips the raster cull mode for a mirrored model, restoring the object-space test.
+	CHECK_EQ(MeshletCulling::cone_sign(RD::POLYGON_CULL_FRONT, mirrored), back);
+	CHECK_EQ(MeshletCulling::cone_sign(RD::POLYGON_CULL_DISABLED, mirrored), 0.0f);
+	CHECK_EQ(MeshletCulling::cone_sign(RD::POLYGON_CULL_BACK, 0), 0.0f);
+}
+
+TEST_CASE("[HybridDeferred] Four Hi-Z taps cover inclusive pixel footprints and odd mip tails") {
+	// Sweep every interval on each axis independently. The Cartesian product of
+	// its two endpoint cells must include any interior uncovered sample.
+	for (int size : { 1, 2, 3, 7, 16, 31, 64, 127, 256, 721, 1281 }) {
+		for (int first = 0; first < size; ++first) {
+			for (int last = first; last < size; ++last) {
+				// get_num_bits(delta) == findMSB(delta) + 1, including delta == 0.
+				const int mip = MIN(Math::get_num_bits(last - first), Math::get_num_bits(size) - 1);
+				const int limit = (size >> mip) - 1;
+				const int a = MIN(first >> mip, limit);
+				const int b = MIN(last >> mip, limit);
+				if (b > a + 1 || a < 0 || b > limit) {
+					FAIL("Uncovered Hi-Z interval", size, first, last, mip);
+				}
+			}
+		}
+	}
+	// A four-pixel footprint straddling a cell corner needs all four taps.
+	const float taps[] = { 0.9f, 0.0f, 0.8f, 0.9f };
+	CHECK_EQ(MIN(MIN(taps[0], taps[1]), MIN(taps[2], taps[3])), 0.0f);
+}
+
+TEST_CASE("[HybridDeferred] Indexed indirect commands have a 20-byte stride and absolute firstIndex") {
+	using Draw = MeshletCulling::Draw;
+	CHECK_EQ(sizeof(Draw), 20);
+	CHECK_EQ(alignof(Draw), 4);
+	CHECK_EQ(offsetof(Draw, index_count), 0);
+	CHECK_EQ(offsetof(Draw, instance_count), 4);
+	CHECK_EQ(offsetof(Draw, first_index), 8);
+	CHECK_EQ(offsetof(Draw, vertex_offset), 12);
+	CHECK_EQ(offsetof(Draw, first_instance), 16);
+	// Two early meshlets, one disocclusion. The next instance begins at 900.
+	Draw visible = { 0, 1, 300, 0, 0 };
+	Draw late = visible;
+	for (uint32_t corners : { 120u, 180u }) {
+		visible.index_count += corners;
+		late.first_index += corners;
+	}
+	CHECK_EQ(late.first_index, visible.first_index + visible.index_count);
+	late.index_count += 240;
+	visible.index_count += 240;
+	CHECK_EQ(late.first_index + late.index_count, visible.first_index + visible.index_count);
+	CHECK_LE(visible.first_index + visible.index_count, 900u);
+}
 
 TEST_CASE("[HybridDeferred] Perspective cone rejection includes the object-space sphere radius") {
 	// Multiply the normalized test by length(d) to avoid division at the sphere center.

@@ -278,15 +278,9 @@ bool RadianceGI::render(HybridBuffers &p_buffers, const RenderDataRD &p_data, ui
 	for (uint32_t column = 0; column < 4; ++column) {
 		same_projection = same_projection && eye.previous_unjittered.columns[column].is_equal_approx(unjittered.columns[column]);
 	}
-	// The culler aliases the previous camera to the current one on a temporal reset.
-	const auto *current_camera = p_data.camera_data;
-	const auto *previous_camera = p_data.prev_camera_data;
-	const bool same_camera = current_camera && previous_camera && current_camera != previous_camera &&
-			current_camera->camera == previous_camera->camera && current_camera->scenario == previous_camera->scenario &&
-			current_camera->view_count == previous_camera->view_count && current_camera->temporal_history_version == previous_camera->temporal_history_version;
 	const HybridRTScene &rt_scene = cache->get_rt_scene();
 	const bool hwrt = rt_scene.is_valid();
-	const bool history_valid = same_camera && eye.history_valid && eye.previous_hwrt == hwrt && cache->accepts_history_from(eye.last_frame) &&
+	const bool history_valid = HybridBuffers::same_camera(p_data) && eye.history_valid && eye.previous_hwrt == hwrt && cache->accepts_history_from(eye.last_frame) &&
 			eye.last_frame + 1 == frame && eye.previous_region == region && same_projection &&
 			camera.origin.distance_to(eye.previous_camera.origin) < MIN(max_distance * 0.25f, 3.0f) && camera.basis.get_column(2).dot(eye.previous_camera.basis.get_column(2)) > 0.85f &&
 			camera.basis.get_column(1).dot(eye.previous_camera.basis.get_column(1)) > 0.85f;

@@ -62,7 +62,7 @@ bool get_opaque_card(RID p_material, RTInstanceData &r_card) {
 	// Raster cutouts may be deferred-eligible, but opaque ray queries cannot test their alpha.
 	constexpr uint32_t reject = SceneShader::ShaderData::REJECT_INVALID_SHADER | SceneShader::ShaderData::REJECT_TRANSPARENCY |
 			SceneShader::ShaderData::REJECT_CUSTOM_POSITION | SceneShader::ShaderData::REJECT_SCREEN_READ | SceneShader::ShaderData::REJECT_RASTER_MODE;
-	if ((shader->deferred_rejections & reject) || shader->uses_alpha_clip || shader->uses_vertex) {
+	if ((shader->deferred_rejections & reject) || shader->uses_alpha_clip || shader->writes_vertex_position()) {
 		return false;
 	}
 

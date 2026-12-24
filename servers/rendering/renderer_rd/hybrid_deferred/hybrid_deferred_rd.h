@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "meshlet_culling.h"
 #include "radiance_cache.h"
 #include "radiance_gi.h"
 
@@ -53,6 +54,8 @@ class HybridDeferredRD {
 	RenderingDevice *rd = nullptr;
 
 public:
+	MeshletCulling meshlets;
+
 	struct ViewInput {
 		RID specular_target;
 	};

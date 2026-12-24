@@ -42,6 +42,7 @@
 #include "servers/rendering/renderer_rd/hybrid_deferred/hybrid_buffers.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/meshlet_builder.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -563,6 +564,54 @@ void RenderForwardClustered::update() {
 
 /// RENDERING ///
 
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+bool RenderForwardClustered::_prepare_meshlet_culling(const RenderDataRD &p_data, RendererRD::HybridBuffers &p_buffers, bool p_reverse_cull) {
+	const RenderList &opaque = render_list[RENDER_LIST_OPAQUE];
+	RendererRD::MeshletCulling &culling = hybrid_deferred->meshlets;
+	RendererRD::MeshStorage *storage = RendererRD::MeshStorage::get_singleton();
+	culling.begin(p_data, p_buffers, opaque.elements.size());
+	for (uint32_t i = 0; i < opaque.elements.size(); i += opaque.element_info[i].repeat) {
+		const RenderElementInfo &info = opaque.element_info[i];
+		const GeometryInstanceSurfaceDataCache &surface = *opaque.elements[i];
+		const GeometryInstanceForwardClustered &owner = *surface.owner;
+		if (!surface.is_deferred_eligible() || info.uses_forward_gi || surface.primitive != RSE::PRIMITIVE_TRIANGLES ||
+				owner.data->base_type != RSE::INSTANCE_MESH || owner.mesh_instance.is_valid() ||
+				surface.shader->writes_vertex_position() || (info.repeat > 1 && surface.shader->uses_instance_id)) {
+			continue;
+		}
+		// Even disconnected triangles fit in one meshlet at this size. Do not
+		// spend the lazy build budget on small props like 12-triangle boxes.
+		if (!info.lod_index && storage->mesh_surface_get_vertices_drawn_count(surface.surface) <= RendererRD::MeshletData::MAX_VERTICES) {
+			continue;
+		}
+		// A skeleton may be attached even without a deforming mesh instance.
+		bool has_skeleton = false;
+		for (uint32_t r = 0; r < info.repeat; ++r) {
+			has_skeleton |= opaque.elements[i + r]->owner->data->skeleton.is_valid();
+		}
+		if (has_skeleton) {
+			continue;
+		}
+
+		// MeshStorage also excludes skin data, blend shapes and mutable positions.
+		const auto meshlets = storage->mesh_surface_get_or_build_meshlets(surface.surface, info.lod_index);
+		if (meshlets.meshlet_count < 2) {
+			continue;
+		}
+		using ShaderData = SceneShaderForwardClustered::ShaderData;
+		const RD::PolygonCullMode cull = surface.shader->get_cull_mode_from_cull_variant(
+				owner.mirror != p_reverse_cull ? ShaderData::CULL_VARIANT_REVERSED : ShaderData::CULL_VARIANT_NORMAL);
+		for (uint32_t r = 0; r < info.repeat; ++r) {
+			const GeometryInstanceForwardClustered &instance = *opaque.elements[i + r]->owner;
+			if (!culling.add(i + r, meshlets, instance.transform, instance.prev_transform, cull)) {
+				return false;
+			}
+		}
+	}
+	return culling.cull_early(p_buffers);
+}
+#endif
+
 template <RenderForwardClustered::PassMode p_pass_mode, uint32_t p_color_pass_flags>
 void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
@@ -602,6 +651,16 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	for (uint32_t i = p_from_element; i < p_to_element; i++) {
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
 		const RenderElementInfo &element_info = p_params->element_info[i];
+		uint32_t meshlet_slot = UINT32_MAX;
+		if constexpr (p_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || p_pass_mode == PASS_MODE_GBUFFER) {
+			if (p_params->meshlets) {
+				meshlet_slot = p_params->meshlets->get_slot(i);
+				if (p_params->late_depth && meshlet_slot == UINT32_MAX) {
+					i += element_info.repeat - 1;
+					continue;
+				}
+			}
+		}
 
 		if constexpr (p_pass_mode == PASS_MODE_GBUFFER) {
 			if (!surf->is_deferred_eligible()) {
@@ -829,7 +888,9 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 			}
 		}
 		if (pipeline_valid) {
-			if (!emulate_point_size) {
+			if (meshlet_slot != UINT32_MAX) {
+				index_array_rd = p_params->meshlets->get_index_array();
+			} else if (!emulate_point_size) {
 				index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, element_info.lod_index);
 			} else {
 				index_array_rd = RID();
@@ -882,6 +943,19 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				push_constant.ubershader.constants.cull_mode = cull_mode;
 			} else {
 				push_constant_size = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
+			}
+
+			if (meshlet_slot != UINT32_MAX) {
+				// Each command has firstInstance=0. Preserve the sorted InstanceData
+				// and Metadata owner (including holes) in both depth passes and MRT.
+				const bool secondary = p_params->late_depth || (p_pass_mode == PASS_MODE_GBUFFER && !p_params->meshlets->uses_history());
+				for (uint32_t r = 0; r < element_info.repeat; ++r) {
+					push_constant.base_index = i + p_params->element_offset + r;
+					RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
+					p_params->meshlets->draw(draw_list, meshlet_slot + r, secondary);
+				}
+				i += element_info.repeat - 1;
+				continue;
 			}
 
 			RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
@@ -2623,6 +2697,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 
+	RendererRD::MeshletCulling *meshlets = nullptr;
+#ifdef MODULE_MESHOPTIMIZER_ENABLED
+	if (run_hybrid_lighting && depth_pre_pass && depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS &&
+			p_render_data->scene_data->view_count == 1 && bool(GLOBAL_GET("rendering/hybrid_deferred/meshlet_culling/enabled"))) {
+		pass_timestamp("Hybrid Meshlet Cull");
+		if (_prepare_meshlet_culling(*p_render_data, *hybrid_buffers.ptr(), reverse_cull)) {
+			meshlets = &hybrid_deferred->meshlets;
+		}
+	}
+#endif
+
 	if (depth_pre_pass) { //depth pre pass
 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
 		if (needs_pre_resolve) {
@@ -2644,9 +2729,25 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe && RenderSceneBuffersRD::is_material_feedback_enabled());
+		render_list_params.meshlets = meshlets;
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
+
+		if (meshlets) {
+			pass_timestamp("Hybrid Occlusion Hi-Z");
+			const RID hiz = hybrid_deferred->build_occlusion_hiz(*p_render_data, 0);
+			pass_timestamp("Hybrid Meshlet Retest");
+			meshlets->cull_remaining(hiz.is_valid());
+			if (meshlets->uses_history()) {
+				pass_timestamp("Hybrid Late Depth Pre-Pass");
+				render_list_params.late_depth = true;
+				// DRAW_DEFAULT_ALL loads the existing depth and normal/roughness.
+				_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, {}, 0.0f, 0u, p_render_data->render_region);
+				pass_timestamp("Hybrid Refresh Occlusion Hi-Z");
+				hybrid_deferred->build_occlusion_hiz(*p_render_data, 0);
+			}
+		}
 
 		if (use_msaa) {
 			RENDER_TIMESTAMP("Resolve Depth Pre-Pass (MSAA)");
@@ -2795,6 +2896,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					pass_timestamp("Hybrid G-Buffer");
 					RenderListParameters geometry = render_list_params;
 					geometry.pass_mode = PASS_MODE_GBUFFER;
+					geometry.meshlets = meshlets;
 					geometry.color_pass_flags = 0;
 					Vector<Color> clear;
 					clear.resize(RendererRD::HybridBuffers::MRT_COUNT);

@@ -34,9 +34,19 @@
 
 #include "core/math/math_funcs_binary.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
+#include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
 namespace RendererRD {
+
+bool HybridBuffers::same_camera(const RenderDataRD &p_data) {
+	// The culler aliases the previous camera to the current one on a temporal reset.
+	const auto *current_camera = p_data.camera_data;
+	const auto *previous_camera = p_data.prev_camera_data;
+	return current_camera && previous_camera && current_camera != previous_camera &&
+			current_camera->camera == previous_camera->camera && current_camera->scenario == previous_camera->scenario &&
+			current_camera->view_count == previous_camera->view_count && current_camera->temporal_history_version == previous_camera->temporal_history_version;
+}
 
 bool HybridBuffers::supports_samples(RD::TextureSamples p_samples) {
 	if (p_samples == RD::TEXTURE_SAMPLES_1) {
@@ -411,6 +421,7 @@ void HybridBuffers::commit_history(uint32_t p_view) {
 
 void HybridBuffers::invalidate_history() {
 	for (View &view : views) {
+		view.occlusion_frame = UINT64_MAX;
 		view.history_valid = false;
 		view.read_index = 0;
 	}

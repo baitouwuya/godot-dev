@@ -82,6 +82,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	unshaded = false;
 	uses_vertex = false;
+	uses_instance_id = false;
 	uses_position = false;
 	uses_sss = false;
 	uses_transmittance = false;
@@ -190,6 +191,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	actions.write_flag_pointers["MODELVIEW_MATRIX"] = &writes_modelview_or_projection;
 	actions.write_flag_pointers["PROJECTION_MATRIX"] = &writes_modelview_or_projection;
+	actions.usage_flag_pointers["INSTANCE_ID"] = &uses_instance_id;
 	actions.write_flag_pointers["VERTEX"] = &uses_vertex;
 	actions.write_flag_pointers["POSITION"] = &uses_position;
 	actions.write_flag_pointers["TANGENT"] = &writes_tangent;
@@ -297,7 +299,9 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	};
 	reject_if(gen_code.code.has("light"), REJECT_CUSTOM_LIGHT);
 	reject_if(vertex_lighting, REJECT_VERTEX_LIGHTING);
-	reject_if(custom_position || writes_modelview_or_projection || uses_position || uses_z_clip_scale, REJECT_CUSTOM_POSITION);
+	// VERTEX and POSITION writes can run in the original depth and MRT shaders,
+	// but their displaced positions invalidate object-space meshlet bounds.
+	reject_if(custom_position || writes_modelview_or_projection || uses_z_clip_scale, REJECT_CUSTOM_POSITION);
 	reject_if(uses_screen_texture || uses_depth_texture || uses_normal_texture, REJECT_SCREEN_READ);
 	reject_if(unshaded || lighting_override, REJECT_LIGHTING_OVERRIDE);
 	reject_if(special_brdf || anisotropy || uses_bent_normal_map, REJECT_SPECIAL_BRDF);
