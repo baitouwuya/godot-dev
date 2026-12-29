@@ -738,7 +738,7 @@ RID MeshStorage::mesh_surface_get_or_build_blas(RID p_mesh, uint32_t p_surface) 
 
 	RD *rd = RD::get_singleton();
 	if (s.format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
-		ERR_FAIL_COND_V(s.vertex_count > UINT32_MAX / geometry.vertex_stride || s.vertex_data_cache.size() < s.vertex_count * 4 * sizeof(uint16_t), RID());
+		ERR_FAIL_COND_V(s.vertex_count > UINT32_MAX / geometry.vertex_stride || uint64_t(s.vertex_data_cache.size()) < uint64_t(s.vertex_count) * 4 * sizeof(uint16_t), RID());
 		LocalVector<float> positions;
 		decode_compressed_positions(s.vertex_data_cache, s.vertex_count, s.aabb, positions);
 		const uint32_t bytes = positions.size() * sizeof(float);

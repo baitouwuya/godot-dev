@@ -51,8 +51,9 @@ class VisBufferBridge {
 		uint32_t owner;
 		uint32_t first_page;
 		uint32_t flip_back;
+		uint32_t command_word;
 	};
-	static_assert(sizeof(RasterPush) == 12);
+	static_assert(sizeof(RasterPush) == 16);
 	struct Draw {
 		RID pipeline[2]; // Pulled corners, indexed primitives.
 		RID vertex_array;
@@ -70,6 +71,7 @@ class VisBufferBridge {
 	Buffer bin_buffer;
 	Buffer dispatch_buffer;
 	Buffer pixel_buffer;
+	Buffer command_copy;
 	LocalVector<Draw> draws;
 	LocalVector<Page> pages;
 	LocalVector<VisMaterial> materials;

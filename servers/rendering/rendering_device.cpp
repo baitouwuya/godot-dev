@@ -5749,9 +5749,9 @@ Error RenderingDevice::screen_present_set_interpolated_pair(DisplayServerEnums::
 		double interval_sec;
 	};
 	PresentPair *pair = memnew(PresentPair({ screen_swap_chains[p_screen], interpolated->driver_id, real->driver_id, p_frame_interval_sec }));
-	CallbackResource resources[] = {
-		{ .rid = p_interpolated_color, .usage = CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
-		{ .rid = p_real_color, .usage = CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
+	CallbackResource resources[2] = {
+		{ p_interpolated_color, CALLBACK_RESOURCE_TYPE_TEXTURE, CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
+		{ p_real_color, CALLBACK_RESOURCE_TYPE_TEXTURE, CALLBACK_RESOURCE_USAGE_TEXTURE_SAMPLE },
 	};
 	RDD::DriverCallback callback = [](RDD *p_driver, RDD::CommandBufferID p_cmd_buffer, void *p_data) {
 		PresentPair *pending = static_cast<PresentPair *>(p_data);

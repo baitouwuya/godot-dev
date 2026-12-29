@@ -182,6 +182,7 @@ public:
 	uint32_t get_index_count(uint32_t p_slot) const {
 		return (p_slot + 1 < instances.size() ? get_first_index(p_slot + 1) : index_count) - get_first_index(p_slot);
 	}
+	RID get_command_buffer() const { return command_buffer.rid; }
 	RID get_index_buffer() const { return index_buffer.rid; }
 	RID get_index_array() const { return index_array; }
 	void draw(RD::DrawListID p_list, uint32_t p_slot, bool p_secondary, bool p_indexed = true) const {
